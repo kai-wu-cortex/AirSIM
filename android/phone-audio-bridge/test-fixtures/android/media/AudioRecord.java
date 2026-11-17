@@ -8,7 +8,7 @@ public class AudioRecord {
     public static int requestedSource, requestedRate, requestedBuffer;
     private volatile int state = 1;
     private int mRecordSource;
-    public static boolean auditFailure, unrelatedFailure, retryFailure;
+    public static boolean auditFailure, unrelatedFailure, retryFailure, android17Frames;
     public static int starts, sourceAtStart;
     public int getAudioSource() { return mRecordSource; }
     public static final int RECORDSTATE_RECORDING = 3;
@@ -31,9 +31,11 @@ public class AudioRecord {
         if (unrelatedFailure) throw new NullPointerException("unrelated");
         if (auditFailure && mRecordSource != 5) {
             NullPointerException error = new NullPointerException("private OEM message");
-            error.setStackTrace(new StackTraceElement[]{
-                new StackTraceElement("java.util.Objects", "requireNonNull", "Objects.java", 1),
-                new StackTraceElement("android.media.AudioRecord", "startRecording", "AudioRecord.java", 1560)});
+            StackTraceElement require = new StackTraceElement("java.util.Objects", "requireNonNull", "Objects.java", 1);
+            StackTraceElement start = new StackTraceElement("android.media.AudioRecord", "startRecording", "AudioRecord.java", 1560);
+            error.setStackTrace(android17Frames
+                    ? new StackTraceElement[]{new StackTraceElement("java.util.Objects", "throwNullPointerException", "Objects.java", 504), require, start}
+                    : new StackTraceElement[]{require, start});
             throw error;
         }
         if (retryFailure) throw new SecurityException("denied");
