@@ -33,6 +33,7 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
 
     @Override public void onReceive(Context context, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
+        long receivedAt = System.currentTimeMillis();
         PendingResult pending = goAsync();
         Context application = context.getApplicationContext();
         WORKER.execute(() -> {
@@ -56,6 +57,8 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
                         simSlot(application, intent)));
                 if (RuntimeMode.isStandalone(application)) {
                     StandaloneAgentGateway.get(application).sendSMSEvent(event.toString());
+                    SMSNotificationFallback.INSTANCE.record(id, sender, content.toString(),
+                            receivedAt, System.currentTimeMillis());
                 } else {
                     new StandaloneSMSStore(application).add(event, true);
                     AgentWatchdogService.start(application);
