@@ -32,6 +32,22 @@ final class MemoryStore: VoBLEPairingStoring, @unchecked Sendable {
             let stored = try store.load(identity: identity)
             precondition(stored?.pairingKey == key)
         }
+        // Android may have saved a new key whose ready indication iPhone never received.
+        // Either proof must still bind the exact identity, challenge and ephemeral keys.
+        let pendingProof = try VoBLESessionAuthenticator.tag(message: message, key: Data(repeating: 9, count: 32))
+        for scenario in 0..<5 {
+            do {
+                let prepared = try await worker.prepare(identity: identity, androidPublic: pub,
+                    androidNonce: scenario == 4 ? Data(repeating: 4, count: 32) : nonce,
+                    recoveryIdentity: scenario == 1 ? "other-device" : identity,
+                    challengeID: scenario == 3 ? "stale-challenge" : challenge,
+                    recoveryProof: pendingProof,
+                    previousRecoveryProof: scenario == 2 ? Data(repeating: 0, count: 16) : proof)
+                precondition(scenario == 0 && prepared.reconnectTag != nil)
+            } catch { precondition(scenario != 0) }
+            let retained = try store.load(identity: identity)
+            precondition(retained?.pairingKey == key)
+        }
         try store.revoke(identity: identity)
         do {
             _ = try await worker.prepare(identity: identity, androidPublic: pub, androidNonce: nonce,

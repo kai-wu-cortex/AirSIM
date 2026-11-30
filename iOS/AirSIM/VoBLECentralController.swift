@@ -179,13 +179,16 @@ actor VoBLEPairingWorker {
     init(store: any VoBLEPairingStoring) { self.store = store }
 
     func prepare(identity: String, androidPublic: Data, androidNonce: Data,
-                 recoveryIdentity: String? = nil, challengeID: String = "", recoveryProof: Data? = nil) throws -> Prepared {
+                 recoveryIdentity: String? = nil, challengeID: String = "", recoveryProof: Data? = nil,
+                 previousRecoveryProof: Data? = nil) throws -> Prepared {
         let stored = try store.load(identity: identity)
         if let recoveryIdentity {
-            guard identity == recoveryIdentity, let stored, let recoveryProof,
-                  VoBLESessionAuthenticator.authenticate(message: try VoBLESessionAuthenticator.addressRecoveryMessage(
-                    challengeID: challengeID, identity: identity, androidPublic: androidPublic, androidNonce: androidNonce),
-                    tag: recoveryProof, key: stored.pairingKey) else { throw VoBLECentralError.authenticationFailed }
+            guard identity == recoveryIdentity, let stored else { throw VoBLECentralError.authenticationFailed }
+            let message = try VoBLESessionAuthenticator.addressRecoveryMessage(
+                challengeID: challengeID, identity: identity, androidPublic: androidPublic, androidNonce: androidNonce)
+            guard [recoveryProof, previousRecoveryProof].compactMap({ $0 }).contains(where: {
+                VoBLESessionAuthenticator.authenticate(message: message, tag: $0, key: stored.pairingKey)
+            }) else { throw VoBLECentralError.authenticationFailed }
         }
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         var nonce = Data(count: 32)
@@ -900,7 +903,8 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
             let prepared = try await pairingWorker.prepare(
                 identity: identity, androidPublic: androidPublic, androidNonce: androidNonce,
                 recoveryIdentity: addressRecoveryIdentity, challengeID: challengeID,
-                recoveryProof: decodeBase64(object["address_recovery_proof"] as? String))
+                recoveryProof: decodeBase64(object["address_recovery_proof"] as? String),
+                previousRecoveryProof: decodeBase64(object["address_recovery_previous_proof"] as? String))
             guard !Task.isCancelled, connectionRevision == revision, enabled else { return }
             let attempt = PairingAttempt(
                 challengeID: challengeID, androidIdentity: identity, iphonePublic: prepared.publicKey,

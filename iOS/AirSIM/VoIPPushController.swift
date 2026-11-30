@@ -25,6 +25,7 @@ enum VoIPPushPayloadError: LocalizedError {
 
 struct IncomingVoIPCall: Equatable, Sendable {
     let agentID: String?
+    let slotIndex: Int?
     let callID: String
     let uuid: UUID
     let generation: UInt64
@@ -57,6 +58,7 @@ struct IncomingVoIPCall: Equatable, Sendable {
 
         callID = rawCallID
         agentID = userInfo["agent_id"] as? String
+        slotIndex = (userInfo["slot_index"] as? Int).flatMap { $0 >= 0 ? $0 : nil }
         self.uuid = uuid
         generation = Self.positiveUInt64(from: userInfo["generation"]) ?? 1
         number = Self.nonEmpty(userInfo["number"] as? String)
@@ -104,6 +106,7 @@ struct IncomingVoIPCall: Equatable, Sendable {
         }
         callID = outgoingCallID
         self.agentID = agentID
+        self.slotIndex = nil
         self.uuid = uuid
         self.generation = max(1, generation)
         self.number = number
@@ -125,6 +128,7 @@ struct IncomingVoIPCall: Equatable, Sendable {
     ) {
         callID = bluetoothCallID
         self.agentID = agentID
+        self.slotIndex = nil
         self.uuid = uuid
         self.generation = max(1, generation)
         self.number = number

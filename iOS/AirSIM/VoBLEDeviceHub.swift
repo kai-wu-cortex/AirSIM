@@ -30,9 +30,25 @@ enum VoBLEAutoReconnectPolicy {
     ) -> Bool {
         guard enabled, known, selected else { return false }
         switch state {
-        case .stopped, .failed: return true
+        case .stopped, .failed, .scanning: return true
         default: return false
         }
+    }
+}
+
+/// Bound discovery probes per window, rather than permanently blacklisting
+/// an address after one interrupted authentication.
+struct VoBLEAddressRecoveryBudget {
+    private var attempted: Set<UUID> = []
+    private var resetAt = Date.distantPast
+    mutating func admit(_ id: UUID, now: Date) -> Bool {
+        if now.timeIntervalSinceReferenceDate >= resetAt.timeIntervalSinceReferenceDate {
+            attempted.removeAll()
+            resetAt = now.addingTimeInterval(60)
+        }
+        guard attempted.count < 3, !attempted.contains(id) else { return false }
+        attempted.insert(id)
+        return true
     }
 }
 
@@ -57,15 +73,23 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
     private var callActive = false
     private var recoveryAgentID: String?
     private var recoveryCandidates: [UUID: String] = [:]
+    private var recoveryBudget = VoBLEAddressRecoveryBudget()
+    private let now: () -> Date
+    private let sleep: @MainActor (TimeInterval) async throws -> Void
 
     init(radio: VoBLERadioController? = nil, pairingStore: any VoBLEPairingStoring = VoBLEPairingStore(),
          knownPeripheral: ((UUID) -> Bool)? = nil,
          knownRecoveryAgent: @escaping (String) -> Bool = { id in
              PairedAndroidDeviceStore.records().contains { $0.id == id }
+         }, now: @escaping () -> Date = Date.init,
+         sleep: @escaping @MainActor (TimeInterval) async throws -> Void = {
+             try await Task.sleep(for: .seconds($0))
          }) {
         self.radio = radio ?? VoBLERadioController()
         self.pairingStore = pairingStore
         self.knownRecoveryAgent = knownRecoveryAgent
+        self.now = now
+        self.sleep = sleep
         self.knownPeripheral = knownPeripheral ?? { id in
             PairedAndroidDeviceStore.records().contains { PairedAndroidDeviceStore.peripheralID(for: $0.id) == id }
         }
@@ -95,8 +119,7 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
     func start() {
         if !enabled { enabled = true }
         if recoveryAgentID == nil { recoveryAgentID = AndroidAgentBindingPreference.selected() }
-        // A user/mode/foreground transition starts a fresh reconnect budget.
-        // Without this, five failed attempts would permanently disable recovery.
+        // A foreground transition retries promptly instead of waiting out backoff.
         reconnectTasks.values.forEach { $0.cancel() }
         reconnectTasks.removeAll()
         reconnectAttempts.removeAll()
@@ -138,6 +161,7 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
         if enabled { enabled = false }
         pending.removeAll(); handshake = nil
         recoveryCandidates.removeAll(); recoveryAgentID = nil
+        recoveryBudget = VoBLEAddressRecoveryBudget()
         reconnectTasks.values.forEach { $0.cancel() }
         reconnectTasks.removeAll()
         reconnectAttempts.removeAll()
@@ -203,12 +227,37 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
         sessions[peripheralID] = value
         value.calls.mediaPermission = { _ in false }
         onSessionCreated?(value)
-        value.central.onHandshakeSettled = { [weak self] in
-            guard let self, self.handshake == peripheralID else { return }
-            self.handshake = nil
+        value.central.onHandshakeSettled = { [weak self, weak value] in
+            guard let self, let value, self.enabled else { return }
+            if self.handshake == peripheralID { self.handshake = nil }
+            let failedRecovery = value.central.state != .ready
+                && self.recoveryCandidates.removeValue(forKey: peripheralID) != nil
+            // Observe the terminal event synchronously: failed -> scanning may
+            // coalesce before the UI publisher delivers either state.
+            if VoBLEAutoReconnectPolicy.shouldReconnect(enabled: self.enabled,
+                known: self.isKnown(peripheralID), selected: self.isReconnectTarget(peripheralID),
+                state: value.central.state) {
+                self.scheduleReconnect(peripheralID)
+            }
             // Do not start another central reentrantly from a disconnect callback.
             // The delayed task only drains the queue; it never clears ownership.
-            Task { @MainActor [weak self] in self?.nextHandshake() }
+            Task { @MainActor [weak self, weak value] in
+                guard let self else { return }
+                // Rotating advertisers must not accumulate sessions indefinitely
+                // now that the probe budget renews instead of stopping forever.
+                if failedRecovery, let value, self.sessions[peripheralID] === value,
+                   self.handshake != peripheralID, self.selectedPeripheralID != peripheralID,
+                   value.central.state != .ready, !self.isKnown(peripheralID) {
+                    value.central.stop()
+                    self.sessions.removeValue(forKey: peripheralID)
+                    self.observations.removeValue(forKey: peripheralID)
+                }
+                self.nextHandshake()
+                if self.handshake == nil, let selected = self.selectedPeripheralID,
+                   self.reconnectTasks[selected] == nil, self.sessions[selected]?.central.state != .ready {
+                    self.scheduleReconnect(selected)
+                }
+            }
         }
         var subscriptions = Set<AnyCancellable>()
         value.central.$state.dropFirst().receive(on: DispatchQueue.main).sink { [weak self, weak value] state in
@@ -225,6 +274,7 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
                 }
                 self.pending.removeAll { self.recoveryCandidates[$0.id] == expected }
                 self.recoveryCandidates.removeAll()
+                self.recoveryBudget = VoBLEAddressRecoveryBudget()
                 Task { await AgentVerboseTraceRecorder.shared.recordEvent(source: "ios", category: "voble",
                     phase: "address_recovery_authenticated", title: "蓝牙新地址已通过原配对密钥验证") }
             }
@@ -270,14 +320,17 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
 
     private func scheduleReconnect(_ id: UUID) {
         guard enabled, isKnown(id), isReconnectTarget(id) else { return }
-        let attempt = (reconnectAttempts[id] ?? 0) + 1
-        guard attempt <= 5 else { return }
+        // Keep a low-frequency recovery path after a long absence. Five failed
+        // attempts used to leave the peer offline until manual selection/start.
+        guard reconnectTasks[id] == nil, sessions[id]?.central.state != .ready else { return }
+        let attempt = min(6, (reconnectAttempts[id] ?? 0) + 1)
         reconnectAttempts[id] = attempt
-        reconnectTasks[id]?.cancel()
         let delay = VoBLEAutoReconnectPolicy.delay(forAttempt: attempt)
+        let sleep = self.sleep
         reconnectTasks[id] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
+            do { try await sleep(delay) } catch { return }
             guard !Task.isCancelled, let self else { return }
+            self.reconnectTasks.removeValue(forKey: id)
             self.attemptReconnect(id)
         }
     }
@@ -285,15 +338,21 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
     private func attemptReconnect(_ id: UUID) {
         guard enabled, isKnown(id), isReconnectTarget(id) else { return }
         let value = prepare(peripheralID: id)
+        guard value.central.state != .ready else { return }
         value.central.start()
-        radio.start()
+        let mediaActive = callActive || sessions.values.contains(where: { $0.audio.running })
+        if !mediaActive { radio.start() }
         // Do not attach a disconnected peripheral while the radio is unknown:
         // its connect would be dropped, yet the session would look connecting.
         guard radio.poweredOn else { return }
         reconnectTasks.removeValue(forKey: id)?.cancel()
-        if let peer = radio.discoveredPeers.first(where: { $0.id == id }) {
+        // Do not cancel discovery/authentication (or CoreBluetooth's pending
+        // reconnect) merely because the hub's retry timer fired.
+        let idle = VoBLEAutoReconnectPolicy.shouldReconnect(enabled: enabled, known: true,
+            selected: true, state: value.central.state)
+        if !mediaActive, idle, let peer = radio.discoveredPeers.first(where: { $0.id == id }) {
             value.central.connect(peer)
-        } else if let peripheral = radio.peripheral(id) {
+        } else if !mediaActive, idle, let peripheral = radio.peripheral(id) {
             value.central.connect(VoBLEDiscoveredPeer(
                 id: id,
                 name: peripheral.name ?? "AirSIM Android",
@@ -302,10 +361,12 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
         }
         // A powered-off radio or an RPA change may leave us scanning. Retry with
         // capped backoff; a ready state cancels this task from the state sink.
+        let sleep = self.sleep
         reconnectTasks[id] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(10))
-            guard !Task.isCancelled, let self,
-                  self.enabled, self.isKnown(id), self.isReconnectTarget(id) else { return }
+            do { try await sleep(10) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTasks.removeValue(forKey: id)
+            guard self.enabled, self.isKnown(id), self.isReconnectTarget(id) else { return }
             if self.sessions[id]?.central.state != .ready {
                 self.scheduleReconnect(id)
             }
@@ -319,12 +380,12 @@ final class VoBLEDeviceHub: ObservableObject, VoBLECentralControlling {
         guard enabled, !pending.contains(where: { $0.id == peer.id }),
               sessions[peer.id]?.central.state != .ready, handshake != peer.id else { return }
         if !known {
-            // Names/RSSI are discovery hints, never identities. Probe at most 3
+            // Names/RSSI are discovery hints, never identities. Probe at most 3 per minute
             // rotated addresses, without granting media or permitting new pairing.
             guard !callActive, !sessions.values.contains(where: { $0.audio.running }),
                   recoveryCandidates[peer.id] == nil, recoveryCandidates.count < 3,
                   let agent = recoveryAgentID, bundle(for: agent) == nil,
-                  knownRecoveryAgent(agent) else { return }
+                  knownRecoveryAgent(agent), recoveryBudget.admit(peer.id, now: now()) else { return }
             recoveryCandidates[peer.id] = agent
         }
         pending.append(peer)

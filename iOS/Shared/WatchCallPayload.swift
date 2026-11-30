@@ -17,6 +17,10 @@ struct WatchCallPayload: Equatable, Sendable {
     let callerName: String?
     let transport: String?
     let updatedAt: Date
+    /// The iPhone accepted the answer (CXAnswerCallAction) for this call. Sent with
+    /// `.connecting` before any network work, so other ringing surfaces retire now
+    /// instead of waiting for Android ACTIVE. Optional on the wire: older Watches ignore it.
+    let answeredOnPhone: Bool
 
     var dictionary: [String: Any] {
         var value: [String: Any] = [
@@ -30,6 +34,7 @@ struct WatchCallPayload: Equatable, Sendable {
         if let number, !number.isEmpty { value["number"] = number }
         if let callerName, !callerName.isEmpty { value["caller_name"] = callerName }
         if let transport, !transport.isEmpty { value["transport"] = transport }
+        if answeredOnPhone { value["answered_on_phone"] = true }
         return value
     }
 
@@ -41,7 +46,8 @@ struct WatchCallPayload: Equatable, Sendable {
         number: String?,
         callerName: String?,
         transport: String? = nil,
-        updatedAt: Date
+        updatedAt: Date,
+        answeredOnPhone: Bool = false
     ) {
         self.callID = callID
         self.callUUID = callUUID
@@ -51,6 +57,7 @@ struct WatchCallPayload: Equatable, Sendable {
         self.callerName = callerName
         self.transport = transport
         self.updatedAt = updatedAt
+        self.answeredOnPhone = answeredOnPhone
     }
 
     /// Identity and presentation fields, excluding the timestamp used only for
@@ -64,6 +71,7 @@ struct WatchCallPayload: Equatable, Sendable {
             && number == other.number
             && callerName == other.callerName
             && transport == other.transport
+            && answeredOnPhone == other.answeredOnPhone
     }
 
     func matches(callID: String?, callUUID: UUID?) -> Bool {
@@ -90,11 +98,58 @@ struct WatchCallPayload: Equatable, Sendable {
             number: dictionary["number"] as? String,
             callerName: dictionary["caller_name"] as? String,
             transport: dictionary["transport"] as? String,
-            updatedAt: Date(timeIntervalSince1970: updatedAt)
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            answeredOnPhone: dictionary["answered_on_phone"] as? Bool ?? false
         )
     }
 }
+/// The accepted answer is a fact about one system-call UUID, not a transient packet.
+/// Keep it through ordinary snapshots, WC activation and AppModel cold-launch handoff.
+struct WatchPhoneAnswerTracker {
+    private var accepted: [UUID: WatchCallPayload] = [:]
+    private var order: [UUID] = []
+
+    mutating func applying(to payload: WatchCallPayload) -> WatchCallPayload {
+        guard let uuid = payload.callUUID else { return payload }
+        if payload.phase == .ended {
+            accepted.removeValue(forKey: uuid)
+            order.removeAll { $0 == uuid }
+            return payload
+        }
+        guard [.incoming, .connecting, .active].contains(payload.phase),
+              payload.answeredOnPhone || accepted[uuid] != nil else { return payload }
+        let result = payload.withPhoneAnswer(at: accepted[uuid]?.updatedAt)
+        if accepted[uuid] == nil { order.append(uuid) }
+        accepted[uuid] = result
+        while order.count > 32 { accepted.removeValue(forKey: order.removeFirst()) }
+        return result
+    }
+
+    func terminal(uuid: UUID, at now: Date = Date()) -> WatchCallPayload? {
+        guard let call = accepted[uuid] else { return nil }
+        return .init(callID: call.callID, callUUID: uuid, aliases: call.aliases, phase: .ended,
+            number: call.number, callerName: call.callerName, transport: call.transport, updatedAt: now)
+    }
+}
+
+extension WatchCallPayload {
+    func withPhoneAnswer(at timestamp: Date? = nil) -> Self {
+        .init(callID: callID, callUUID: callUUID, aliases: aliases,
+            phase: phase == .incoming ? .connecting : phase, number: number,
+            callerName: callerName, transport: transport,
+            updatedAt: Date(timeIntervalSinceReferenceDate: max(updatedAt.timeIntervalSinceReferenceDate,
+                timestamp?.timeIntervalSinceReferenceDate ?? updatedAt.timeIntervalSinceReferenceDate)),
+            answeredOnPhone: true)
+    }
+}
+
 enum WatchCallMirrorPolicy {
+    static func acceptsDelayedPhoneAnswer(_ incoming: WatchCallPayload, current: WatchCallPayload) -> Bool {
+        incoming.answeredOnPhone && incoming.phase == .connecting
+            && [.incoming, .connecting].contains(current.phase)
+            && incoming.callUUID != nil && incoming.callUUID == current.callUUID
+    }
+
     static func identityKeys(for payload: WatchCallPayload) -> Set<String> {
         var keys = Set(payload.aliases.filter { !$0.isEmpty })
         if !payload.callID.isEmpty { keys.insert(payload.callID) }
@@ -449,6 +504,14 @@ extension WatchCallMirrorPolicy {
     /// incoming pushes; its matching terminal mirror must still clear display.
     static func acceptsTerminalForDisplay(_ incoming: WatchCallPayload, current: WatchCallPayload) -> Bool {
         incoming.phase == .ended && incoming.matches(callID: current.callID, callUUID: current.callUUID)
+    }
+
+    /// The iPhone's answer signal tombstones the call (a late Watch VoIP push must not
+    /// ring again), yet the call is still being connected on the iPhone. Let exactly that
+    /// call's ACTIVE through once so the Watch shows it in progress rather than connecting.
+    static func acceptsPhoneOwnedProgress(_ incoming: WatchCallPayload, current: WatchCallPayload) -> Bool {
+        current.answeredOnPhone && incoming.phase == .active
+            && incoming.matches(callID: current.callID, callUUID: current.callUUID)
     }
 }
 

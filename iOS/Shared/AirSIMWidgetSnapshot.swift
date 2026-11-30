@@ -44,6 +44,13 @@ struct AndroidSIMSignal: Codable, Equatable, Hashable, Sendable {
         observedAtMS = (try? values?.decode(Double.self, forKey: .observedAtMS)) ?? 0
     }
     var expiresAt: Date { Date(timeIntervalSince1970: observedAtMS / 1000 + 300) }
+    /// Retained display evidence, never proof of a currently live radio or route.
+    /// A real unknown/removed sample still replaces it; do not fabricate zero bars.
+    func lastKnownLevel(at date: Date) -> Int? {
+        (0...4).contains(level) && observedAtMS.isFinite && observedAtMS > 0
+            && date.timeIntervalSince1970 * 1000 - observedAtMS >= -60_000 ? level : nil
+    }
+
     func freshLevel(at date: Date) -> Int? {
         let age = date.timeIntervalSince1970 * 1000 - observedAtMS
         return (0...4).contains(level) && observedAtMS.isFinite && observedAtMS > 0
@@ -57,21 +64,25 @@ struct SIMSignalSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
     let title: String
     let signal: AndroidSIMSignal?
     var phoneNumber: String? = nil
+    var carrierName: String? = nil
 
-    init(id: Int, title: String, signal: AndroidSIMSignal?, phoneNumber: String? = nil) {
+    init(id: Int, title: String, signal: AndroidSIMSignal?, phoneNumber: String? = nil, carrierName: String? = nil) {
         self.id = id; self.title = title; self.signal = signal; self.phoneNumber = phoneNumber
+        let carrier = carrierName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.carrierName = carrier.flatMap { $0.isEmpty ? nil : String($0.prefix(24)) }
     }
 
     // Compact internal snapshot encoding keeps all visible devices' SIM rows within
     // ActivityKit's budget. Android/Relay wire models are unchanged.
-    private enum Keys: String, CodingKey { case id = "i", title = "t", phoneNumber = "n", level = "l", observedAtMS = "a" }
-    private enum LegacyKeys: String, CodingKey { case id, title, signal, phoneNumber }
+    private enum Keys: String, CodingKey { case id = "i", title = "t", phoneNumber = "n", level = "l", observedAtMS = "a", carrierName = "c" }
+    private enum LegacyKeys: String, CodingKey { case id, title, signal, phoneNumber, carrierName }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: Keys.self)
         if values.contains(.id) {
             id = try values.decode(Int.self, forKey: .id)
             title = try values.decode(String.self, forKey: .title)
             phoneNumber = try values.decodeIfPresent(String.self, forKey: .phoneNumber)
+            carrierName = try values.decodeIfPresent(String.self, forKey: .carrierName)
             if let level = try? values.decode(Int.self, forKey: .level),
                let observed = try? values.decode(Double.self, forKey: .observedAtMS) {
                 signal = .init(level: level, observedAtMS: observed)
@@ -81,6 +92,7 @@ struct SIMSignalSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
             id = try old.decode(Int.self, forKey: .id)
             title = try old.decode(String.self, forKey: .title)
             phoneNumber = try old.decodeIfPresent(String.self, forKey: .phoneNumber)
+            carrierName = try old.decodeIfPresent(String.self, forKey: .carrierName)
             signal = try old.decodeIfPresent(AndroidSIMSignal.self, forKey: .signal)
         }
     }
@@ -89,17 +101,35 @@ struct SIMSignalSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
         try values.encode(id, forKey: .id)
         try values.encode(title, forKey: .title)
         try values.encodeIfPresent(phoneNumber, forKey: .phoneNumber)
+        try values.encodeIfPresent(carrierName, forKey: .carrierName)
         if let signal {
             try values.encode(signal.level, forKey: .level)
             try values.encode(signal.observedAtMS, forKey: .observedAtMS)
         }
     }
 
-    var withoutSignal: Self { .init(id: id, title: title, signal: nil, phoneNumber: phoneNumber) }
+    var withoutSignal: Self { .init(id: id, title: title, signal: nil, phoneNumber: phoneNumber, carrierName: carrierName) }
+
+    /// Unknown row identities are not physical SIM numbers; omit their badge.
+    var slotBadge: String? {
+        guard title.hasPrefix("SIM "), let value = Int(title.dropFirst(4)),
+              (1...99).contains(value) else { return nil }
+        return String(value)
+    }
+
+    var carrierLabel: String? {
+        switch carrierName {
+        case "中国移动": return "移动"
+        case "中国联通": return "联通"
+        case "中国电信": return "电信"
+        case "中国广电": return "广电"
+        default: return carrierName
+        }
+    }
 
     /// A missing transport response is not SIM removal. An explicit empty roster is.
-    static func displayRows(live: [Self]?, cached: [Self]?) -> [Self] {
-        live ?? (cached ?? []).map(\.withoutSignal)
+    static func displayRows(live: [Self]?, cached: [Self]?, allowCached: Bool = true) -> [Self] {
+        live ?? (allowCached ? cached ?? [] : []).map(\.withoutSignal)
     }
 }
 

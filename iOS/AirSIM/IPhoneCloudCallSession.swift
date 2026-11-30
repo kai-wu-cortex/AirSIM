@@ -1308,6 +1308,7 @@ final class IPhoneCloudCallSession {
     ) {
         guard let call else { return }
         lifecycleState = state
+        CallKitController.shared.observeCloudHistory(call, state: state, at: Date())
         onLifecycleEvent?(CallLifecycleEvent(
             callID: call.callID,
             callUUID: call.uuid,

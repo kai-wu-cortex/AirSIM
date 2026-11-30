@@ -645,6 +645,225 @@ private final class ReminderBackend: DeviceCallBackend {
 }
 
 @MainActor
+private final class FilteredIncomingHandler: CallKitActionHandling {
+    var failures = [String]()
+    var ends = 0
+    var backendEnds = 0
+    func callKitStart(number: String) async throws {}
+    func callKitAnswer(origin: CallAnswerOrigin) async throws {}
+    func callKitEnd() async throws { backendEnds += 1 }
+    func callKitSetMuted(_ muted: Bool) async {}
+    func callKitPlayDTMF(_ digits: String) async throws {}
+    func callKitAudioSessionDidActivate() async {}
+    func callKitAudioSessionDidDeactivate() {}
+    func callKitProviderDidReset() async {}
+    func callKitDidFail(_ message: String) { failures.append(message) }
+    func callKitCallDidEnd() { ends += 1 }
+}
+
+@MainActor
+final class CallKitIncomingFilterTests: XCTestCase {
+    private func incoming(_ id: String = "filtered") -> IncomingVoIPCall {
+        IncomingVoIPCall(bluetoothCallID: id, uuid: UUID(), generation: 1, number: "5550100", agentID: "A")
+    }
+    private func record(_ call: IncomingVoIPCall, ended: Bool = false) -> CallRecord {
+        CallRecord(id: call.callID, index: 0, direction: "incoming", state: ended ? "ended" : "incoming",
+            number: call.number, startedAt: Date(), updatedAt: Date(), endedAt: ended ? Date() : nil, missed: ended)
+    }
+
+    func testFocusAndBlockListRemainSilentWithoutEndingTheRemoteCall() async {
+        for code in [CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb, .filteredByBlockList] {
+            let controller = CallKitController(observesSystemCallbacks: false)
+            let handler = FilteredIncomingHandler()
+            controller.handler = handler; controller.setEnabled(true)
+            defer { controller.setEnabled(false) }
+            let call = incoming(), error = NSError(domain: CXErrorDomainIncomingCall, code: code.rawValue)
+            var reports = 0
+            let done = expectation(description: "filtered report completed")
+            controller.reportIncomingPush(call, systemReport: { _, _, callback in
+                reports += 1; callback(error)
+            }) { result in
+                XCTAssertEqual((result as NSError?)?.code, error.code); done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 2)
+            XCTAssertTrue(handler.failures.isEmpty)
+            XCTAssertEqual(handler.ends, 0); XCTAssertEqual(handler.backendEnds, 0)
+            XCTAssertTrue(controller.isAvailable)
+            XCTAssertFalse(controller.managesCurrentCall)
+            XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+            XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+            // A LAN/BLE poll of the same call cannot override the system decision.
+            controller.synchronize(call: record(call), previous: nil, callerName: nil)
+            XCTAssertEqual(reports, 1)
+            XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+            let repeated = expectation(description: "local repeat completes without re-report")
+            controller.reportIncomingPush(call) { result in
+                XCTAssertEqual((result as NSError?)?.code, error.code); repeated.fulfill()
+            }
+            await fulfillment(of: [repeated], timeout: 2)
+            XCTAssertEqual(reports, 1)
+        }
+    }
+
+    func testGenuineFailuresAndOtherDomainsStillSurfaceAnError() async {
+        for error in [NSError(domain: CXErrorDomainIncomingCall, code: CXErrorCodeIncomingCallError.Code.unknown.rawValue),
+                      NSError(domain: "transport-test", code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue),
+                      NSError(domain: CXErrorDomainIncomingCall, code: CXErrorCodeIncomingCallError.Code.unentitled.rawValue)] {
+            let controller = CallKitController(observesSystemCallbacks: false)
+            let handler = FilteredIncomingHandler()
+            controller.handler = handler; controller.setEnabled(true)
+            defer { controller.setEnabled(false) }
+            let done = expectation(description: "real failure")
+            controller.reportIncomingPush(incoming(), systemReport: { _, _, callback in callback(error) }) { result in
+                XCTAssertNotNil(result); done.fulfill()
+            }
+            await fulfillment(of: [done], timeout: 2)
+            XCTAssertEqual(handler.failures.count, 1)
+            XCTAssertTrue(handler.failures[0].hasPrefix("系统来电界面启动失败："))
+            XCTAssertFalse(controller.suppressesInAppIncomingRingtone)
+        }
+    }
+
+    func testRealTerminalClearsFilterAndNextIncomingCallCanBeReported() async {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let first = incoming()
+        let filtered = expectation(description: "filtered")
+        controller.reportIncomingPush(first, systemReport: { _, _, done in
+            done(NSError(domain: CXErrorDomainIncomingCall, code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue))
+        }) { _ in filtered.fulfill() }
+        await fulfillment(of: [filtered], timeout: 2)
+        controller.synchronize(call: nil, previous: record(first, ended: true), callerName: nil)
+        XCTAssertNil(controller.currentSystemCallUUID)
+        XCTAssertFalse(controller.suppressesInAppIncomingRingtone)
+        XCTAssertEqual(handler.ends, 1); XCTAssertEqual(handler.backendEnds, 0)
+        controller.synchronize(call: record(first), previous: nil, callerName: nil)
+        XCTAssertNil(controller.currentSystemCallUUID, "A late poll must not revive the ended call")
+        let next = incoming("next"), reported = expectation(description: "next report")
+        controller.reportIncomingPush(next, systemReport: { _, _, done in done(nil) }) { error in
+            XCTAssertNil(error); reported.fulfill()
+        }
+        await fulfillment(of: [reported], timeout: 2)
+        XCTAssertEqual(controller.currentSystemCallUUID, next.uuid)
+        XCTAssertTrue(controller.managesCurrentCall)
+        XCTAssertTrue(handler.failures.isEmpty)
+    }
+
+    func testLateFilteredCallbackCannotChangeAnotherCall() async {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let old = incoming("old"), next = incoming("new")
+        var staleCallback: ((Error?) -> Void)?, oldCompletions = 0
+        controller.reportIncomingPush(old, systemReport: { _, _, done in staleCallback = done }) { _ in oldCompletions += 1 }
+        controller.synchronize(call: nil, previous: record(old, ended: true), callerName: nil)
+        XCTAssertEqual(oldCompletions, 1)
+        let reported = expectation(description: "new call")
+        controller.reportIncomingPush(next, systemReport: { _, _, done in
+            staleCallback?(NSError(domain: CXErrorDomainIncomingCall, code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue))
+            done(nil)
+        }) { error in XCTAssertNil(error); reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        XCTAssertEqual(controller.currentSystemCallUUID, next.uuid)
+        XCTAssertTrue(controller.managesCurrentCall)
+        XCTAssertTrue(handler.failures.isEmpty)
+        XCTAssertEqual(oldCompletions, 1)
+        XCTAssertEqual(handler.backendEnds, 0)
+    }
+
+    func testFilteredVoIPDeliveryStillReportsAndCompletesExactlyOnce() async {
+        let keys = [CloudSignalingPreference.key, RelayEgressGate.persistenceKey]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        UserDefaults.standard.set(true, forKey: keys[0]); UserDefaults.standard.set(false, forKey: keys[1])
+        defer { for (key, value) in zip(keys, saved) { UserDefaults.standard.set(value, forKey: key) } }
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let call = incoming(), error = NSError(domain: CXErrorDomainIncomingCall,
+            code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue)
+        let payload: [AnyHashable: Any] = ["event": "incoming_call", "call_id": call.callID,
+            "call_uuid": call.uuid.uuidString, "agent_id": "A", "expires_at": Date().addingTimeInterval(60).timeIntervalSince1970]
+        var reports = 0, ends = 0, completions = 0
+        let completed = expectation(description: "push completed")
+        controller.receiveVoIPPush(payload, systemReport: { _, _, done in
+            reports += 1; done(error); done(error)
+        }, systemEnd: { _ in ends += 1 }, completion: { completions += 1; completed.fulfill() })
+        XCTAssertEqual(reports, 1, "PushKit must report before returning even in Focus")
+        await fulfillment(of: [completed], timeout: 2)
+        let repeatDone = expectation(description: "repeat push completed")
+        controller.receiveVoIPPush(payload, systemReport: { _, _, done in reports += 1; done(error) },
+            systemEnd: { _ in ends += 1 }, completion: { completions += 1; repeatDone.fulfill() })
+        await fulfillment(of: [repeatDone], timeout: 2)
+        XCTAssertEqual(reports, 2); XCTAssertEqual(completions, 2); XCTAssertEqual(ends, 0)
+        XCTAssertTrue(handler.failures.isEmpty)
+        XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+    }
+
+    func testFilteredOwnedCallKeepsMissedHistoryWithoutAlertToneOrHangup() async throws {
+        // Exercise AppModel's separate report-completion error path and actual
+        // history persistence, with only CallKit and the remote device mocked.
+        var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let originalArguments = arguments
+        arguments.removeValue(forKey: ConnectionModePreference.key)
+        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let oldMode = ConnectionModePreference.selected()
+        defer {
+            ConnectionModePreference.set(oldMode)
+            UserDefaults.standard.setVolatileDomain(originalArguments, forName: UserDefaults.argumentDomain)
+        }
+        for mode in [AirSIMConnectionMode.vowlan, .bluetooth] {
+            ConnectionModePreference.set(mode)
+            let transport: CallTransport = mode == .bluetooth ? .bluetooth : .vowlan
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = LocalHistoryStore(directoryURL: directory), output = FixtureToneOutput(), backend = ReminderBackend()
+            var reports = 0
+            let controller = CallKitController(observesSystemCallbacks: false, incomingCallReporter: { _, _, done in
+                reports += 1
+                done(NSError(domain: CXErrorDomainIncomingCall, code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue))
+            })
+            let model = AppModel(audioController: AudioSessionController(toneOutput: output),
+                deviceBackend: { _, _ in backend }, callKitController: controller, historyStore: store)
+            controller.setEnabled(true)
+            defer { model.stop(); controller.setEnabled(false) }
+            let event = DeviceCallEvent(agentID: "A", callID: "focus-history", state: .ringing,
+                transport: transport, transportEpoch: 1, number: "5550100", direction: "incoming")
+            _ = model.receiveOwnedCallEvent(event)
+            let uuid = try XCTUnwrap(controller.currentSystemCallUUID)
+            let callID = try XCTUnwrap(model.remoteCall?.id)
+            let done = expectation(description: "model filter completion")
+            controller.reportIncomingPush(IncomingVoIPCall(bluetoothCallID: callID, uuid: uuid,
+                generation: 1, number: "5550100", agentID: "A")) { error in
+                    XCTAssertNotNil(error); done.fulfill()
+                }
+            await fulfillment(of: [done], timeout: 2)
+            _ = model.receiveOwnedCallEvent(event)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertFalse(output.isPlaying); XCTAssertEqual(output.plays, 0)
+            XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+            XCTAssertEqual(reports, 1)
+            XCTAssertTrue(store.loadCallHistory().isEmpty, "Filtering is not a remote hangup")
+            let ended = DeviceCallEvent(agentID: "A", callID: "focus-history", state: .ended,
+                transport: transport, transportEpoch: 1, number: "5550100", direction: "incoming")
+            _ = model.receiveOwnedCallEvent(ended)
+            _ = model.receiveOwnedCallEvent(ended)
+            let history = store.loadCallHistory()
+            XCTAssertEqual(history.count, 1)
+            XCTAssertEqual(history.first?.missed, true)
+            XCTAssertNil(history.first?.connectedAt)
+            XCTAssertEqual(history.first?.sourceAgentID, "A")
+            XCTAssertNil(controller.currentSystemCallUUID)
+            XCTAssertNil(model.remoteCall)
+            XCTAssertTrue(backend.ended.isEmpty); XCTAssertTrue(backend.answered.isEmpty)
+        }
+    }
+}
+
+@MainActor
 private final class PendingSystemAnswerHandler: CallKitActionHandling {
     var onAnswer: (() -> Void)?
     private var continuation: CheckedContinuation<Void, Never>?
@@ -784,4 +1003,255 @@ final class PushKitDeliveryRegressionTests: XCTestCase {
         XCTAssertEqual(completions, 1)
         XCTAssertNil(controller.currentSystemCallUUID)
     }
+}
+
+@MainActor
+final class CallKitHistoryTests: XCTestCase {
+    private func makeStore() -> LocalHistoryStore {
+        LocalHistoryStore(directoryURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("CallKitHistoryTests-\(UUID().uuidString)"))
+    }
+
+    func testColdIncomingCallPersistsWithoutAppModel() async throws {
+        let store = makeStore()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: store)
+        controller.setEnabled(true)
+        let incoming = IncomingVoIPCall(bluetoothCallID: "incoming-a", uuid: UUID(), generation: 1,
+            number: "2025550100", agentID: "A")
+        let reported = expectation(description: "system incoming reported")
+        controller.reportIncomingPush(incoming, systemReport: { _, _, completion in completion(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        controller.reportCurrentCallEnded(reason: .unanswered)
+        let history = store.loadCallHistory()
+        XCTAssertEqual(history.count, 1, "CallKit-only cold launch must not depend on AppModel or a later LAN poll")
+        let saved = try XCTUnwrap(history.first)
+        XCTAssertEqual(saved.number, "2025550100")
+        XCTAssertEqual(saved.sourceAgentID, "A")
+        XCTAssertEqual(saved.direction, "incoming")
+        XCTAssertTrue(saved.missed)
+        XCTAssertNotNil(saved.endedAt)
+        controller.reportCurrentCallEnded(reason: .unanswered)
+        XCTAssertEqual(store.loadCallHistory().count, 1)
+    }
+
+    func testOutgoingSystemCallPersistsConnectedEvidence() async throws {
+        let store = makeStore()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: store)
+        controller.setEnabled(true)
+        let uuid = UUID()
+        try await controller.startOutgoingCall(number: "2025550101", intentID: uuid, systemStart: { _ in })
+        let start = Date().addingTimeInterval(-30), connected = Date().addingTimeInterval(-20)
+        var record = CallRecord(id: "telecom-outgoing", index: 0, direction: "outgoing", state: "active",
+            number: "2025550101", startedAt: start, updatedAt: connected, endedAt: nil, missed: false)
+        record.connectedAt = connected; record.slotIndex = 1; record.sourceAgentID = "B"
+        controller.synchronizeOwnedCall(record, uuid: uuid, agentID: "B")
+        controller.reportCurrentCallEnded(reason: .remoteEnded)
+        let history = store.loadCallHistory()
+        XCTAssertEqual(history.count, 1)
+        let saved = try XCTUnwrap(history.first)
+        XCTAssertEqual(saved.direction, "outgoing")
+        XCTAssertEqual(saved.sourceAgentID, "B")
+        XCTAssertEqual(saved.slotIndex, 1)
+        XCTAssertEqual(try XCTUnwrap(saved.connectedAt).timeIntervalSince1970, connected.timeIntervalSince1970, accuracy: 1)
+        XCTAssertFalse(saved.missed)
+        XCTAssertGreaterThan(saved.connectedDuration ?? 0, 19)
+    }
+}
+
+
+@MainActor
+final class CallKitHistoryReconciliationTests: XCTestCase {
+    private func store(_ directory: URL? = nil) -> LocalHistoryStore {
+        LocalHistoryStore(directoryURL: directory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("CallKitHistoryReconciliation-\(UUID().uuidString)"))
+    }
+
+    private func incoming(agent: String = "A", id: String = "incoming", slot: Int = 1) throws -> IncomingVoIPCall {
+        try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": id,
+            "call_uuid": UUID().uuidString, "agent_id": agent, "number": "2025550100", "slot_index": slot])
+    }
+
+    private func report(_ incoming: IncomingVoIPCall, to controller: CallKitController) async {
+        controller.setEnabled(true)
+        let done = expectation(description: "reported")
+        controller.reportIncomingPush(incoming, systemReport: { _, _, callback in callback(nil) }) { _ in done.fulfill() }
+        await fulfillment(of: [done], timeout: 2)
+    }
+
+    func testCloudIncomingActivePreservesSIMAndConnectedTime() async throws {
+        let history = store(), call = try incoming()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        await report(call, to: controller)
+        let connected = Date().addingTimeInterval(-12)
+        controller.observeCloudHistory(call, state: .active, at: connected)
+        controller.reportCurrentCallEnded(reason: .remoteEnded)
+        let saved = try XCTUnwrap(history.loadCallHistory().first)
+        XCTAssertEqual(try XCTUnwrap(saved.connectedAt).timeIntervalSince1970, connected.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(saved.slotIndex, 1)
+        XCTAssertFalse(saved.missed)
+        XCTAssertGreaterThan(saved.connectedDuration ?? 0, 11)
+    }
+
+    func testCloudOutgoingDifferentUUIDAndLateOldEventsCannotRewriteNextCall() async throws {
+        let history = store()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        controller.setEnabled(true)
+        let systemUUID = UUID()
+        let cloud = try IncomingVoIPCall(outgoingCallID: "outgoing-command", uuid: UUID(), number: "2025550101",
+            secret: String(repeating: "x", count: 32), mediaURL: URL(string: "wss://example.invalid/media")!, agentID: "B")
+        try await controller.startOutgoingCall(number: "2025550101", intentID: systemUUID, systemStart: { _ in })
+        controller.bindCloudHistory(cloud, systemUUID: systemUUID, slotIndex: 0)
+        let connected = Date().addingTimeInterval(-3)
+        controller.observeCloudHistory(cloud, state: .active, at: connected)
+        controller.reportCurrentCallEnded(reason: .remoteEnded)
+        let nextUUID = UUID()
+        try await controller.startOutgoingCall(number: "2025550102", intentID: nextUUID, systemStart: { _ in })
+        controller.bindCloudHistory(cloud, systemUUID: systemUUID)
+        controller.observeCloudHistory(cloud, state: .active, at: Date())
+        controller.reportCurrentCallEnded(reason: .failed)
+        let records = history.loadCallHistory()
+        XCTAssertEqual(records.count, 2)
+        let first = try XCTUnwrap(records.first { $0.number == "2025550101" })
+        XCTAssertEqual(first.direction, "outgoing")
+        XCTAssertEqual(first.sourceAgentID, "B"); XCTAssertEqual(first.slotIndex, 0)
+        XCTAssertEqual(try XCTUnwrap(first.connectedAt).timeIntervalSince1970, connected.timeIntervalSince1970, accuracy: 1)
+        let next = try XCTUnwrap(records.first { $0.number == "2025550102" })
+        XCTAssertNil(next.connectedAt); XCTAssertNil(next.sourceAgentID)
+    }
+
+    func testSystemAnswerAndHangupWithoutActiveDoesNotInventConnectedDuration() async throws {
+        let history = store(), call = try incoming()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler
+        await report(call, to: controller)
+        let provider = CXProvider(configuration: CXProviderConfiguration())
+        let answer = CXAnswerCallAction(call: call.uuid)
+        controller.provider(provider, perform: answer)
+        for _ in 0..<40 where !controller.currentCallIsAnswered { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(controller.currentCallIsAnswered)
+        let end = CXEndCallAction(call: call.uuid)
+        controller.provider(provider, perform: end)
+        for _ in 0..<40 where history.loadCallHistory().isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        let saved = try XCTUnwrap(history.loadCallHistory().first)
+        XCTAssertFalse(saved.missed)
+        XCTAssertNil(saved.connectedAt); XCTAssertNil(saved.connectedDuration)
+        XCTAssertEqual(handler.backendEnds, 1)
+        controller.provider(provider, perform: CXEndCallAction(call: call.uuid))
+        await Task.yield()
+        XCTAssertEqual(history.loadCallHistory().count, 1)
+    }
+
+    func testNativeProviderStartWithoutAppDialStillCreatesHistory() async throws {
+        let history = store()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler; controller.setEnabled(true)
+        let uuid = UUID(), provider = CXProvider(configuration: CXProviderConfiguration())
+        let start = CXStartCallAction(call: uuid, handle: CXHandle(type: .phoneNumber, value: "2025550103"))
+        controller.provider(provider, perform: start)
+        for _ in 0..<40 where controller.currentSystemCallUUID == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(controller.currentSystemCallUUID, uuid)
+        controller.reportCurrentCallEnded(reason: .remoteEnded)
+        let saved = try XCTUnwrap(history.loadCallHistory().first)
+        XCTAssertEqual(saved.number, "2025550103"); XCTAssertEqual(saved.direction, "outgoing")
+        XCTAssertFalse(saved.missed)
+    }
+
+    func testSeparateWritersAndAuthoritativeHistoryKeepOneScopedCall() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let foreground = store(directory), background = store(directory)
+        let date = Date()
+        var fallback = CallRecord(id: "backend", index: 0, direction: "incoming", state: "ended", number: "2025550100",
+            startedAt: date.addingTimeInterval(-20), updatedAt: date, endedAt: date, missed: false,
+            connectedAt: date.addingTimeInterval(-10), historyEstimated: true, slotIndex: 1)
+        _ = background.ingestCallHistory([fallback.scopedHistory(to: "A")])
+        var verified = CallRecord(id: "backend", index: 1, direction: "incoming", state: "ended", number: "2025550100",
+            startedAt: date.addingTimeInterval(-25), updatedAt: date.addingTimeInterval(-1), endedAt: date,
+            missed: true, androidID: "telecom")
+        _ = foreground.ingestCallHistory([verified.scopedHistory(to: "A"), verified.scopedHistory(to: "B")])
+        fallback = CallRecord(id: "backend", index: 0, direction: "incoming", state: "ended", number: "2025550100",
+            startedAt: date, updatedAt: date.addingTimeInterval(1), endedAt: date, missed: true, historyEstimated: true)
+        _ = background.ingestCallHistory([fallback.scopedHistory(to: "A")])
+        let records = foreground.loadCallHistory()
+        XCTAssertEqual(records.count, 2, "The same backend ID on another device must remain separate")
+        verified = try XCTUnwrap(records.first { $0.sourceAgentID == "A" })
+        XCTAssertEqual(verified.androidID, "telecom")
+        XCTAssertNotEqual(verified.historyEstimated, true)
+        XCTAssertEqual(verified.slotIndex, 1)
+        XCTAssertNotNil(verified.connectedAt); XCTAssertFalse(verified.missed)
+    }
+
+    func testUnreadableHistoryIsNotOverwrittenByNewCall() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let history = store(directory), file = directory.appendingPathComponent("call-history.json")
+        let corrupt = Data("incomplete history".utf8)
+        try corrupt.write(to: file)
+        let date = Date()
+        let record = CallRecord(id: "new", index: 0, direction: "outgoing", state: "ended", number: nil,
+            startedAt: date, updatedAt: date, endedAt: date, missed: false)
+        XCTAssertNil(history.ingestCallHistory([record]))
+        XCTAssertEqual(try Data(contentsOf: file), corrupt)
+    }
+
+    func testWithdrawalDoesNotWriteEndedHistoryForStillRingingCall() async throws {
+        let history = store(), call = try incoming()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        await report(call, to: controller)
+        controller.withdrawLocalPresentation(uuid: call.uuid)
+        XCTAssertTrue(history.loadCallHistory().isEmpty)
+    }
+
+    func testAppModelRefreshesAfterBackgroundHistoryWrite() async throws {
+        let history = store(), call = try incoming()
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            deviceBackend: { _, _ in ReminderBackend() }, callKitController: controller, historyStore: history)
+        defer { model.stop() }
+        // Emulate the cold-launch handler owning callbacks while the list already exists.
+        let handler = FilteredIncomingHandler()
+        controller.handler = handler
+        await report(call, to: controller)
+        controller.reportCurrentCallEnded(reason: .unanswered)
+        for _ in 0..<40 where model.callHistory.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(model.callHistory.count, 1)
+        XCTAssertEqual(model.callHistory.first?.sourceAgentID, "A")
+        XCTAssertEqual(model.callHistory.first?.missed, true)
+    }
+
+    func testSeenMissedCallDoesNotBecomeUnreadAfterCanonicalIdentityArrives() throws {
+        let history = store(), date = Date()
+        var record = CallRecord(id: "backend", index: 0, direction: "incoming", state: "ended", number: nil,
+            startedAt: date, updatedAt: date, endedAt: date, missed: true, historyEstimated: true)
+        let original = try XCTUnwrap(history.ingestCallHistory([record.scopedHistory(to: "A")]))
+        XCTAssertEqual(history.unseenMissedCallIDs(in: original).count, 1)
+        XCTAssertTrue(history.markMissedCallsSeen(original))
+        record.androidID = "telecom"; record.historyEstimated = false
+        let merged = try XCTUnwrap(history.ingestCallHistory([record.scopedHistory(to: "A")]))
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertTrue(history.unseenMissedCallIDs(in: merged).isEmpty)
+    }
+
+    func testDeletingVisibleSelectionKeepsNewBackgroundCall() throws {
+        let history = store(), date = Date()
+        let old = CallRecord(id: "old", index: 0, direction: "incoming", state: "ended", number: nil,
+            startedAt: date, updatedAt: date, endedAt: date, missed: true)
+        let new = CallRecord(id: "new", index: 0, direction: "outgoing", state: "ended", number: nil,
+            startedAt: date, updatedAt: date, endedAt: date, missed: false)
+        _ = history.ingestCallHistory([old])
+        let selected = Set(history.loadCallHistory().map(\.id))
+        _ = history.ingestCallHistory([new])
+        XCTAssertEqual(history.deleteCallHistory(ids: selected)?.map(\.id), ["new"])
+    }
+
+    func testVirtualDashboardCallIsNotSavedAsCellularHistory() async throws {
+        let history = store()
+        let call = try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": "virtual",
+            "call_uuid": UUID().uuidString, "virtual_call": true, "tts_text": "Test"])
+        let controller = CallKitController(observesSystemCallbacks: false, historyStore: history)
+        await report(call, to: controller)
+        controller.reportCurrentCallEnded(reason: .remoteEnded)
+        XCTAssertTrue(history.loadCallHistory().isEmpty)
+    }
+
 }

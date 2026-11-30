@@ -82,6 +82,9 @@ struct SMSNavigationFixture {
         let model = AppModel(contactStore: ContactStore(fetcher: NavigationContactFetcher(), cache: contactCache),
                              historyStore: history)
         model.messages = history.loadMessages()
+        if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_NOTIFICATION"] == "1" {
+            IncomingSMSPresentationRequest.markPending(sender: "sms-navigation-fixture")
+        }
         if ProcessInfo.processInfo.environment["AIRSIM_UI_RECENTS"] == "1" {
             let now = Date()
             var calls = [CallRecord(id: "recent-a", index: 0, direction: "incoming", state: "ended", number: "13800138000", startedAt: now, updatedAt: now, endedAt: now, missed: true),

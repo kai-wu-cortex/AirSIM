@@ -336,4 +336,35 @@ do {
           "Existing local media failure handling is retained")
     check(WatchReliabilityPolicy.mediaFailure("active", phase: .incoming) == nil, "Successful status is not a failure")
 } catch { fatalError("Watch answer refusal fixture failed: \(error)") }
+do {
+    let uuid = UUID(), secondUUID = UUID(), now = Date()
+    func payload(_ phase: WatchCallPhase, accepted: Bool = false, id: UUID? = nil, time: Double = 0) -> WatchCallPayload {
+        .init(callID: "same-backend-id", callUUID: id ?? uuid, phase: phase, number: nil,
+              callerName: nil, updatedAt: now.addingTimeInterval(time), answeredOnPhone: accepted)
+    }
+    var tracker = WatchPhoneAnswerTracker()
+    let accepted = tracker.applying(to: payload(.connecting, accepted: true))
+    check(WatchCallPayload(dictionary: accepted.dictionary)?.answeredOnPhone == true, "Phone acceptance wire round-trip")
+    check(WatchCallPayload(dictionary: payload(.incoming).dictionary)?.answeredOnPhone == false, "Old wire defaults false")
+    let latest = tracker.applying(to: payload(.connecting, time: 2))
+    check(latest.answeredOnPhone, "Later ordinary snapshot retains accepted fact for WC reconnect")
+    let reordered = tracker.applying(to: payload(.incoming, time: -2))
+    check(reordered.phase == .connecting && reordered.answeredOnPhone, "Late ring snapshot cannot restore ringing")
+    check(reordered.updatedAt.timeIntervalSince(latest.updatedAt) >= 0, "Accepted snapshot timestamp cannot go backwards")
+    check(!tracker.applying(to: payload(.incoming, id: secondUUID)).answeredOnPhone, "Reused backend ID must not stop another call")
+    let laterOrdinary = payload(.connecting, time: 2)
+    check(WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: laterOrdinary), "Late accepted event survives earlier ordinary arrival")
+    check(!WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: payload(.incoming, id: secondUUID)), "Late accepted event cannot touch another UUID")
+    check(!WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: payload(.ended)), "Late accepted event cannot revive terminal")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: false, answering: false) == .answeredElsewhere, "Accepted phone answer immediately retires Watch ringing")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: false, answering: true) == nil, "Watch's own answer in progress wins")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: true, answering: false) == nil, "Active Watch audio retained")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: payload(.connecting), outgoing: false, answered: false, answering: false) == nil, "Ordinary connecting is not acceptance")
+    check(WatchCallMirrorPolicy.acceptsPhoneOwnedProgress(payload(.active, time: 3), current: latest), "Phone active can update accepted display after tombstoning")
+    let terminal = tracker.terminal(uuid: uuid)!
+    check(terminal.phase == .ended, "Cold/foreground handoff reset emits same UUID terminal")
+    _ = tracker.applying(to: terminal)
+    check(tracker.terminal(uuid: uuid) == nil, "Terminal clears accepted memory")
+    check(!tracker.applying(to: payload(.connecting, id: secondUUID)).answeredOnPhone, "Next call remains independent")
+}
 print("Watch reliability checks passed: \(assertionCount) assertions")

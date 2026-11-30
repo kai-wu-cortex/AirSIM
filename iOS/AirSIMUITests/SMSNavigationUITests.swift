@@ -709,3 +709,78 @@ extension SettingsJourneyUITests {
         testLargeTypeCategoryNavigationAndScreenshots()
     }
 }
+
+
+final class CallSMSMultitaskingUITests: XCTestCase {
+    @MainActor private func launchCall(openNotification: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_CALL"] = "active"
+        if openNotification { app.launchEnvironment["AIRSIM_UI_SMS_NOTIFICATION"] = "1" }
+        app.launch()
+        // A previous unit-test host may have requested notification permission.
+        // Handle that simulator-only system prompt before asserting hit targets.
+        let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        if alert.waitForExistence(timeout: 1),
+           alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "AirSIM")).firstMatch.exists,
+           alert.buttons["允许"].exists {
+            alert.buttons["允许"].tap()
+        }
+        return app
+    }
+
+    @MainActor func testMinimizeAllowsSwitchingTabsAndRestoringCall() {
+        let app = launchCall()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["call.minimize"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.tabBars.buttons["短信"].isHittable)
+        app.buttons["call.minimize"].tap()
+        XCTAssertTrue(app.buttons["call.return"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["联系人"].tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
+        app.tabBars.buttons["短信"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["挂断"].isHittable)
+    }
+
+    @MainActor func testReplyDraftAndKeyboardSurviveReturningToCall() {
+        let app = launchCall()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 10))
+        app.buttons["call.messages"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        reply.tap(); reply.typeText("draft during call")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "call-sms-reply-with-keyboard"; screenshot.lifetime = .keepAlways; add(screenshot)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["挂断"].isHittable)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        app.buttons["call.messages"].tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertEqual(reply.value as? String, "draft during call")
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        // Draft only: do not send an SMS or initiate a call from this fixture.
+    }
+
+    @MainActor func testSMSNotificationOpensConversationUnderOngoingCall() {
+        let app = launchCall(openNotification: true)
+        defer { app.terminate() }
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        XCTAssertFalse(app.buttons["call.minimize"].exists)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.minimize"].waitForExistence(timeout: 5))
+    }
+}

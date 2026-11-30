@@ -3,6 +3,25 @@ import XCTest
 
 @MainActor
 final class DeviceCallActionRouterTests: XCTestCase {
+    func testPhoneAcceptedSnapshotSurvivesReconnectAndOldCallTerminal() {
+        let coordinator = WatchCallCoordinator(), a = UUID(), b = UUID(), now = Date()
+        coordinator.publish(callID: "A", callUUID: a, phase: .connecting, number: nil,
+            callerName: nil, updatedAt: now, answeredOnPhone: true)
+        coordinator.publish(callID: "A", callUUID: a, phase: .incoming, number: nil,
+            callerName: nil, updatedAt: now.addingTimeInterval(1))
+        coordinator.refreshMediaPolicy()
+        XCTAssertEqual(coordinator.lastPayload?.phase, .connecting)
+        XCTAssertEqual(coordinator.lastPayload?.answeredOnPhone, true)
+        coordinator.publish(callID: "B", callUUID: b, phase: .incoming, number: nil, callerName: nil)
+        coordinator.endPhoneAnswer(uuid: a)
+        XCTAssertEqual(coordinator.lastPayload?.callUUID, b)
+        XCTAssertEqual(coordinator.lastPayload?.phase, .incoming)
+        XCTAssertEqual(coordinator.lastPayload?.answeredOnPhone, false)
+        coordinator.publish(callID: "A", callUUID: UUID(), phase: .incoming, number: nil, callerName: nil)
+        XCTAssertEqual(coordinator.lastPayload?.answeredOnPhone, false, "Backend ID reuse cannot inherit acceptance")
+    }
+
+
     func testCloudHandoffReleasesOnlyIdleAliasWithoutEndingAndroidCall() async throws {
         let context = DeviceCallContext(), backend = DeviceBackendProbe(id: "A")
         let router = DeviceCallActionRouter(context: context) { _, _ in backend }

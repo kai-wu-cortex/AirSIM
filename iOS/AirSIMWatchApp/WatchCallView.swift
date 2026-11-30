@@ -333,7 +333,6 @@ private struct WatchSMSConversationView: View {
                 .buttonStyle(.borderedProminent)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(.regularMaterial)
             }
         }
         .sheet(isPresented: $replying) {

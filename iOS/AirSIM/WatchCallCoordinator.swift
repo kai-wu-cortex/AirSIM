@@ -10,6 +10,7 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
 
     private var session: WCSession?
     private(set) var lastPayload: WatchCallPayload?
+    private var phoneAnswers = WatchPhoneAnswerTracker()
     private var lastCloudMediaAllowed: Bool?
     private var pendingWatchDialID: UUID?
     private var cancelledWatchDialIDs = Set<UUID>()
@@ -136,12 +137,13 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     func publish(
         callID: String, callUUID: UUID?, aliases: [String] = [], phase: WatchCallPhase,
         number: String?, callerName: String?, transport: String? = nil,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(), answeredOnPhone: Bool = false
     ) {
         start()
         publish(WatchCallPayload(
             callID: callID, callUUID: callUUID, aliases: aliases, phase: phase,
-            number: number, callerName: callerName, transport: transport, updatedAt: updatedAt
+            number: number, callerName: callerName, transport: transport, updatedAt: updatedAt,
+            answeredOnPhone: answeredOnPhone
         ))
     }
 
@@ -157,7 +159,8 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     }
 
     @MainActor
-    private func publish(_ payload: WatchCallPayload) {
+    private func publish(_ incoming: WatchCallPayload) {
+        let payload = phoneAnswers.applying(to: incoming)
         if payload.phase == .ended,
            let localWatchCall,
            payload.matches(callID: localWatchCall.callID, callUUID: localWatchCall.uuid) {
@@ -180,6 +183,13 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         lastPayload = payload
         lastCloudMediaAllowed = CloudModePreference.isEnabled()
         send(payload)
+    }
+
+    /// CallKit reset can happen before AppModel exists, or after it took over.
+    /// Only a UUID previously accepted on this phone is retired here.
+    @MainActor
+    func endPhoneAnswer(uuid: UUID) {
+        if let terminal = phoneAnswers.terminal(uuid: uuid) { publish(terminal) }
     }
 
     @MainActor
@@ -366,7 +376,7 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         if message["action"] as? String == "watch_sms_reply_options" {
             let slots = model.localDevices.metadata(for: agentID)?.simSlots ?? []
             let options = WatchSMSReplyOptions(recipient: recipient, slots: slots.map {
-                .init(id: $0.id, label: $0.slotIndex.map { "SIM \($0 + 1)" } ?? $0.label, carrier: $0.carrierName)
+                .init(id: $0.id, label: $0.displaySlotTitle, carrier: $0.carrierName)
             }, selectedID: model.selectedSMSSlotID(for: agentID, recipient: recipient))
             guard let data = try? JSONEncoder().encode(options) else { fail("无法读取发送卡"); return }
             replyHandler(["ok": true, "options": data])

@@ -92,8 +92,8 @@ final class WatchCallSession: NSObject, ObservableObject {
         microphoneStatus = "模拟界面"
         companionReachable = true
         let rows = [
-            WatchSMSRow(id: "fixture-1", agentID: "fixture-agent", sender: "测试联系人", preview: "这是一条模拟短信，用于检查手表阅读体验。", timestamp: Date(), sim: "SIM 2", outgoing: false, unread: true),
-            WatchSMSRow(id: "fixture-out", agentID: "fixture-agent", sender: "测试联系人", preview: "好的，这是我发送的模拟回复。", timestamp: Date().addingTimeInterval(-20), sim: "SIM 1", outgoing: true, unread: false),
+            WatchSMSRow(id: "fixture-1", agentID: "fixture-agent", sender: "13800000000", preview: "这是一条模拟短信，用于检查手表阅读体验。", timestamp: Date(), sim: "SIM 2", outgoing: false, unread: true),
+            WatchSMSRow(id: "fixture-out", agentID: "fixture-agent", sender: "13800000000", preview: "好的，这是我发送的模拟回复。", timestamp: Date().addingTimeInterval(-20), sim: "SIM 1", outgoing: true, unread: false),
             WatchSMSRow(id: "fixture-2", agentID: "fixture-agent", sender: "运营商服务", preview: "模拟长短信：中文、换行和数字 123456。", timestamp: Date().addingTimeInterval(-3600), sim: "SIM 1", outgoing: false, unread: false)]
         smsPage = WatchSMSPage(devices: [.init(id: "fixture-agent", name: "模拟安卓")], selectedAgentID: "fixture-agent", rows: rows, total: rows.count, generatedAt: Date())
         if ProcessInfo.processInfo.arguments.contains("--watch-ui-interrupt-sms") {
@@ -425,9 +425,12 @@ final class WatchCallSession: NSObject, ObservableObject {
             }
             let terminalForDisplay = WatchCallMirrorPolicy.acceptsTerminalForDisplay(payload, current: self.call)
             let strongTerminal = terminalForDisplay && payload.callUUID != nil && payload.callUUID == self.call.callUUID
-            guard !stale || strongTerminal else { return }
+            let delayedAnswer = WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(payload, current: self.call)
+            guard !stale || strongTerminal || delayedAnswer else { return }
             for key in identityKeys {
-                self.latestMirrorUpdatedAt[key] = payload.updatedAt
+                self.latestMirrorUpdatedAt[key] = Date(timeIntervalSinceReferenceDate: max(
+                    self.latestMirrorUpdatedAt[key]?.timeIntervalSinceReferenceDate ?? 0,
+                    payload.updatedAt.timeIntervalSinceReferenceDate))
             }
             if self.latestMirrorUpdatedAt.count > 128 {
                 self.latestMirrorUpdatedAt.removeAll(keepingCapacity: true)
@@ -436,7 +439,8 @@ final class WatchCallSession: NSObject, ObservableObject {
             let ended = WatchCallMirrorPolicy.isTombstoned(
                 payload, endedCallIDs: self.endedCallIDs, endedCallUUIDs: self.endedCallUUIDs
             )
-            if ended && !WatchCallMirrorPolicy.acceptsTerminalForDisplay(payload, current: self.call) { return }
+            if ended && !WatchCallMirrorPolicy.acceptsTerminalForDisplay(payload, current: self.call)
+                && !WatchCallMirrorPolicy.acceptsPhoneOwnedProgress(payload, current: self.call) { return }
             let age = Date().timeIntervalSince(payload.updatedAt)
 
             if payload.phase == .incoming, self.voIPCall == nil,
@@ -469,7 +473,7 @@ final class WatchCallSession: NSObject, ObservableObject {
             }
 
             guard let ownCall = self.voIPCall else {
-                if payload.phase == .active || payload.phase == .ended {
+                if payload.phase == .active || payload.phase == .ended || payload.answeredOnPhone {
                     self.recordEnded(payload.callID, uuid: payload.callUUID, aliases: payload.aliases)
                 }
                 self.call = payload
@@ -484,13 +488,15 @@ final class WatchCallSession: NSObject, ObservableObject {
                 self.call = payload
                 return
             }
-            if payload.phase == .active, !ownCall.isOutgoing, !self.answered, !self.answering {
+            let resolution = WatchReliabilityPolicy.ringingResolution(mirror: payload,
+                outgoing: ownCall.isOutgoing, answered: self.answered, answering: self.answering)
+            if resolution == .answeredElsewhere {
                 self.recordEnded(ownCall.callID, uuid: ownCall.uuid, aliases: payload.aliases)
                 self.provider.reportCall(with: ownCall.uuid, endedAt: Date(), reason: .answeredElsewhere)
                 self.media.stop()
                 self.voIPCall = nil
                 self.resetAnswerState()
-            } else if payload.phase == .ended {
+            } else if resolution == .ended {
                 self.recordEnded(ownCall.callID, uuid: ownCall.uuid, aliases: payload.aliases)
                 self.provider.reportCall(with: ownCall.uuid, endedAt: Date(), reason: .remoteEnded)
                 self.media.stop()
@@ -1954,6 +1960,16 @@ enum WatchReliabilityPolicy {
         case "ended", "failed", "disconnected": return .ended
         default: return nil
         }
+    }
+
+    static func ringingResolution(mirror payload: WatchCallPayload, outgoing: Bool,
+                                  answered: Bool, answering: Bool) -> RingingResolution? {
+        if payload.phase == .ended { return .ended }
+        guard !outgoing, !answered, !answering else { return nil }
+        if payload.phase == .active || (payload.phase == .connecting && payload.answeredOnPhone) {
+            return .answeredElsewhere
+        }
+        return nil
     }
 
     /// The Watch's own media attempt failed: what to show and the error to keep. Android

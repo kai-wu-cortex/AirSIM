@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Intents
 
 enum SystemCommunicationDestination: Equatable {
     case call(String)
@@ -24,6 +25,80 @@ enum SystemCommunicationURL {
         target = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return nil }
         return scheme == "tel" ? .call(target) : .message(target)
+    }
+}
+
+/// Phone / Contacts and CallKit Recents hand off an Intents interaction, not
+/// necessarily a tel: URL. Only use the selected handle; never guess a contact's
+/// first number, a call-record identifier, or the previous dial-pad contents.
+enum SystemCallingIntent {
+    static let startCallActivity = "INStartCallIntent"
+    static let startAudioCallActivity = "INStartAudioCallIntent"
+
+    enum HandoffError: LocalizedError {
+        case unsupportedCall, missingNumber
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedCall: return "AirSIM 仅支持普通语音通话，请选择电话号码后重试。"
+            case .missingNumber: return "系统未提供可拨打的单个电话号码，请在 AirSIM 中选择号码后重试。"
+            }
+        }
+    }
+
+    static func number(from activity: NSUserActivity) throws -> String {
+        guard [startCallActivity, startAudioCallActivity].contains(activity.activityType) else {
+            throw HandoffError.unsupportedCall
+        }
+        return try number(from: activity.interaction?.intent)
+    }
+
+    static func number(from intent: INIntent?) throws -> String {
+        let contacts: [INPerson]?
+        let destination: INCallDestinationType
+        if let intent = intent as? INStartCallIntent {
+            guard intent.callCapability == .audioCall || intent.callCapability == .unknown else {
+                throw HandoffError.unsupportedCall
+            }
+            destination = intent.destinationType
+            if let selected = intent.contacts, !selected.isEmpty {
+                contacts = selected
+            } else {
+                let record = intent.callRecordToCallBack
+                guard record?.callCapability != .videoCall else { throw HandoffError.unsupportedCall }
+                contacts = record?.participants
+            }
+        } else if let intent = intent as? INStartAudioCallIntent {
+            // Still delivered by some system Phone / Recents versions.
+            destination = intent.destinationType
+            contacts = intent.contacts
+        } else {
+            throw HandoffError.unsupportedCall
+        }
+        switch destination {
+        case .normal, .unknown, .callBack, .redial: break
+        default: throw HandoffError.unsupportedCall
+        }
+        guard let contacts, contacts.count == 1,
+              let handle = contacts.first?.personHandle,
+              handle.type == .phoneNumber || handle.type == .unknown,
+              let value = handle.value, let number = normalizedNumber(value) else {
+            throw HandoffError.missingNumber
+        }
+        return number
+    }
+
+    static func normalizedNumber(_ raw: String) -> String? {
+        // Remove visual phone formatting only. Do not strip URI domains,
+        // extensions, pause/wait sequences, letters or control characters.
+        guard !raw.isEmpty, raw.count <= 256 else { return nil }
+        let formatting = CharacterSet(charactersIn: " ()-.\u{00a0}\u{202f}")
+        let dialCharacters = CharacterSet(charactersIn: "+*#0123456789")
+        guard raw.unicodeScalars.allSatisfy({ formatting.contains($0) || dialCharacters.contains($0) }) else { return nil }
+        let number = String(raw.unicodeScalars.filter { !formatting.contains($0) })
+        guard !number.isEmpty, number.count <= 82,
+              !number.dropFirst().contains("+"), number != "+" else { return nil }
+        return number
     }
 }
 
@@ -66,6 +141,43 @@ enum PhoneTab: String, CaseIterable, Identifiable {
 }
 
 
+/// Browsing the app is a presentation choice, independent of call/media ownership.
+/// Keep it scoped to one session so a later incoming call cannot inherit it.
+struct CallBrowsingState: Equatable {
+    private(set) var minimizedSessionID: String?
+
+    static func sessionID(lifecycle: CallLifecycleSnapshot, fallbackCallID: String?) -> String? {
+        if lifecycle.state.representsCall, lifecycle.state != .ending,
+           let uuid = lifecycle.callUUID {
+            return "call:\(uuid.uuidString)"
+        }
+        return fallbackCallID.map { "record:\($0)" }
+    }
+
+    func isMinimized(sessionID: String?) -> Bool {
+        guard let sessionID else { return false }
+        return minimizedSessionID == sessionID
+    }
+
+    mutating func minimize(sessionID: String?) { minimizedSessionID = sessionID }
+    mutating func restore() { minimizedSessionID = nil }
+
+    mutating func reconcile(sessionID: String?) {
+        if minimizedSessionID != sessionID { restore() }
+    }
+}
+
+private struct InAppCallOverlayVisibleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var inAppCallOverlayVisible: Bool {
+        get { self[InAppCallOverlayVisibleKey.self] }
+        set { self[InAppCallOverlayVisibleKey.self] = newValue }
+    }
+}
+
 /// 五个主要目的地使用系统 TabView；iOS 26 原生标签栏负责 Liquid Glass、
 /// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
@@ -78,11 +190,13 @@ struct RootView: View {
     @State private var appUpdatePresentation: AppUpdatePresentation?
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
     @State private var callbackSIMRequest: CallbackSIMDialRequest?
+    @State private var dialRequestInFlight = false
     @State private var pendingSMSRecipient: String?
     @State private var messageListState = SMSConversationListState()
     @State private var conversationSender: String?
     @State private var showingConversation = false
     @State private var smsReturnMotion = SMSReturnMotion()
+    @State private var callBrowsing = CallBrowsingState()
     @AppStorage("airsim.first-connection-complete") private var firstConnectionComplete = false
 
     private var presentedCall: CallRecord? {
@@ -93,16 +207,32 @@ struct RootView: View {
         return model.inAppPresentedCall
     }
 
+    private var callSessionID: String? {
+        CallBrowsingState.sessionID(lifecycle: model.callLifecycleSnapshot,
+                                    fallbackCallID: presentedCall?.id)
+    }
+
+    private var callOverlayVisible: Bool {
+        presentedCall != nil && !callBrowsing.isMinimized(sessionID: callSessionID)
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            phoneTabs
+            VStack(spacing: 0) {
+                if let call = presentedCall, callBrowsing.isMinimized(sessionID: callSessionID) {
+                    MinimizedCallBar(call: call, onRestore: restoreCall)
+                        .zIndex(1)
+                }
+                phoneTabs
+            }
             .tint(settings.theme.accent)
-            .opacity(presentedCall == nil ? 1 : 0)
-            .allowsHitTesting(presentedCall == nil)
-            .accessibilityHidden(presentedCall != nil)
+            .environment(\.inAppCallOverlayVisible, callOverlayVisible)
+            .opacity(callOverlayVisible ? 0 : 1)
+            .allowsHitTesting(!callOverlayVisible)
+            .accessibilityHidden(callOverlayVisible)
 
-            if let call = presentedCall {
-                ActiveCallView(call: call)
+            if let call = presentedCall, callOverlayVisible {
+                ActiveCallView(call: call, onMinimize: minimizeCall, onOpenMessages: openMessagesDuringCall)
                     .zIndex(1)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
             }
@@ -113,6 +243,13 @@ struct RootView: View {
             if inCall { callbackSIMRequest = nil }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.inAppPresentedCall?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: callOverlayVisible)
+        .onChange(of: callSessionID) { callBrowsing.reconcile(sessionID: $0) }
+        .onChange(of: callOverlayVisible) { visible in
+            if visible {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
+        }
         .preferredColorScheme(settings.appearance.colorScheme)
         .safeAreaInset(edge: .top, spacing: 0) {
             if let reminder = model.otherDeviceCallReminders.first {
@@ -140,6 +277,8 @@ struct RootView: View {
                 .environmentObject(model)
         }
         .onOpenURL(perform: handleSystemCommunicationURL)
+        .onContinueUserActivity(SystemCallingIntent.startCallActivity, perform: handleSystemCallingActivity)
+        .onContinueUserActivity(SystemCallingIntent.startAudioCallActivity, perform: handleSystemCallingActivity)
         .fullScreenCover(item: $appUpdatePresentation, onDismiss: presentAppUpdateIfIdle) { presentation in
             AppUpdateSheet(presentation: presentation, updates: appUpdates)
         }
@@ -177,12 +316,13 @@ struct RootView: View {
             let sender = IncomingSMSPresentationRequest.consume()
                 ?? notification.userInfo?["sender"] as? String
             guard let sender else {
-                selectedTab = .messages
+                openMessagesDuringCall()
                 return
             }
             openSMSConversation(sender)
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenIncomingCall)) { _ in
+            callBrowsing.restore()
             model.presentCurrentCallInApp()
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenOtherAndroidCall)) { notification in
@@ -210,7 +350,7 @@ struct RootView: View {
                 }.environment(\.symbolVariants, .none) }
 
 
-            RecentsView(onCall: dial, onMessage: composeMessage)
+            RecentsView(onCall: dialRecentCall, onMessage: composeMessage)
                 .tag(PhoneTab.recents)
                 .tabItem { Label { Text(L10n.t(PhoneTab.recents.tabTitle)) } icon: {
                     Image(uiImage: PhoneTab.recents.tabImage)
@@ -326,6 +466,17 @@ struct RootView: View {
         nonmutating set { selectedTabRawValue = newValue.rawValue }
     }
 
+    private func dialRecentCall(_ call: CallRecord) {
+        guard let number = RecentCallDialPolicy.numberToDial(call.number) else { return }
+        do {
+            let line = try model.recentCallDialTarget(for: call)
+            showingConversation = false
+            model.numberInput = number
+            selectedTab = .dial
+            Task { await model.dial(line: line) }
+        } catch { model.errorMessage = error.localizedDescription }
+    }
+
     private func dial(_ number: String) {
         let agentID = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id
         if let agentID {
@@ -352,21 +503,43 @@ struct RootView: View {
     }
 
     private func dialUsingCurrentSIM(_ number: String) {
+        guard !dialRequestInFlight else { return }
+        // Claim the submission before scheduling the task, so another system
+        // callback cannot overwrite numberInput before AppModel snapshots it.
+        dialRequestInFlight = true
         showingConversation = false
         model.numberInput = number
         selectedTab = .dial
-        Task { await model.dial() }
+        Task {
+            defer { dialRequestInFlight = false }
+            await model.dial()
+        }
     }
 
     private func composeMessage(_ number: String) {
+        minimizeCall()
         showingConversation = false
         pendingSMSRecipient = number
         selectedTab = .messages
     }
 
     private func openSMSConversation(_ sender: String) {
+        minimizeCall()
         model.reloadMessagesFromLocalStore()
         showSMSConversation(sender)
+    }
+
+    private func minimizeCall() {
+        callBrowsing.minimize(sessionID: callSessionID)
+    }
+
+    private func restoreCall() {
+        callBrowsing.restore()
+    }
+
+    private func openMessagesDuringCall() {
+        minimizeCall()
+        selectedTab = .messages
     }
 
     private func showSMSConversation(_ sender: String) {
@@ -388,7 +561,7 @@ struct RootView: View {
             switch target.destination {
             case .status: selectedTab = .settings
             case .dial: selectedTab = .dial
-            case .messages: selectedTab = .messages
+            case .messages: openMessagesDuringCall()
             case .contacts: selectedTab = .contacts
             case .recents: selectedTab = .recents
             }
@@ -396,7 +569,7 @@ struct RootView: View {
         }
         switch SystemCommunicationURL.destination(for: url) {
         case let .call(number):
-            dial(number)
+            handleSystemCallNumber(SystemCallingIntent.normalizedNumber(number))
         case let .message(recipient):
             composeMessage(recipient)
         case let .liveActivity(action, callID):
@@ -406,6 +579,29 @@ struct RootView: View {
         case nil:
             break
         }
+    }
+
+    private func handleSystemCallingActivity(_ activity: NSUserActivity) {
+        do {
+            handleSystemCallNumber(try SystemCallingIntent.number(from: activity))
+        } catch {
+            model.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleSystemCallNumber(_ number: String?) {
+        // Handoff must not replace a call, an in-flight request, or an open SIM
+        // choice. AppModel and CallKit retain their existing submission guards.
+        guard !dialRequestInFlight, callbackSIMRequest == nil,
+              model.pendingOutgoingCall == nil,
+              !model.callLifecycleSnapshot.state.representsCall,
+              !CallKitController.shared.managesCurrentCall,
+              !IPhoneCloudCallSession.shared.hasActiveCall else { return }
+        guard let number else {
+            model.errorMessage = SystemCallingIntent.HandoffError.missingNumber.localizedDescription
+            return
+        }
+        dial(number)
     }
 }
 

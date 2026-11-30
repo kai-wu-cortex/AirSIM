@@ -37,6 +37,11 @@ enum LiveActivityAgentOrder {
         }
     }
 
+    static func onlineFirst(_ agents: [AndroidAgentPresentation]) -> [AndroidAgentPresentation] {
+        let online: (AndroidAgentPresentation) -> Bool = { $0.vowlanOnline || $0.bluetoothOnline || $0.cloudOnline }
+        return agents.filter(online) + agents.filter { !online($0) }
+    }
+
     static func isPinned(_ id: String, defaults: UserDefaults = .standard) -> Bool {
         Set(defaults.stringArray(forKey: pinnedKey) ?? []).contains(id)
     }
@@ -74,7 +79,9 @@ struct LiveActivityAgentSnapshot: Equatable {
     let cloudOnline: Bool
     let agents: [AirSIMCallActivityAttributes.ContentState.AgentSummary]
     let page: Int
+    let pageSize: Int
     let currentSIMSignals: [SIMSignalSummary]?
+    let signalAgentCount: Int
 
     init(
         agent: AndroidAgentPresentation?,
@@ -82,7 +89,9 @@ struct LiveActivityAgentSnapshot: Equatable {
         agents: [AndroidAgentPresentation] = [],
         currentID: String? = nil,
         page: Int = 0,
-        signals: [String: [SIMSignalSummary]] = [:]
+        revealingAgentID: String? = nil,
+        signals: [String: [SIMSignalSummary]] = [:],
+        showNumbers: Bool = true
     ) {
         let current = agent
             ?? agents.first(where: { $0.id == currentID })
@@ -96,14 +105,27 @@ struct LiveActivityAgentSnapshot: Equatable {
         bluetoothOnline = current?.bluetoothOnline == true
         cloudOnline = current?.cloudOnline == true
         let now = Date()
+        signalAgentCount = agents.filter { agent in
+            (agent.vowlanOnline || agent.bluetoothOnline || agent.cloudOnline)
+                && (signals[agent.id] ?? []).contains { $0.signal?.lastKnownLevel(at: now) != nil }
+        }.count
         let currentSignals: [SIMSignalSummary]? = current.flatMap { signals[$0.id] }?.map { sim in
             .init(id: sim.id, title: sim.title,
-                  signal: sim.signal?.freshLevel(at: now) != nil ? sim.signal : nil,
-                  phoneNumber: sim.phoneNumber)
+                  signal: sim.signal?.lastKnownLevel(at: now) != nil ? sim.signal : nil,
+                  phoneNumber: sim.phoneNumber, carrierName: sim.carrierName)
         }
-        self.page = LiveActivityAgentPaging.pageIndex(page, for: agents.count)
+        let capacity = LiveActivityAgentPaging.capacity(showNumbers: showNumbers,
+            signals: agents.map { value in
+                let rows = signals[value.id] ?? []
+                return rows.contains { $0.phoneNumber?.isEmpty == false } || value.phoneNumber == nil ? rows
+                    : rows + [.init(id: -1, title: "号码", signal: nil, phoneNumber: value.phoneNumber)]
+            })
+        pageSize = capacity
+        let requestedPage = revealingAgentID.flatMap { id in agents.firstIndex { $0.id == id } }
+            .map { $0 / capacity } ?? page
+        self.page = LiveActivityAgentPaging.pageIndex(requestedPage, for: agents.count, pageSize: pageSize)
         // Only the visible page enters ActivityKit; the complete directory stays in the app.
-        self.agents = LiveActivityAgentPaging.slice(agents, requestedPage: self.page).map { value in
+        self.agents = LiveActivityAgentPaging.slice(agents, requestedPage: self.page, pageSize: pageSize).map { value in
             AirSIMCallActivityAttributes.ContentState.AgentSummary(
                 id: value.id,
                 name: value.deviceName,
@@ -114,7 +136,7 @@ struct LiveActivityAgentSnapshot: Equatable {
                 cloudOnline: value.cloudOnline,
                 isCurrent: value.id == current?.id,
                 simSignals: signals[value.id]?.map { sim in
-                    sim.signal?.freshLevel(at: now) == nil ? sim.withoutSignal : sim
+                    sim.signal?.lastKnownLevel(at: now) == nil ? sim.withoutSignal : sim
                 }
             )
         }
@@ -161,7 +183,9 @@ enum LiveActivityStateBuilder {
                 agents: agent?.agents,
                 agentPage: agent?.page,
                 agentsArePage: agent == nil ? nil : true,
-                agentSIMSignals: agent?.currentSIMSignals
+                agentSIMSignals: agent?.currentSIMSignals,
+                signalAgentCount: agent?.signalAgentCount,
+                agentPageSize: agent?.pageSize
             )
         }
         // Calls are managed exclusively by CallKit; the Live Activity is an Agent-status
@@ -191,7 +215,9 @@ enum LiveActivityStateBuilder {
             agents: agent?.agents,
             agentPage: agent?.page,
             agentsArePage: agent == nil ? nil : true,
-            agentSIMSignals: agent?.currentSIMSignals
+            agentSIMSignals: agent?.currentSIMSignals,
+            signalAgentCount: agent?.signalAgentCount,
+            agentPageSize: agent?.pageSize
         )
     }
 }
@@ -282,6 +308,7 @@ final class LiveActivityController {
     private var revision = 0
     private var needsSync = false
     private var syncing = false
+    private var syncWaiters: [CheckedContinuation<Void, Never>] = []
     private let idleStartedAt = Date()
     private var enabled = true
 
@@ -349,9 +376,21 @@ final class LiveActivityController {
     }
 
     private func drain() async {
-        guard !syncing else { return }
+        if syncing {
+            // LiveActivityIntent must not finish while its display update is
+            // still queued behind a suspended ActivityKit write. The active
+            // drain coalesces requests and releases callers after the latest
+            // state (or a subsequent stop/disable) has reached the store.
+            await withCheckedContinuation { syncWaiters.append($0) }
+            return
+        }
         syncing = true
-        defer { syncing = false }
+        defer {
+            syncing = false
+            let waiters = syncWaiters
+            syncWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
         while needsSync {
             needsSync = false
             let currentRevision = revision
@@ -366,7 +405,8 @@ final class LiveActivityController {
             }
             let state = request.state.applyingSIMVisibility(
                 showNumbers: LiveActivitySIMNumberPreference.isEnabled,
-                showSignals: LiveActivitySIMSignalPreference.isEnabled)
+                showSignals: LiveActivitySIMSignalPreference.isEnabled,
+                privacyMode: LiveActivityNumberPrivacyPreference.isEnabled)
             let running = entries.filter(\.isRunning).sorted { $0.id < $1.id }
             let selected = running.first { $0.id == selectedID } ?? running.first
             selectedID = selected?.id

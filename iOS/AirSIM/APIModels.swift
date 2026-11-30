@@ -183,7 +183,7 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
         let level = dbm >= -79 ? 4 : dbm >= -89 ? 3 : dbm >= -99 ? 2 : dbm >= -109 ? 1 : 0
         let reading = AndroidSIMSignal(level: level, observedAtMS: observedAt)
         let number = phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return [.init(id: 0, title: "蜂窝", signal: cloudOnline && reading.freshLevel(at: now) != nil ? reading : nil,
+        return [.init(id: 0, title: "蜂窝", signal: cloudOnline && reading.lastKnownLevel(at: now) != nil ? reading : nil,
                       phoneNumber: number.flatMap { $0.isEmpty ? nil : String($0.prefix(32)) })]
     }
 
@@ -260,10 +260,17 @@ struct AndroidSIMSlot: Codable, Equatable, Identifiable, Sendable {
             let b = $1.slotIndex.flatMap { (0..<8).contains($0) ? $0 : nil } ?? Int.max
             return a == b ? $0.id < $1.id : a < b
         }.enumerated().map { index, slot in
-            let title = slot.slotIndex.flatMap { (0..<8).contains($0) ? "SIM \($0 + 1)" : nil } ?? "卡槽未知"
+            let title = slot.displaySlotTitle
             return SIMSignalSummary(id: index, title: title, signal: slot.signal,
-                                    phoneNumber: slot.displayNumber.map { String($0.prefix(32)) })
+                                    phoneNumber: slot.displayNumber.map { String($0.prefix(32)) },
+                                    carrierName: slot.carrierName)
         }
+    }
+    /// Android uses -1 when the physical slot cannot be resolved. Never turn it
+    /// into SIM 0 or infer a slot from the opaque account/subscription identifier.
+    var displaySlotTitle: String {
+        if let slotIndex, (0..<8).contains(slotIndex) { return "SIM \(slotIndex + 1)" }
+        return E2ESMSPush.simSlot(label) ?? "SIM 未知"
     }
     var displayNumber: String? {
         let value = number?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -430,8 +437,8 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
     var isOutgoing: Bool { direction == .outgoing }
 
     var simDeliveryLabel: String {
-        let line = simSlot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return "\(isOutgoing ? "通过" : "接收于") \(line.isEmpty ? "SIM 未知" : line)"
+        let line = E2ESMSPush.simSlot(simSlot) ?? "SIM 未知"
+        return "\(isOutgoing ? "通过" : "接收于") \(line)"
     }
 
     /// 新版 Agent 用 delivery_id 对齐 APNs 与本地同步；旧版仍回退到内容指纹。
@@ -1510,6 +1517,79 @@ enum SMSSIMPreference {
     }
 }
 
+
+/// Display metadata only: never use the selected/default phone to identify a
+/// historical call. Slot IDs in the call protocol are zero-based slot indexes.
+struct RecentCallSIMPresentation: Equatable {
+    let slotTitle: String
+    let phoneNumber: String?
+    let deviceName: String
+
+    var title: String { "\(slotTitle) · \(phoneNumber ?? "号码未提供")" }
+
+    init(call: CallRecord, deviceID: String?, deviceName: String?,
+         slots: [AndroidSIMSlot]?, cachedSignals: [SIMSignalSummary]? = nil) {
+        let slot = (call.slotIndex ?? call.slotID).flatMap { (0..<8).contains($0) ? $0 : nil }
+        let title = slot.map { "SIM \($0 + 1)" } ?? "SIM 未记录"
+        slotTitle = title
+        guard let source = call.sourceAgentID, !source.isEmpty, deviceID == source else {
+            phoneNumber = nil
+            self.deviceName = "来源设备未记录"
+            return
+        }
+        let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.deviceName = name.isEmpty ? "设备 · \(source.suffix(8))" : name
+        guard let slot else { phoneNumber = nil; return }
+        if let slots {
+            let matches = slots.filter { $0.slotIndex == slot }
+            // A present roster, even empty or missing this line's number, is
+            // authoritative. Never substitute the default SIM or an old cache.
+            phoneNumber = matches.count == 1 ? matches[0].displayNumber : nil
+        } else {
+            // Summary IDs are array positions, not physical slot indexes.
+            let matches = (cachedSignals ?? []).filter { $0.title == title }
+            let number = matches.count == 1 ? matches[0].phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            phoneNumber = number?.isEmpty == false ? number : nil
+        }
+    }
+}
+
+/// Immutable callback line: the dial pad's selection must never substitute for
+/// the device and physical SIM that received the original call.
+struct RecentCallDialTarget: Equatable {
+    let agentID: String
+    let simAccount: String
+    let slotIndex: Int?
+
+    static func resolve(call: CallRecord, pairedIDs: Set<String>, slots: [AndroidSIMSlot]) throws -> Self {
+        guard let agent = call.sourceAgentID, pairedIDs.contains(agent) else {
+            throw RecentCallDialError.missingDevice
+        }
+        let index = call.slotIndex ?? call.slotID
+        let candidates = index.map { index in slots.filter { $0.slotIndex == index } }
+            ?? (slots.count == 1 ? slots : [])
+        guard candidates.count == 1, let slot = candidates.first, !slot.id.isEmpty else {
+            throw RecentCallDialError.missingSIM
+        }
+        return .init(agentID: agent, simAccount: slot.id, slotIndex: slot.slotIndex)
+    }
+
+    func permits(agentID: String, slots: [AndroidSIMSlot]) -> Bool {
+        self.agentID == agentID && slots.filter {
+            $0.id == simAccount && $0.slotIndex == slotIndex
+        }.count == 1
+    }
+}
+
+enum RecentCallDialError: LocalizedError {
+    case missingDevice, missingSIM
+    var errorDescription: String? {
+        switch self {
+        case .missingDevice: return "原通话的来源设备未记录或已移除，请在拨号页选择设备后拨号"
+        case .missingSIM: return "原通话使用的 SIM 卡未确认或已移除，请在拨号页选择卡片后拨号"
+        }
+    }
+}
 
 /// Presentation grouping never drops or mutates the source history.
 struct RecentCallGroup: Identifiable {

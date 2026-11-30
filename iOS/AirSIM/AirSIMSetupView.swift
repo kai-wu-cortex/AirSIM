@@ -608,6 +608,8 @@ struct AirSIMSettingsView: View {
     @AppStorage(LiveActivityVisibilityPreference.key) private var liveActivityEnabled = true
     @AppStorage(LiveActivitySIMNumberPreference.key, store: LiveActivitySIMNumberPreference.defaults)
     private var liveActivitySIMNumbersEnabled = false
+    @AppStorage(LiveActivityNumberPrivacyPreference.key, store: LiveActivitySIMNumberPreference.defaults)
+    private var liveActivityNumberPrivacyEnabled = true
     @AppStorage(LiveActivitySIMSignalPreference.key, store: LiveActivitySIMNumberPreference.defaults)
     private var liveActivitySIMSignalsEnabled = true
     @AppStorage(SMSVerificationCodeClipboard.enabledKey) private var autoCopySMSCode = true
@@ -1285,7 +1287,14 @@ struct AirSIMSettingsView: View {
                 Label("显示手机号", systemImage: "simcard")
             }
             .onChange(of: liveActivitySIMNumbersEnabled) { _ in
-                Task { await model.refreshLiveActivityIdle() }
+                Task { await model.refreshLiveActivitySIMVisibility() }
+            }
+            Toggle(isOn: $liveActivityNumberPrivacyEnabled) {
+                Label("号码隐私模式", systemImage: "eye.slash")
+            }
+            .disabled(!liveActivitySIMNumbersEnabled)
+            .onChange(of: liveActivityNumberPrivacyEnabled) { _ in
+                Task { await model.refreshLiveActivitySIMVisibility() }
             }
             Toggle(isOn: $liveActivitySIMSignalsEnabled) {
                 Label("显示信号", systemImage: "cellularbars")
@@ -1296,7 +1305,7 @@ struct AirSIMSettingsView: View {
         } header: {
             Text("灵动岛与实时活动")
         } footer: {
-            Text("分别控制灵动岛和锁屏实时活动中的手机号与 SIM 信号。手机号默认隐藏，信号默认显示；开启手机号后，截图可能包含号码。")
+            Text("手机号默认隐藏。开启显示后，隐私模式默认只显示后四位；关闭隐私模式显示完整号码。此设置用于灵动岛和锁屏实时活动。信号独立控制，运营商标签来自设备上报。")
         }
     }
 

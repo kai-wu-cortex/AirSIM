@@ -277,6 +277,8 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
                         .put("expires_at_ms", challenge.expiresAtMillis());
                 byte[] recoveryProof = pairingManager.addressRecoveryProof(challenge);
                 if (recoveryProof != null) response.put("address_recovery_proof", base64(recoveryProof));
+                byte[] previousProof = pairingManager.previousAddressRecoveryProof(challenge);
+                if (previousProof != null) response.put("address_recovery_previous_proof", base64(previousProof));
             } else if ("prepare".equals(operation)) {
                 VoBLEPairingManager.PairingMaterial material = pairingManager.preview(
                         request.getString("challenge_id"),

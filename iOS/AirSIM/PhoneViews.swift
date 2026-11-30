@@ -827,7 +827,7 @@ enum DialToneTiming {
 struct RecentsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var contacts: ContactStore
-    let onCall: (String) -> Void
+    let onCall: (CallRecord) -> Void
     let onMessage: (String) -> Void
     @State private var pendingDeletion: Set<String> = []
     @State private var confirmingDeletion = false
@@ -859,6 +859,7 @@ struct RecentsView: View {
                         .listRowSeparator(.hidden)
                 }
                 ForEach(groups) { group in
+                    let line = model.recentCallSIMPresentation(for: group.latest)
                     NavigationLink {
                         detail(group.id)
                     } label: {
@@ -881,9 +882,10 @@ struct RecentsView: View {
                                         .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
                                         .accessibilityLabel(Text(group.latest.startedAt, style: .date))
                                 }
-                                if let info = PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: group.latest.slotIndex, fallbackSIM: "SIM 未记录") {
-                                    Text(info).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                                }
+                                Text(line.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                Text([line.deviceName, PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil)]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 HStack(spacing: 6) {
                                     Text([group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出",
                                           "\(group.records.count) 次通话"].joined(separator: " · "))
@@ -948,18 +950,23 @@ struct RecentsView: View {
         let records = RecentCallGroup.grouped(model.callHistory).first { $0.id == id }?.records ?? []
         List {
             if let first = records.first {
+                let line = model.recentCallSIMPresentation(for: first)
                 Section {
                     VStack(spacing: 10) {
                         Text(contacts.displayName(for: first.number)).font(.title2.bold()).multilineTextAlignment(.center)
                         if let number = first.number { Text(number).font(.body.monospacedDigit()).textSelection(.enabled) }
-                        if let info = PhoneRegionLookup.infoLine(number: first.number, slotIndex: first.slotIndex) {
-                            Label(info, systemImage: first.slotIndex == nil ? "mappin.and.ellipse" : "simcard")
+                        Label(line.title, systemImage: "simcard")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Text("最近一次使用：\(line.deviceName)").font(.caption).foregroundStyle(.secondary)
+                        if let info = PhoneRegionLookup.infoLine(number: first.number, slotIndex: nil) {
+                            Label(info, systemImage: "mappin.and.ellipse")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Text("\(records.count) 次通话").font(.subheadline).foregroundStyle(.secondary)
                         if let number = RecentCallDialPolicy.numberToDial(first.number) {
                             HStack(spacing: 12) {
-                                Button { onCall(number) } label: { quickAction("呼出", "phone.fill") }
+                                Button { onCall(first) } label: { quickAction("呼出", "phone.fill") }
                                 Button { onMessage(number) } label: { quickAction("短信", "message.fill") }
                                 Button { UIPasteboard.general.string = RecentCallGroup.normalizedNumber(number) ?? number } label: { quickAction("复制", "doc.on.doc") }
                             }.buttonStyle(.bordered).controlSize(.regular)
@@ -968,17 +975,21 @@ struct RecentsView: View {
                 }
                 Section("通话时间轴") {
                     ForEach(records) { call in
+                        let line = model.recentCallSIMPresentation(for: call)
                         HStack(alignment: .top, spacing: 14) {
                             Image(systemName: call.missed ? "phone.badge.xmark" : call.direction == "incoming" ? "phone.arrow.down.left" : "phone.arrow.up.right")
                                 .foregroundStyle(call.missed ? Color.red : Color.accentColor).frame(width: 30, height: 44)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(call.missed ? "未接来电" : call.direction == "incoming" ? "呼入" : "呼出").font(.headline)
                                 Text(call.startedAt.formatted(date: .abbreviated, time: .standard)).foregroundStyle(.secondary)
-                                Label(call.slotIndex.map { "SIM \($0 + 1)" } ?? "SIM 未记录", systemImage: "simcard").font(.caption).foregroundStyle(.secondary)
+                                Label(line.title, systemImage: "simcard")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("recent-call-line-\(call.id)")
+                                Text(line.deviceName).font(.caption).foregroundStyle(.secondary)
                                 if call.missed { Text("未接通").font(.caption).foregroundStyle(.red) }
                                 else if let duration = call.connectedDuration { Text("通话时长 \(Int(duration) / 60) 分 \(Int(duration) % 60) 秒").font(.caption).foregroundStyle(.secondary) }
                                 else { Text("通话时长未记录").font(.caption).foregroundStyle(.secondary) }
-                                if let slot = call.slotIndex, slot >= 0 { Text("SIM \(slot + 1)").font(.caption).foregroundStyle(.secondary) }
                             }
                         }.padding(.vertical, 5)
                     }
@@ -988,7 +999,6 @@ struct RecentsView: View {
         .listStyle(.insetGrouped).scrollContentBackground(.hidden).background(PhoneBackdrop())
         .navigationTitle("通话详情")
         .onAppear { model.markMissedCallsSeen(records) }.navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.markMissedCallsSeen(records) }
     }
 }
 
@@ -1369,6 +1379,7 @@ struct MessageThreadView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.inAppCallOverlayVisible) private var callOverlayVisible
     @State private var showingConversationInfo = false
     @State private var isVisible = false
     let sender: String
@@ -1579,7 +1590,10 @@ struct MessageThreadView: View {
         .onChange(of: messages) { selection.reconcile(with: $0); acknowledgeVisibleMessages() }
         .onDisappear { isVisible = false }
         .onChange(of: scenePhase) { _ in acknowledgeVisibleMessages() }
-        .onChange(of: model.inAppPresentedCall?.id) { _ in acknowledgeVisibleMessages() }
+        .onChange(of: callOverlayVisible) { visible in
+            if visible { composerFocused = false }
+            acknowledgeVisibleMessages()
+        }
         .navigationBarBackButtonHidden(!usesSystemBack)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -1719,7 +1733,7 @@ struct MessageThreadView: View {
     }
 
     private func acknowledgeVisibleMessages() {
-        guard isVisible, scenePhase == .active, model.inAppPresentedCall == nil else { return }
+        guard isVisible, scenePhase == .active, !callOverlayVisible else { return }
         model.markMessagesRead(messages)
     }
 
@@ -2507,11 +2521,53 @@ enum CallProximityPolicy {
     }
 }
 
+/// Remains reachable above every tab, including the SMS thread and its keyboard.
+/// Restoring this surface does not answer, redial or change the audio route.
+struct MinimizedCallBar: View {
+    @EnvironmentObject private var model: AppModel
+    let call: CallRecord
+    let onRestore: () -> Void
+
+    private var status: String {
+        switch CallSurfaceContent(state: call.state).phase {
+        case .incoming: return "来电待接听"
+        case .outgoing: return "正在连接"
+        case .connected: return "通话中"
+        }
+    }
+
+    var body: some View {
+        Button(action: onRestore) {
+            HStack(spacing: 10) {
+                Image(systemName: "phone.fill").foregroundStyle(.green)
+                Text(status).fontWeight(.semibold)
+                Text(model.contacts.displayName(for: call.number))
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                Text("返回通话").fontWeight(.semibold).fixedSize()
+                Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+            }
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(.regularMaterial)
+        .accessibilityLabel("\(status)，\(model.contacts.displayName(for: call.number))，返回通话")
+        .accessibilityIdentifier("call.return")
+    }
+}
+
 struct ActiveCallView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let call: CallRecord
+    let onMinimize: () -> Void
+    let onOpenMessages: () -> Void
     @State private var showingKeypad = false
 
     private var isCompact: Bool { horizontalSizeClass == .compact }
@@ -2663,10 +2719,33 @@ struct ActiveCallView: View {
 
     private func callHeader(title: String, showsRecording: Bool) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .symbolRenderingMode(.hierarchical)
+            Button(action: onMinimize) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 44)
+            }
+            .callControlGlass(tint: nil)
+            .accessibilityLabel("收起通话")
+            .accessibilityHint("通话继续，可查看短信或其他页面")
+            .accessibilityIdentifier("call.minimize")
             Text(title)
+                .lineLimit(1).minimumScaleFactor(0.8)
             Spacer()
+            Button(action: onOpenMessages) {
+                Image(systemName: "message.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if !model.unreadMessageIDs.isEmpty {
+                            Circle().fill(.red).frame(width: 9, height: 9)
+                                .padding(5)
+                        }
+                    }
+            }
+            .callControlGlass(tint: nil)
+            .accessibilityLabel("查看短信")
+            .accessibilityValue("\(model.unreadMessageIDs.count) 条未读短信")
+            .accessibilityIdentifier("call.messages")
             if showsRecording {
                 Button {
                     Task { await model.toggleRecording() }
@@ -3033,7 +3112,7 @@ struct CompactSIMSelectionPanel: View {
     let select: (AndroidSIMSlot) -> Void
 
     static func title(for slot: AndroidSIMSlot) -> String {
-        let card = slot.slotIndex.map { "SIM \($0 + 1)" } ?? slot.label
+        let card = slot.displaySlotTitle
         if let carrier = slot.carrierName?.trimmingCharacters(in: .whitespacesAndNewlines), !carrier.isEmpty {
             return "\(card) · \(carrier)"
         }

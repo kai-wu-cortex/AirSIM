@@ -22,8 +22,9 @@ p=(root/'Shared/WatchCallPayload.swift').read_text()
 models+=section(p,'enum RemoteDirectHost {','struct WatchLocalPCMEndpoint:')
 (out/'Models.swift').write_text('import Foundation\nimport Darwin\n'+models)
 t=(root/'AirSIMTests/AirSIMTests.swift').read_text()
-t=t[t.index('final class VoWLANLANFirstIntegrationTests:'):]
-# This class is last in the file; fail rather than silently skip future tests.
+start=t.index('final class VoWLANLANFirstIntegrationTests:')
+end=t.find('\nfinal class ', start + 1)
+t=t[start:end if end != -1 else len(t)]
 (out/'Sources/RoutePolicy').mkdir(parents=True)
 (out/'Tests/RoutePolicyTests').mkdir(parents=True)
 (out/'Models.swift').rename(out/'Sources/RoutePolicy/Models.swift')

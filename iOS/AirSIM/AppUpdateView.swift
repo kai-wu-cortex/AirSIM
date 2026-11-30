@@ -13,6 +13,13 @@ enum AppReleaseNotes {
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        "灵动岛切换设备后同步当前标记与所在页，紧凑态跟随当前设备；支持多设备动态布局、运营商标签和号码尾号隐私模式。",
+        "通话中可收起通话页查看与回复短信，再返回同一通电话；补齐系统接听和系统发起通话的 AirSIM 本地记录。",
+        "最近通话回拨优先使用原记录的设备和 SIM；来源或卡槽不可用时提示，不静默换成拨号盘所选卡。",
+        "完善局域网与 Tailscale 已保存地址的自动恢复，以及蓝牙断线返回后的认证重连；需同步更新安卓端。",
+        "勿扰或专注模式正常过滤来电时，不再显示通用启动失败提示；iPhone 接听后通知 Watch 停止响铃。",
+        "修正未知卡槽显示成 SIM 0 或问号的问题，保留号码与信号；尚未取得真实卡槽时显示 SIM 未知。",
+        "新增默认关闭的远程通话音频隔离实验选项，并完善云端接听进度和失败原因反馈。",
         "短信列表增加日期与时间；点通知进入会话后同步已读状态，返回列表和小组件不再保留该条未读标记。",
         "短信会话采用连续的页面过渡、随手势返回和上下渐进模糊；优化输入栏与底部标签切换，减少跳动。",
         "发送结果待确认时使用中文说明并保留编辑内容，不自动重复发送；发送成功后显示发信记录。",
@@ -46,7 +53,7 @@ enum AppReleaseNotes {
         "最近通话与短信的底部标签、小组件标题显示未接／未读数量，对应记录也有醒目标记。",
         "呼出结束时按通话身份停止等待音与计时；网络波动不会自动重复拨号。"
     ]
-    static let limitations = "云端缓冲只调整接收播放，旧 Agent 仅 iPhone 侧生效；U30Air 缓冲适配不包含在本次 App 更新中。短信加密需兼容两端与 Relay 协商，已有配对请检查加密状态。U30Air 需运行兼容设备端。运营商早期媒体依赖兼容 Agent、手机音频能力和运营商实际下行，不保证每次拒接或挂断都有公告。TLS 公网功能为试验性，需要可入站的自建网关、有效证书及独立音频转发；不自动穿透 NAT，也不新增后台推送。小组件刷新由系统调度，模式切换不代表已连接。GitHub 发布不代表 TestFlight 已可更新。"
+    static let limitations = "Redmi、MU300 等设备若未提供真实卡槽，仍可能显示 SIM 未知；本次显示修正不等于设备端映射已修复。音频隔离为默认关闭的实验选项。云端缓冲只调整接收播放，旧 Agent 仅 iPhone 侧生效；U30Air 缓冲适配不包含在本次 App 更新中。短信加密需兼容两端与 Relay 协商，已有配对请检查加密状态。U30Air 需运行兼容设备端。运营商早期媒体依赖兼容 Agent、手机音频能力和运营商实际下行，不保证每次拒接或挂断都有公告。TLS 公网功能为试验性，需要可入站的自建网关、有效证书及独立音频转发；不自动穿透 NAT，也不新增后台推送。小组件刷新由系统调度，模式切换不代表已连接。GitHub 发布不代表 TestFlight 已可更新。"
 }
 
 enum AppUpdateChannel {
@@ -122,6 +129,24 @@ private struct NewFeaturePage: Identifiable {
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
         NewFeaturePage(
+            id: 19, kicker: "设备切换与 SIM 展示",
+            title: "选中哪台手机，\n灵动岛就跟随哪台",
+            body: "同步当前设备与所在页，紧凑态跟随所选手机。支持运营商标签与号码尾号隐私模式；未知卡槽不再显示 SIM 0 或问号，也不会被猜成 SIM 1。",
+            symbol: "simcard", accent: .cyan, demo: .simPrivacy
+        ),
+        NewFeaturePage(
+            id: 20, kicker: "通话与短信",
+            title: "通话不挂断，\n短信也能处理",
+            body: "收起通话页即可查看和回复短信，再返回同一通电话。补齐系统通话的本地记录；从最近通话回拨时优先沿用原设备和 SIM。",
+            symbol: "message", accent: .green, demo: .smsReading
+        ),
+        NewFeaturePage(
+            id: 21, kicker: "连接恢复与来电",
+            title: "离开局域网，\n继续寻找可用路线",
+            body: "恢复时核对已保存的局域网和 Tailscale 地址，改善蓝牙返回后的重连。勿扰过滤不再误报通用错误；iPhone 接听后通知 Watch 停止响铃。",
+            symbol: "network", accent: .blue, demo: .connectionModes
+        ),
+        NewFeaturePage(
             id: 16, kicker: "短信阅读与交互",
             title: "何时收到，\n是否已读，一眼清楚",
             body: "列表同时显示日期和时间。点通知进入会话后同步已读；滑动返回与输入栏过渡更连贯，顶部和底部以渐进模糊衔接。",
@@ -130,7 +155,7 @@ private enum NewFeatureCatalog {
         NewFeaturePage(
             id: 17, kicker: "灵动岛双卡与隐私",
             title: "两张卡的信号，\n更紧凑地看",
-            body: "紧凑态上方为 SIM 1 信号柱，下方为 SIM 2 圆点，不显示数字角标。手机号与信号可分别开关；无可靠采样时隐藏信号，不影响已有号码。",
+            body: "紧凑态上方为 SIM 1 信号柱，下方为 SIM 2 圆点，不显示数字角标。手机号与信号可分别开关；未知信号不冒充零格；最近有效读数过期后变淡，号码按独立开关显示。",
             symbol: "cellularbars", accent: .cyan, demo: .simPrivacy
         ),
         NewFeaturePage(
@@ -154,7 +179,7 @@ private enum NewFeatureCatalog {
         NewFeaturePage(
             id: 12, kicker: "多卡信号与稳定性",
             title: "分卡查看信号，\n确认短信发送结果",
-            body: "灵动岛和小组件显示各张 SIM 的有效信号，未知或过期采样不占用信号位置。完善系统短信回执，并修复已确认的 iPhone 与 Watch 来电上报崩溃路径。需配套更新。",
+            body: "灵动岛和小组件显示各张 SIM 的有效信号，未知采样不冒充零格，过期读数以淡色提示。完善系统短信回执，并修复已确认的 iPhone 与 Watch 来电上报崩溃路径。需配套更新。",
             symbol: "antenna.radiowaves.left.and.right", accent: .green, demo: .simSignals
         ),
         NewFeaturePage(

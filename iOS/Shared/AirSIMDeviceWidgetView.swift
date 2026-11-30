@@ -112,7 +112,7 @@ struct AirSIMDeviceWidgetView: View {
     @ViewBuilder private func simSignals(_ d: AirSIMWidgetSnapshot.Device) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             if let signals = d.simSignals, !signals.isEmpty {
-                SIMSignalStrip(signals: signals, date: date, available: d.recentlyReachable && d.isFresh(at: date))
+                SIMSignalStrip(signals: signals, date: date, available: d.recentlyReachable, retainsLastKnown: true)
                     .foregroundStyle(accent)
             }
             if !(d.simSignals ?? []).contains(where: { $0.phoneNumber?.isEmpty == false }),
@@ -528,12 +528,25 @@ struct SIMSignalStrip: View {
     var compact = false
     var usesSlotBadge = false
     var inline = false
+    var retainsLastKnown = false
+    var showsCarrier = false
+    var equalColumns = false
+
+    private func level(for sim: SIMSignalSummary) -> Int? {
+        guard available else { return nil }
+        return retainsLastKnown ? sim.signal?.lastKnownLevel(at: date) : sim.signal?.freshLevel(at: date)
+    }
+
+    private func isHistorical(_ sim: SIMSignalSummary) -> Bool {
+        level(for: sim) != nil && sim.signal?.freshLevel(at: date) == nil
+    }
 
     private var visibleSignals: [SIMSignalSummary] {
         guard usesSlotBadge else { return signals }
         return signals.filter { sim in
-            (available && sim.signal?.freshLevel(at: date) != nil)
+            (level(for: sim) != nil)
                 || (!compact && sim.phoneNumber?.isEmpty == false)
+                || (!compact && showsCarrier && sim.carrierName?.isEmpty == false)
         }
     }
 
@@ -544,7 +557,7 @@ struct SIMSignalStrip: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(rows.prefix(2)) { sim in
                         SIMSignalItem(sim: sim,
-                                      level: available ? sim.signal?.freshLevel(at: date) : nil,
+                                      level: level(for: sim), historical: isHistorical(sim),
                                       compact: true, usesSlotBadge: true)
                     }
                 }
@@ -554,7 +567,7 @@ struct SIMSignalStrip: View {
             HStack(spacing: 4) {
                 ForEach(rows.prefix(2)) { sim in
                     SIMSignalItem(sim: sim,
-                                  level: available ? sim.signal?.freshLevel(at: date) : nil,
+                                  level: level(for: sim), historical: isHistorical(sim),
                                   compact: true, usesSlotBadge: usesSlotBadge)
                 }
                 if rows.count > 2 { Text("+\(rows.count - 2)").font(.system(size: 8)) }
@@ -563,16 +576,19 @@ struct SIMSignalStrip: View {
             HStack(spacing: 6) {
                 ForEach(rows) { sim in
                     SIMSignalItem(sim: sim,
-                                  level: available ? sim.signal?.freshLevel(at: date) : nil,
-                                  compact: false, showsNumber: true, usesSlotBadge: usesSlotBadge)
+                                  level: level(for: sim), historical: isHistorical(sim),
+                                  compact: false, showsNumber: true, usesSlotBadge: usesSlotBadge,
+                                  showsCarrier: showsCarrier)
+                        .frame(maxWidth: equalColumns ? .infinity : nil, alignment: .leading)
                 }
             }
         } else if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(rows) { sim in
                     SIMSignalItem(sim: sim,
-                                  level: available ? sim.signal?.freshLevel(at: date) : nil,
-                                  compact: false, showsNumber: true, usesSlotBadge: usesSlotBadge)
+                                  level: level(for: sim), historical: isHistorical(sim),
+                                  compact: false, showsNumber: true, usesSlotBadge: usesSlotBadge,
+                                  showsCarrier: showsCarrier)
                 }
             }
         }
@@ -583,15 +599,15 @@ struct SIMSignalStrip: View {
 private struct SIMSignalItem: View {
     let sim: SIMSignalSummary
     let level: Int?
+    var historical = false
     let compact: Bool
     var showsNumber = false
     var usesSlotBadge = false
+    var showsCarrier = false
 
     // The summary ID is a row identity, not a physical SIM slot. Use its display label.
     private var slotBadge: String? {
-        guard sim.title.hasPrefix("SIM "),
-              let number = Int(sim.title.dropFirst(4)), number > 0 else { return sim.title == "蜂窝" ? nil : "?" }
-        return String(number)
+        sim.slotBadge
     }
 
     // Keep the second physical SIM as dots even when SIM 1 has no fresh reading.
@@ -599,9 +615,9 @@ private struct SIMSignalItem: View {
     private var visibleSlotBadge: String? { compact ? nil : slotBadge }
 
     private var spokenLabel: String {
-        let strength = level.map { "信号 \($0)/4 格" } ?? (usesSlotBadge ? nil : "信号未知或待刷新")
+        let strength = level.map { "\(historical ? "最近信号" : "信号") \($0)/4 格" } ?? (usesSlotBadge ? nil : "信号未知或待刷新")
         let number = showsNumber ? sim.phoneNumber ?? (usesSlotBadge ? nil : "号码未提供") : nil
-        return [sim.title, number, strength].compactMap { $0 }.joined(separator: "，")
+        return [sim.title, showsCarrier ? sim.carrierName : nil, number, strength].compactMap { $0 }.joined(separator: "，")
     }
     var body: some View {
         HStack(spacing: 3) {
@@ -619,6 +635,7 @@ private struct SIMSignalItem: View {
                     }
                 }
                 .fixedSize()
+                .opacity(historical ? 0.55 : 1)
                 .accessibilityHidden(true)
             } else {
                 Text(sim.title).font(.system(size: compact ? 8 : 10, weight: .medium)).lineLimit(1)
@@ -626,10 +643,21 @@ private struct SIMSignalItem: View {
             if showsNumber, let number = sim.phoneNumber ?? (usesSlotBadge ? nil : "号码未提供") {
                 Text(number)
                     .font(.system(size: 10)).monospacedDigit()
-                    .lineLimit(1).minimumScaleFactor(0.65).privacySensitive()
+                    .lineLimit(1).truncationMode(.middle).privacySensitive()
+                    .minimumScaleFactor(0.85)
+            }
+            if showsCarrier, let carrier = sim.carrierLabel {
+                Text(carrier)
+                    .font(.system(size: 8, weight: .medium))
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 1)
+                    .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                    .layoutPriority(-1)
             }
             if !usesSlotBadge {
-                signalGlyph
+                signalGlyph.opacity(historical ? 0.55 : 1)
             }
         }
         .accessibilityElement(children: .ignore)

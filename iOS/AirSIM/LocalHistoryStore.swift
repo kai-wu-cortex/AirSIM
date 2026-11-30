@@ -66,9 +66,55 @@ final class LocalHistoryStore {
         }
     }
 
-    func loadCallHistory() -> [CallRecord] {
-        load(CallRecord.self, from: callHistoryURL) ?? []
+    static let callHistoryDidChange = Notification.Name("AirSIM.callHistoryDidChange")
+
+    func loadCallHistory() -> [CallRecord] { callHistorySnapshot() ?? [] }
+
+    func callHistorySnapshot() -> [CallRecord]? {
+        Self.messageLock.lock(); defer { Self.messageLock.unlock() }
+        if !fileManager.fileExists(atPath: callHistoryURL.path) { return [] }
+        return load(CallRecord.self, from: callHistoryURL)
     }
+
+    func notifyCallHistoryChanged() {
+        NotificationCenter.default.post(name: Self.callHistoryDidChange, object: nil)
+    }
+
+    /// Merge against disk, not an AppModel snapshot which may predate a cold-launch call.
+    /// Only exact per-device call identities reconcile; never guess from a number/time.
+    func ingestCallHistory(_ records: [CallRecord]) -> [CallRecord]? {
+        Self.messageLock.lock(); defer { Self.messageLock.unlock() }
+        guard var stored = callHistorySnapshot() else { return nil }
+        var attention = readAttentionState()
+        let previousSeenKeys = attention?.seenCalls
+        for record in records {
+            let aliases = Set([record.sourceCallID, record.androidID].compactMap { $0 }.filter { !$0.isEmpty })
+            let index = stored.firstIndex { old in
+                if old.id == record.id { return old.sourceAgentID == record.sourceAgentID }
+                guard let source = record.sourceAgentID, old.sourceAgentID == source else { return false }
+                return !aliases.isDisjoint(with: [old.sourceCallID, old.androidID].compactMap { $0 })
+            }
+            guard let index else { stored.append(record); continue }
+            let old = stored[index]
+            let preferOld = (old.historyEstimated != true && record.historyEstimated == true)
+                || (old.historyEstimated == record.historyEstimated && old.updatedAt > record.updatedAt)
+            var chosen = preferOld ? old : record
+            let evidence = preferOld ? record : old
+            chosen.connectedAt = chosen.connectedAt ?? evidence.connectedAt
+            chosen.slotIndex = chosen.slotIndex ?? evidence.slotIndex
+            chosen.slotID = chosen.slotID ?? evidence.slotID
+            if chosen.direction == "incoming", chosen.connectedAt != nil { chosen.missed = false }
+            if attention?.seenCalls.contains(Self.attentionCallKey(old)) == true {
+                attention?.seenCalls.insert(Self.attentionCallKey(chosen))
+            }
+            stored[index] = chosen
+        }
+        if let attention, attention.seenCalls != previousSeenKeys,
+           !writeAttentionState(attention) { return nil }
+        stored = Array(stored.sorted { $0.updatedAt > $1.updatedAt }.prefix(500))
+        return save(stored, to: callHistoryURL) ? stored : nil
+    }
+
 
     func loadMessages() -> [SMSMessage] { messageSnapshot() ?? [] }
 
@@ -83,6 +129,15 @@ final class LocalHistoryStore {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         _ = readAttentionState() // Migrate old history before inserting new records.
         return save(records, to: callHistoryURL)
+    }
+
+    /// Deleting an older UI selection must not remove a call just saved in the background.
+    func deleteCallHistory(ids: Set<String>) -> [CallRecord]? {
+        Self.messageLock.lock(); defer { Self.messageLock.unlock() }
+        guard let current = callHistorySnapshot() else { return nil }
+        _ = readAttentionState()
+        let remaining = current.filter { !ids.contains($0.id) }
+        return save(remaining, to: callHistoryURL) ? remaining : nil
     }
 
     struct SMSIngestion {

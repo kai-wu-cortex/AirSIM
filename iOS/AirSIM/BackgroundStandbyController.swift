@@ -475,6 +475,12 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
 /// SwiftUI 状态中心尚未建立时也能响应系统接听/拒接；AppModel 启动后会接管 handler。
 @MainActor
 private final class ColdLaunchCallKitHandler: CallKitActionHandling {
+    func callKitAnswerAccepted(uuid: UUID) {
+        guard let call = CallKitController.shared.currentIncomingPush, call.uuid == uuid else { return }
+        WatchCallCoordinator.shared.publish(callID: call.callID, callUUID: uuid, phase: .connecting,
+            number: call.number, callerName: call.callerName, answeredOnPhone: true)
+    }
+
     private let vowlan = VoWLANController()
 
     init() { vowlan.startBrowsing() }

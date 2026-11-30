@@ -181,6 +181,16 @@ public final class VoBLEPairingManager {
                 transcript.encoded()), key);
     }
 
+    /** Also prove the last acknowledged key when the ready indication may have been lost. */
+    public synchronized byte[] previousAddressRecoveryProof(Challenge challenge) throws GeneralSecurityException {
+        byte[] key = credentials.loadPrevious(challenge.androidIdentity());
+        if (key == null) return null;
+        try {
+            return addressRecoveryTag(key, challenge.id(), challenge.androidIdentity(),
+                    challenge.androidPublicKey(), challenge.androidNonce());
+        } finally { Arrays.fill(key, (byte) 0); }
+    }
+
     public synchronized PairingMaterial confirmReconnect(
             String challengeId, byte[] iphonePublicKey, byte[] iphoneNonce,
             byte[] reconnectTag, long nowMillis) throws GeneralSecurityException {
@@ -195,18 +205,26 @@ public final class VoBLEPairingManager {
                     iphonePublicKey, value.challenge.androidNonce, iphoneNonce);
             byte[] existing = credentials.load(value.challenge.androidIdentity);
             if (existing == null) throw new GeneralSecurityException("peer is not paired");
+            byte[] previous = credentials.loadPrevious(value.challenge.androidIdentity);
             try {
-                byte[] expected = reconnectTag(existing, transcript);
-                if (reconnectTag == null || !MessageDigest.isEqual(expected, reconnectTag)) {
+                byte[] proven = null;
+                if (reconnectTag != null && MessageDigest.isEqual(reconnectTag(existing, transcript), reconnectTag)) {
+                    proven = existing;
+                } else if (previous != null && reconnectTag != null
+                        && MessageDigest.isEqual(reconnectTag(previous, transcript), reconnectTag)) {
+                    proven = previous;
+                }
+                if (proven == null) {
                     throw new GeneralSecurityException("reconnect authentication failed");
                 }
+                PairingMaterial material = derivePairing(value.privateKey, iphonePublicKey, transcript);
+                credentials.stageReconnect(value.challenge.androidIdentity, material.pairingKey, proven);
+                replay.put(value.challenge.androidIdentity, new VoBLEReplayWindow(30_000L, 256));
+                return material;
             } finally {
                 Arrays.fill(existing, (byte) 0);
+                if (previous != null) Arrays.fill(previous, (byte) 0);
             }
-            PairingMaterial material = derivePairing(value.privateKey, iphonePublicKey, transcript);
-            credentials.save(value.challenge.androidIdentity, material.pairingKey);
-            replay.put(value.challenge.androidIdentity, new VoBLEReplayWindow(30_000L, 256));
-            return material;
         } finally {
             Arrays.fill(value.privateKey, (byte) 0);
         }
@@ -240,7 +258,10 @@ public final class VoBLEPairingManager {
             byte[] expected = authenticationTag(
                     authenticationMessage(nonce, timestampMillis, message), keys.control);
             if (tag == null || !MessageDigest.isEqual(tag, expected)) return false;
-            return window.accept(nonce, timestampMillis, nowMillis);
+            if (!window.accept(nonce, timestampMillis, nowMillis)) return false;
+            // Only a fresh authenticated control packet proves iPhone saved the ready key.
+            credentials.confirmCurrent(identity);
+            return true;
         } finally {
             Arrays.fill(pairingKey, (byte) 0);
         }

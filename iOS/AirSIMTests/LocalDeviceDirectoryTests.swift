@@ -8,6 +8,39 @@ import WatchConnectivity
 @MainActor
 final class LocalDeviceDirectoryTests: XCTestCase {
 
+    func testDisplayGraceNeverAuthorizesCommandsAndTrustFailureRevokesIt() async throws {
+        let id = "display-grace-" + UUID().uuidString
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer { peer.stop(); VoWLANPairingRecordStore.remove(agentID: id) }
+        let endpoint = try await peer.start(), boundary = DisplayHealthBoundary()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            healthTransport: { try await boundary.send($0) })
+        let credential = try VoWLANCredential(secret: aSecret)
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
+        XCTAssertNotNil(directory.api(for: id))
+        for mode in [DisplayHealthBoundary.Mode.timeout, .unavailable] {
+            await boundary.set(mode)
+            do { try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential); XCTFail("must fail") }
+            catch { XCTAssertTrue(LocalDeviceDisplayPolicy.isTransient(error)) }
+            XCTAssertNil(directory.api(for: id), "Display grace cannot authorize a call")
+            XCTAssertNil(directory.routes(for: id)?.vowlan)
+            XCTAssertNotNil(directory.presentationRoute(for: id))
+            let observation = try XCTUnwrap(directory.lastObservation(for: id))
+            XCTAssertFalse(directory.isOnlineForDisplay(id, at: observation.addingTimeInterval(91)))
+        }
+        await boundary.set(.invalidProof)
+        do { try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential); XCTFail("must reject proof") }
+        catch { XCTAssertFalse(LocalDeviceDisplayPolicy.isTransient(error)) }
+        XCTAssertNil(directory.presentationMetadata(for: id))
+        await boundary.set(.timeout)
+        do { try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential) } catch {}
+        XCTAssertNil(directory.presentationRoute(for: id), "A timeout cannot restore lost trust")
+        await boundary.set(.valid)
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
+        XCTAssertNotNil(directory.api(for: id))
+        XCTAssertNotNil(directory.presentationMetadata(for: id))
+    }
+
     func testPeriodicSIMTelemetryUpdatesEveryPeerWithoutDelayingCalls() async throws {
         let aID = "signal-a-" + UUID().uuidString, bID = "signal-b-" + UUID().uuidString
         let a = try AuthenticatedHealthPeer(agentID: aID, secret: aSecret)
@@ -898,7 +931,10 @@ final class LocalDeviceDirectoryTests: XCTestCase {
             apiFactory: { AirSIMAPI(route: $0, transport: cursor) }, healthTransport: AuthenticatedHealthPeer.transport)
         try await directory.verifyPairing(agentID: "A", endpoint: endpoint, credential: VoWLANCredential(secret: aSecret))
         directory.start(); defer { directory.stop() }
-        try await Task.sleep(for: .milliseconds(400))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while cursor.afterValues.count < 3, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertEqual(Array(cursor.afterValues.prefix(3)), [AgentEventCursor.initial, 8, 2])
     }
 
@@ -963,10 +999,17 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         try await directory.verifyPairing(agentID: "B", endpoint: be, credential: VoWLANCredential(secret: bSecret))
         let old = ConnectionModePreference.selected(); ConnectionModePreference.set(.bluetooth)
         defer { ConnectionModePreference.set(old) }
-        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), localDirectory: directory)
+        let historyDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: historyDirectory) }
+        let history = LocalHistoryStore(directoryURL: historyDirectory)
         let now = Date()
-        model.callHistory = [.init(id: "same", index: 0, direction: "incoming", state: "ended", number: nil,
-            startedAt: now, updatedAt: now, endedAt: now, missed: true)]
+        XCTAssertTrue(history.saveCallHistory([.init(id: "same", index: 0, direction: "incoming", state: "ended", number: nil,
+            startedAt: now, updatedAt: now, endedAt: now, missed: true)]))
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), localDirectory: directory,
+            callKitController: controller, historyStore: history)
+        defer { model.stop() }
+        model.reloadMessagesFromLocalStore()
         directory.start(); defer { directory.stop() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while (model.callHistory.count < 3 || a.commands.filter { $0.path == "/api/calls/history/ack" }.isEmpty
@@ -1634,5 +1677,19 @@ private final class TelemetryHealthBoundary: @unchecked Sendable {
         let response = try await AuthenticatedHealthPeer.transport(request)
         if let held { held.0.fulfill(); await held.1.wait() }
         return response
+    }
+}
+
+private actor DisplayHealthBoundary {
+    enum Mode { case valid, timeout, unavailable, invalidProof }
+    private var mode: Mode = .valid
+    func set(_ value: Mode) { mode = value }
+    func send(_ request: URLRequest) async throws -> WiredHTTPResponse {
+        switch mode {
+        case .valid: return try await AuthenticatedHealthPeer.transport(request)
+        case .timeout: throw URLError(.timedOut)
+        case .unavailable: return .init(statusCode: 503, body: Data())
+        case .invalidProof: return .init(statusCode: 200, body: Data(#"{"ok":true,"agent_id":"impostor"}"#.utf8))
+        }
     }
 }
