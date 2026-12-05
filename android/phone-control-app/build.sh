@@ -57,6 +57,8 @@ for artifact in api aidl shared provider; do
 done
 SHIZUKU_JARS+=("$DEPS/androidx-annotation.jar")
 SHIZUKU_JARS+=("$(sh "$ROOT/crypto-dependency.sh")")
+MDNS_JARS=$(sh "$ROOT/mdns-dependencies.sh")
+while IFS= read -r dependency; do SHIZUKU_JARS+=("$dependency"); done <<< "$MDNS_JARS"
 CLASSPATH="$ANDROID_JAR:$(IFS=:; echo "${SHIZUKU_JARS[*]}")"
 
 SOURCES=()
@@ -81,6 +83,7 @@ fi
 "$BUILD_TOOLS/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$MANIFEST" "$COMPILED_RES"
 (cd "$DEX" && zip -q -j "$OUT/unsigned.apk" classes*.dex)
+(cd "$ROOT" && zip -q -r "$OUT/unsigned.apk" assets/third-party-mdns)
 "$BUILD_TOOLS/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 
 if [ "$BUILD_VARIANT" = debug ]; then
@@ -111,3 +114,4 @@ else
 fi
 "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT_APK"
 echo "$OUTPUT_APK"
+
