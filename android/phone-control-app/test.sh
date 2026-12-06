@@ -99,6 +99,7 @@ mkdir -p "$OUT"
   "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
   "$ROOT/test/com/airsim/phonecontrol/SMSNotificationFallbackTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.SMSNotificationFallbackTests
+sh "$ROOT/test-sms-notification.sh"
 assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   '!FeedbackUploadPolicy.allows(trigger)' 'feedback upload must gate collection and network access'
 "$JAVAC" --release 17 -d "$OUT" \

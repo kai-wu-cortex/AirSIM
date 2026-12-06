@@ -1,34 +1,19 @@
 package com.airsim.phonecontrol;
-
+import java.util.List;
 public final class SMSNotificationFallbackTests {
-    private static final long POSTED = 100_000;
-    private static final long FORWARD = POSTED + SMSNotificationFallback.WAIT_MS;
-
-    public static void main(String[] args) {
-        SMSNotificationFallback fallback = new SMSNotificationFallback();
-        check(!fallback.consumeMatch("123", "Test", POSTED, FORWARD), "notification-only SMS still forwards");
-
-        fallback.record("one", "+85212345678", "Test", POSTED - 500, POSTED);
-        check(fallback.consumeMatch("+852 1234 5678", "Test", POSTED, FORWARD), "broadcast before notification");
-        fallback.record("one", "+85212345678", "Test", POSTED - 500, FORWARD);
-        check(!fallback.consumeMatch("+85212345678", "Test", POSTED, FORWARD), "inbox retry cannot match twice");
-
-        fallback.record("two", "123", "Test", POSTED + 500, POSTED + 500);
-        check(!fallback.consumeMatch("456", "Test", POSTED, FORWARD), "different sender");
-        check(!fallback.consumeMatch("123", "Other", POSTED, FORWARD), "different message body");
-        check(fallback.consumeMatch("123", "Test", POSTED, FORWARD), "broadcast after notification");
-
-        fallback.record("three", "123", "Test", POSTED + 600, POSTED + 600);
-        check(fallback.consumeMatch("123", "Test", POSTED + 600, FORWARD), "separate native delivery can match");
-
-        fallback.record("old", "123", "Test", POSTED - 6_000, POSTED);
-        check(!fallback.consumeMatch("123", "Test", POSTED, FORWARD), "old inbox scan cannot suppress a new SMS");
-        fallback.record("stale", "123", "Test", POSTED, POSTED);
-        check(!fallback.consumeMatch("123", "Test", POSTED + 5_001, POSTED + 7_001), "expired receipt");
-        System.out.println("SMSNotificationFallbackTests passed");
+    public static void main(String[] args) throws Exception {
+        String fp = SMSNotificationFallback.fingerprint("+852 1234 5678", " Test ");
+        check(fp.equals(SMSNotificationFallback.fingerprint("+85212345678", "Test")), "format normalization");
+        var receipt = new SMSNotificationFallback.Receipt("a", "a", "", fp, 100000, 100000, "SIM 1");
+        check(SMSNotificationFallback.match(List.of(receipt), false, fp, 100500, "") == receipt, "native first");
+        check(SMSNotificationFallback.match(List.of(receipt), true, fp, 100500, "") == null, "never collapse two native SMS");
+        check(SMSNotificationFallback.match(List.of(receipt), false, fp, 100500, "SIM 2") == null, "different SIM");
+        check(SMSNotificationFallback.match(List.of(receipt), false, fp, 105001, "") == null, "different arrival time");
+        check(SMSNotificationFallback.match(List.of(receipt), false, "different", 100500, "") == null, "different content");
+        var other = new SMSNotificationFallback.Receipt("b", "b", "", fp, 100500, 100500, "SIM 2");
+        check(SMSNotificationFallback.match(List.of(receipt, other), false, fp, 100500, "") == null, "ambiguous dual SIM");
+        check(SMSNotificationFallback.match(List.of(receipt, other), false, fp, 100500, "SIM 2") == other, "explicit SIM resolves ambiguity");
+        System.out.println("SMSNotificationFallbackTests passed: 8 checks");
     }
-
-    private static void check(boolean condition, String description) {
-        if (!condition) throw new AssertionError(description);
-    }
+    private static void check(boolean ok, String label) { if (!ok) throw new AssertionError(label); }
 }

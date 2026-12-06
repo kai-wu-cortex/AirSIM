@@ -164,9 +164,11 @@ final class StandaloneAgentGateway {
 
     void sendSMSEvent(String json) throws Exception {
         JSONObject event = new JSONObject(json);
-        NotificationForwarder.handle(context, event);
-        com.airsim.phonecontrol.voble.VoBLEGatewayService.publishSMS(context, event);
-        if (smsStore.add(event, store.configured() && store.cloudEnabled())) {
+        var ingestion = smsStore.ingest(event, store.configured() && store.cloudEnabled(), System.currentTimeMillis());
+        JSONObject message = ingestion.message().put("event", "incoming_sms");
+        if (ingestion.firstDelivery()) NotificationForwarder.handle(context, message);
+        if (ingestion.changed()) {
+            com.airsim.phonecontrol.voble.VoBLEGatewayService.publishSMS(context, message);
             agentEvents.advance();
             if (store.configured() && store.cloudEnabled()) StandaloneAgentService.start(context);
         }

@@ -177,9 +177,8 @@ final class SMSInboxScanner {
                 deliveryID, sender == null ? "" : sender, content,
                 Instant.ofEpochMilli(timestamp).toString(), simSlot(context, subscriptionID)));
         if (RuntimeMode.isStandalone(context)) {
+            event.put("sms_source", "native").put("sms_received_at", receivedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());
-            SMSNotificationFallback.INSTANCE.record(deliveryID, sender, content,
-                    receivedAt, System.currentTimeMillis());
         } else {
             new StandaloneSMSStore(context).add(event, true);
         }
