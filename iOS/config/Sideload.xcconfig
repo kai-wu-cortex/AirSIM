@@ -1,0 +1,2 @@
+// Default developer/self-signed channel retains external release checking.
+AIRSIM_DISTRIBUTION_CHANNEL = sideload

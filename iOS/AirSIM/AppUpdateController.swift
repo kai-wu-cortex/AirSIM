@@ -25,6 +25,7 @@ final class AppUpdateController: ObservableObject {
     let installed: String
     let build: Int
     private let defaults: UserDefaults
+    private let permitsExternalUpdates: Bool
     private let fetch: () async throws -> [AppRelease]
     private let now: () -> Date
 
@@ -32,9 +33,11 @@ final class AppUpdateController: ObservableObject {
          installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
          build: Int = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0,
          now: @escaping () -> Date = Date.init,
+         permitsExternalUpdates: Bool = !AppUpdateChannel.isAppStoreDistribution,
          fetch: @escaping () async throws -> [AppRelease] = AppReleaseClient.fetch) {
         self.defaults = defaults; self.installed = installed; self.build = build
         self.now = now; self.fetch = fetch
+        self.permitsExternalUpdates = permitsExternalUpdates
         needsNotes = AppReleasePolicy.needsNotes(installed: "\(installed)#\(build)",
             seen: defaults.string(forKey: "airsim.app-update.notes-seen"))
     }
@@ -48,6 +51,11 @@ final class AppUpdateController: ObservableObject {
         if pendingUpdate == candidate { pendingUpdate = nil }
     }
     func check(manual: Bool) async -> AppUpdateResult? {
+        guard permitsExternalUpdates else {
+            pendingUpdate = nil
+            status = "请在 App Store 或 TestFlight 中检查更新。"
+            return manual ? AppUpdateResult(message: status, candidate: nil) : nil
+        }
         guard AppReleasePolicy.checkDue(lastAttempt: defaults.object(forKey: "airsim.app-update.attempt") as? Date,
             now: now(), manual: manual, checking: checking) else { return nil }
         checking = true

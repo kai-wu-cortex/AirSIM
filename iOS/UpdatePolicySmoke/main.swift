@@ -120,6 +120,29 @@ check(inbox.takeIfIdle(isActive: true, callBusy: false, hasModal: false)?.candid
       "delayed result must survive call/background/modal and show once idle")
 check(inbox.takeIfIdle(isActive: true, callBusy: false, hasModal: false) == nil,
       "manual result must not be shown twice")
+let storeSuite = "AirSIM.UpdateTests.Store.\(UUID().uuidString)"
+check(AppUpdateChannel.isAppStoreDistribution(channel: "appstore"), "explicit App Store channel")
+for channel: String? in [nil, "", "sideload", "$(AIRSIM_DISTRIBUTION_CHANNEL)"] {
+    check(!AppUpdateChannel.isAppStoreDistribution(channel: channel), "legacy/self-signed builds keep external update policy")
+}
+let storeDefaults = UserDefaults(suiteName: storeSuite)!
+var storeRequests = 0
+let storeController = await MainActor.run {
+    AppUpdateController(defaults: storeDefaults, installed: "0.9.8", build: 209,
+                        now: { now }, permitsExternalUpdates: false, fetch: {
+        storeRequests += 1
+        return [stable]
+    })
+}
+let automaticStoreResult = await storeController.check(manual: false)
+let manualStoreResult = await storeController.check(manual: true)
+check(automaticStoreResult == nil, "App Store foreground must not offer external updates")
+check(manualStoreResult?.candidate == nil && manualStoreResult?.message.contains("App Store") == true,
+      "App Store manual check must direct users to the store without an IPA candidate")
+check(storeRequests == 0, "App Store distribution must never fetch external releases")
+check(storeDefaults.object(forKey: "airsim.app-update.attempt") == nil,
+      "disabled external checking must not write a fetch attempt")
+storeDefaults.removePersistentDomain(forName: storeSuite)
 defaults.removePersistentDomain(forName: suite)
 failingDefaults.removePersistentDomain(forName: failingSuite)
 concurrentDefaults.removePersistentDomain(forName: concurrentSuite)

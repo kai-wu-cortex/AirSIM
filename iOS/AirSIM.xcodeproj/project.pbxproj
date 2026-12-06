@@ -116,6 +116,11 @@
 		A71100000000000000000100 /* AirSIMDeviceWidgetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B71100000000000000000001 /* AirSIMDeviceWidgetView.swift */; };
 		A71100000000000000000101 /* AirSIMDeviceWidgetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B71100000000000000000001 /* AirSIMDeviceWidgetView.swift */; };
 		A71100000000000000000200 /* AirSIMDeviceWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B71100000000000000000002 /* AirSIMDeviceWidget.swift */; };
+		A5A120260001000000000001 /* AirSIM PrivacyInfo in Resources */ = {isa = PBXBuildFile; fileRef = B5A120260001000000000001; };
+		A5A120260001000000000002 /* AirSIMLiveActivityExtension PrivacyInfo in Resources */ = {isa = PBXBuildFile; fileRef = B5A120260001000000000002; };
+		A5A120260001000000000003 /* AirSIMWatchApp PrivacyInfo in Resources */ = {isa = PBXBuildFile; fileRef = B5A120260001000000000003; };
+		A5A120260001000000000004 /* AirSIMNotificationService PrivacyInfo in Resources */ = {isa = PBXBuildFile; fileRef = B5A120260001000000000004; };
+		A5A120260001000000000005 /* Licenses in Resources */ = {isa = PBXBuildFile; fileRef = B5A120260001000000000005; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -275,6 +280,11 @@
 		B71100000000000000000000 /* AirSIMWidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMWidgetSnapshot.swift; sourceTree = "<group>"; };
 		B71100000000000000000001 /* AirSIMDeviceWidgetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMDeviceWidgetView.swift; sourceTree = "<group>"; };
 		B71100000000000000000002 /* AirSIMDeviceWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMDeviceWidget.swift; sourceTree = "<group>"; };
+		B5A120260001000000000001 /* AirSIM PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = AirSIM/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		B5A120260001000000000002 /* AirSIMLiveActivityExtension PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = AirSIMLiveActivityExtension/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		B5A120260001000000000003 /* AirSIMWatchApp PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = AirSIMWatchApp/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		B5A120260001000000000004 /* AirSIMNotificationService PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = AirSIMNotificationService/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		B5A120260001000000000005 /* AirSIM-Licenses.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = AirSIM/AirSIM-Licenses.txt; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -602,11 +612,11 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		C1E2E0000000000000000003 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		C1E2E0000000000000000003 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A5A120260001000000000004, ); runOnlyForDeploymentPostprocessing = 0; };
 		C10000000000000000000003 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (
+			files = (A5A120260001000000000001, A5A120260001000000000005,
 				A10000000000000000000018 /* AppIcon.icon in Resources */,
  AA3020000000000000000001,
 			);
@@ -615,7 +625,7 @@
 		C10000000000000000000006 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (
+			files = (A5A120260001000000000002,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -629,7 +639,7 @@
 		C1000000000000000000000A /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (
+			files = (A5A120260001000000000003,
 				A10000000000000000000023 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -802,6 +812,7 @@
 		F20000000000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+                AIRSIM_DISTRIBUTION_CHANNEL = sideload;
                 AIRSIM_WIDGET_APP_GROUP = group.com.example.airsim.widgets;
 				CLANG_ENABLE_MODULES = YES;
 				COPY_PHASE_STRIP = NO;
@@ -818,6 +829,7 @@
 		F20000000000000000000002 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+                AIRSIM_DISTRIBUTION_CHANNEL = sideload;
                 AIRSIM_WIDGET_APP_GROUP = group.com.example.airsim.widgets;
 				CLANG_ENABLE_MODULES = YES;
 				COPY_PHASE_STRIP = YES;

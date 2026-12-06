@@ -1440,7 +1440,16 @@ struct AirSIMSettingsView: View {
             Link("帮助与支持", destination: URL(string: "https://airsim-support.cortexwu.workers.dev/zh/")!)
             Link("隐私政策", destination: URL(string: "https://airsim-support.cortexwu.workers.dev/zh/privacy/")!)
             Link("GitHub 仓库", destination: AppInformation.repositoryURL)
-            Link("版本发布与下载", destination: AppInformation.releasesURL)
+            if !AppUpdateChannel.isAppStoreDistribution {
+                Link("版本发布与下载", destination: AppInformation.releasesURL)
+            }
+            NavigationLink("许可与声明") {
+                ScrollView {
+                    Text((Bundle.main.url(forResource: "AirSIM-Licenses", withExtension: "txt")
+                        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }) ?? "许可文件暂不可用")
+                        .font(.footnote).textSelection(.enabled).padding()
+                }.navigationTitle("许可与声明")
+            }
         }
     }
 

@@ -7538,3 +7538,53 @@ final class CallKitProviderResetIdentityTests: XCTestCase {
         XCTAssertFalse(controller.managesCurrentCall)
     }
 }
+
+
+@MainActor
+final class AppStoreUpdateChannelTests: XCTestCase {
+    func testStoreBuildNeverQueriesExternalIPAReleases() async {
+        let defaults = UserDefaults(suiteName: "store-update-test-" + UUID().uuidString)!
+        let updates = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 209,
+            permitsExternalUpdates: false, fetch: { XCTFail("Store builds must not fetch side-load IPA metadata"); return [] })
+        let background = await updates.check(manual: false)
+        XCTAssertNil(background)
+        let manual = await updates.check(manual: true)
+        XCTAssertNil(manual?.candidate)
+        XCTAssertTrue(manual?.message.contains("App Store") == true)
+    }
+}
+
+@MainActor
+final class DistributionResourcesTests: XCTestCase {
+    func testExplicitChannelAndLegacyDefaults() {
+        XCTAssertTrue(AppUpdateChannel.isAppStoreDistribution(channel: "appstore"))
+        for value: String? in [nil, "", "sideload", "$(AIRSIM_DISTRIBUTION_CHANNEL)"] {
+            XCTAssertFalse(AppUpdateChannel.isAppStoreDistribution(channel: value))
+        }
+    }
+
+    func testSideloadStillFetchesExternalReleaseMetadata() async {
+        let suite = "sideload-policy-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var fetched = false
+        let updates = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 208,
+            permitsExternalUpdates: true, fetch: { fetched = true; return [] })
+        _ = await updates.check(manual: true)
+        XCTAssertTrue(fetched)
+        XCTAssertNotNil(defaults.object(forKey: "airsim.app-update.attempt"))
+    }
+
+    func testMainBundleContainsPrivacyReasonsAndLicense() throws {
+        let manifest = try XCTUnwrap(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
+        let data = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: manifest),
+            format: nil) as? [String: Any])
+        XCTAssertEqual(data["NSPrivacyTracking"] as? Bool, false)
+        let categories = try XCTUnwrap(data["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let names = Set(categories.compactMap { $0["NSPrivacyAccessedAPIType"] as? String })
+        XCTAssertTrue(names.contains("NSPrivacyAccessedAPICategoryUserDefaults"))
+        XCTAssertTrue(names.contains("NSPrivacyAccessedAPICategorySystemBootTime"))
+        let license = try XCTUnwrap(Bundle.main.url(forResource: "AirSIM-Licenses", withExtension: "txt"))
+        XCTAssertFalse(try String(contentsOf: license, encoding: .utf8).isEmpty)
+    }
+}

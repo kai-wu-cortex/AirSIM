@@ -13,6 +13,7 @@ enum AppReleaseNotes {
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        "新增帮助与支持、隐私政策和许可说明入口；按实际用途补齐各组件隐私清单。",
         "灵动岛切换设备后同步当前标记与所在页，紧凑态跟随当前设备；支持多设备动态布局、运营商标签和号码尾号隐私模式。",
         "通话中可收起通话页查看与回复短信，再返回同一通电话；补齐系统接听和系统发起通话的 AirSIM 本地记录。",
         "最近通话回拨优先使用原记录的设备和 SIM；来源或卡槽不可用时提示，不静默换成拨号盘所选卡。",
@@ -57,11 +58,20 @@ enum AppReleaseNotes {
 }
 
 enum AppUpdateChannel {
+    // Explicit distribution configuration, permanent for the shipped binary.
+    // Not based on reviewer identity, remote flags or the time of review.
+    static var isAppStoreDistribution: Bool {
+        isAppStoreDistribution(channel: Bundle.main.object(forInfoDictionaryKey: "AirSIMDistributionChannel") as? String)
+    }
+    static func isAppStoreDistribution(channel: String?) -> Bool { channel == "appstore" }
     static var isTestFlight: Bool {
         Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
             && Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") == nil
     }
-    static var title: String { isTestFlight ? "TestFlight" : "自签／侧载或其他安装渠道" }
+    static var title: String {
+        if isTestFlight { return "TestFlight" }
+        return isAppStoreDistribution ? "App Store" : "自签／侧载或其他安装渠道"
+    }
 }
 
 struct AppUpdateSheet: View {

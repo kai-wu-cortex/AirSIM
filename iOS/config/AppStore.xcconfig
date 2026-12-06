@@ -1,0 +1,3 @@
+// Select explicitly for App Store/TestFlight archives using -xcconfig.
+// This only selects the update channel; it is not an App Review compliance switch.
+AIRSIM_DISTRIBUTION_CHANNEL = appstore
