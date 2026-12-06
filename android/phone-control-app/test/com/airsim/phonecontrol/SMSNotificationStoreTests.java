@@ -13,7 +13,7 @@ public final class SMSNotificationStoreTests {
     public static void main(String[] args) throws Exception {
         RelayEgressGate.shared.enableAfterRestore();
         nativeFirst(); lateNative(); acknowledgedThenRestart(); repeatedAndDualSIM(); ambiguous();
-        notificationOnly(); distinctMessages(); failedCommit(); concurrentArrival(); localMode(); legacy(); bounded();
+        notificationOnly(); identicalNativeIDs(); legacySlotCollision(); distinctMessages(); failedCommit(); concurrentArrival(); localMode(); legacy(); bounded();
         System.out.println("SMSNotificationStoreTests passed: " + checks + " checks (no SMS sent)");
     }
     private static JSONObject event(String id, boolean nativeSMS, long time, String sim) throws Exception {
@@ -81,6 +81,30 @@ public final class SMSNotificationStoreTests {
         check(!put(store,"p1",false,T,T+1000,"").firstDelivery(), "persistent exact repost dedup");
         check(put(store,"p2",false,T+1000,T+1000,"").firstDelivery(), "no five minute same-body suppression");
         check(store.localMessages().length()==2, "notification-only messages preserved");
+    }
+    private static void identicalNativeIDs() throws Exception {
+        var context=new Context(); var store=new StandaloneSMSStore(context);
+        put(store,"legacy-id",true,T,T,"SIM 1");
+        var second=put(store,"legacy-id",true,T,T,"SIM 2");
+        String alias=second.message().getString("delivery_id");
+        check(second.firstDelivery() && !alias.equals("legacy-id"), "same carrier timestamp on two SIMs cannot collapse");
+        check(!alias.contains("SIM") && !alias.endsWith("-2"), "alias does not expose slot");
+        store=new StandaloneSMSStore(context.reopen());
+        check(!put(store,"legacy-id",true,T,T+30_000,"SIM 1").firstDelivery(), "SIM 1 replay after collision");
+        var replay=put(store,"legacy-id",true,T,T+30_000,"SIM 2");
+        check(!replay.firstDelivery() && replay.message().getString("delivery_id").equals(alias), "SIM 2 alias persists across restart");
+        check(store.localMessages().length()==2 && store.cloudPending().length()==2, "both real messages remain queued");
+        check(!put(store,"notice-1",false,T,T+30_000,"SIM 1").firstDelivery(), "SIM 1 notification correlates separately");
+        check(!put(store,"notice-2",false,T,T+30_000,"SIM 2").firstDelivery(), "SIM 2 notification correlates separately");
+    }
+    private static void legacySlotCollision() throws Exception {
+        var store=new StandaloneSMSStore(new Context());
+        var old=event("legacy",true,T,"SIM 1"); old.remove("sms_source"); old.remove("sms_received_at");
+        store.ingest(old,true,T);
+        put(store,"legacy",true,T,T,"SIM 2");
+        check(!put(store,"legacy",true,T,T+1000,"SIM 1").firstDelivery(), "pre-ledger SIM 1 keeps original identity");
+        check(!put(store,"legacy",true,T,T+1000,"SIM 2").firstDelivery(), "pre-ledger collision preserves SIM 2 identity");
+        check(store.localMessages().length()==2, "pre-ledger collision does not multiply existing row");
     }
     private static void distinctMessages() throws Exception {
         var store=new StandaloneSMSStore(new Context()); put(store,"p1",false,T,T,"");

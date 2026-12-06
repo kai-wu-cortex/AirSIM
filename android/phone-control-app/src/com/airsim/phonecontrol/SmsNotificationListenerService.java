@@ -59,7 +59,7 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
             // Message timestamp + notification identity survives reposts. Do not suppress
             // every identical body for five minutes: it can be a second real SMS/SIM.
             String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context),
-                    "notification:" + key + "\0" + address, body, identity.timestamp());
+                    "notification:" + key + "\0" + address + "\0" + simSlot, body, identity.timestamp());
             JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
                     deliveryID, sender, body, Instant.ofEpochMilli(identity.timestamp()).toString(), simSlot))
                     .put("sms_source", "notification").put("sms_received_at", identity.timestamp())

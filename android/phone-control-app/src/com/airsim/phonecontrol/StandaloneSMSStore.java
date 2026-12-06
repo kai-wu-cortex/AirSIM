@@ -44,18 +44,48 @@ final class StandaloneSMSStore {
                     event.optString("sms_address", event.optString("sender")), event.optString("content")) : "";
             List<SMSNotificationFallback.Receipt> receipts = receipts(now);
             SMSNotificationFallback.Receipt linked = null;
+            List<SMSNotificationFallback.Receipt> exact = new ArrayList<>();
             if (correlate) {
-                for (var receipt : receipts) if (receipt.contains(id)) { linked = receipt; break; }
-                if (linked == null) linked = SMSNotificationFallback.match(receipts, nativeSMS, fingerprint, receivedAt, sim);
+                for (var receipt : receipts) if (receipt.contains(id)) exact.add(receipt);
+                // Legacy native IDs do not include SIM. Prefer exact known-slot identity;
+                // otherwise use an unattributed receipt only when it is unambiguous.
+                List<SMSNotificationFallback.Receipt> sameSlot = new ArrayList<>();
+                for (var receipt : exact) if (receipt.simSlot().equals(sim)) sameSlot.add(receipt);
+                if (sameSlot.size() == 1) linked = sameSlot.get(0);
+                else if (sameSlot.isEmpty() && exact.size() == 1
+                        && (sim.isEmpty() || exact.get(0).simSlot().isEmpty())) linked = exact.get(0);
+                if (linked == null && exact.isEmpty())
+                    linked = SMSNotificationFallback.match(receipts, nativeSMS, fingerprint, receivedAt, sim);
             }
-            String canonical = linked == null ? id : linked.canonicalID();
             SMSRecentDeliveryIDs recent = recentIDs();
             JSONArray records = records();
+            // Upgrade a pre-ledger native row without changing its already delivered ID.
+            if (linked == null && nativeSMS && !sim.isEmpty()) {
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject old = records.getJSONObject(i);
+                    if (id.equals(old.optString("delivery_id")) && sim.equals(old.optString("sim_slot"))) {
+                        linked = new SMSNotificationFallback.Receipt(id, id, "", fingerprint, receivedAt, now, sim);
+                        break;
+                    }
+                }
+            }
+            boolean collision = linked == null && !exact.isEmpty();
+            if (linked == null && nativeSMS && !sim.isEmpty()) {
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject old = records.getJSONObject(i);
+                    if (id.equals(old.optString("delivery_id")) && !SMSNotificationFallback.slot(old.optString("sim_slot")).isEmpty()
+                            && !sim.equals(old.optString("sim_slot"))) collision = true;
+                }
+            }
+            // A persisted random alias keeps conflicting SIMs separate without exposing
+            // the slot in a reversible delivery-ID suffix to the Relay.
+            String canonical = linked != null ? linked.canonicalID() : collision
+                    ? "android-sms-" + java.util.UUID.randomUUID().toString().replace("-", "") : id;
             JSONObject existing = null;
             for (int i = 0; i < records.length(); i++) {
                 if (canonical.equals(records.getJSONObject(i).optString("delivery_id"))) existing = records.getJSONObject(i);
             }
-            boolean known = linked != null || existing != null || recent.contains(canonical) || recent.contains(id);
+            boolean known = linked != null || existing != null || recent.contains(canonical) || (!collision && recent.contains(id));
             boolean changed = false;
             JSONObject record = existing;
             // Only a native SIM enrichment may replay an acknowledged row. It keeps its exact
@@ -68,7 +98,7 @@ final class StandaloneSMSStore {
                 records.put(record);
                 changed = true;
             } else if (record != null && nativeSMS) {
-                if (!sim.isEmpty() && record.optString("sim_slot").isEmpty()) {
+                if (!sim.isEmpty() && SMSNotificationFallback.slot(record.optString("sim_slot")).isEmpty()) {
                     record.put("sim_slot", sim);
                     changed = true;
                 }
