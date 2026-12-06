@@ -116,6 +116,8 @@ enum L10n {
     }
 
     private static let english: [String: String] = [
+        "全部": "All", "未接来电": "Missed", "搜索号码": "Search numbers",
+        "%d 次通话": "%d calls", "信息 · 短信": "Text Message",
         "拨号": "Dial", "最近": "Recents", "最近通话": "Recents", "短信": "Messages", "联系人": "Contacts", "通讯录": "Contacts", "设置": "Settings",
         "输入号码": "Enter number", "接听": "Accept", "拒接": "Decline", "挂断": "End", "静音": "Mute",
         "取消静音": "Unmute", "扬声器": "Speaker", "录音": "Record", "停止录音": "Stop Recording", "通话中": "On Call",

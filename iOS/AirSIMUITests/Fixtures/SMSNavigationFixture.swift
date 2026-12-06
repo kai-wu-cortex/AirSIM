@@ -47,8 +47,10 @@ struct SMSNavigationFixture {
             .appendingPathComponent("AirSIM-UI-\(UUID().uuidString)", isDirectory: true))
         let content = ProcessInfo.processInfo.environment["AIRSIM_UI_CODE_SMS"] == "1"
             ? "【AirSIM测试】验证码：123456，5分钟内有效。请勿泄露。" : "test message"
-        history.saveMessages([SMSMessage(sender: "sms-navigation-fixture", content: content,
-            code: nil, timestamp: Date(timeIntervalSince1970: 1_790_000_000), deliveryID: "navigation-fixture")])
+        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] != "1" {
+            history.saveMessages([SMSMessage(sender: "sms-navigation-fixture", content: content,
+                code: nil, timestamp: Date(timeIntervalSince1970: 1_790_000_000), deliveryID: "navigation-fixture")])
+        }
         if ProcessInfo.processInfo.environment["AIRSIM_UI_MESSAGES_DESIGN"] == "1" {
             let samples = [
                 "【天气提醒】未来三天可能出现强降雨，请留意当地天气预警，出行注意安全。如需了解更多信息，请访问 https://example.com/weather 。",
@@ -76,6 +78,21 @@ struct SMSNavigationFixture {
                            timestamp: Date(timeIntervalSince1970: 1_780_000_000 - Double(index) * 60))
             }
             history.saveMessages(history.loadMessages() + rows)
+        }
+        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] == "1" {
+            // Fictional demonstration content. This entire fixture is excluded
+            // from device/Release builds and never sends calls or messages.
+            let now = Date()
+            history.saveMessages([
+                SMSMessage(sender: "2025550101", content: "周末一起喝咖啡吗？", code: nil,
+                           timestamp: now.addingTimeInterval(-7200), simSlot: "SIM 1"),
+                SMSMessage(sender: "2025550101", content: "我们下午三点见。", code: nil,
+                           timestamp: now.addingTimeInterval(-3600), simSlot: "SIM 1"),
+                SMSMessage(sender: "2025550102", content: "到家后联系我。", code: nil,
+                           timestamp: now.addingTimeInterval(-86400), simSlot: "SIM 2"),
+                SMSMessage(sender: "2025550103", content: "明天的会议改到上午十点，记得查看日历。", code: nil,
+                           timestamp: now.addingTimeInterval(-172800), simSlot: "SIM 1")
+            ])
         }
         let contactCache = ContactCacheStore(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-UI-contacts-\(UUID().uuidString).json"))
@@ -106,7 +123,14 @@ private struct NavigationContactFetcher: ContactFetching {
     func authorizationState() -> ContactAuthorizationState { .authorized }
     func requestAccess() async throws -> Bool { true }
     func fetchAll() throws -> [ContactStore.Contact] {
-        [.init(id: "navigation-contact", name: "Navigation Alice", phones: ["2025550100"], emails: [], photoData: nil)]
+        if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] == "1" {
+            return [
+                .init(id: "store-alex", name: "Alex", phones: ["2025550101"], emails: [], photoData: nil),
+                .init(id: "store-sam", name: "Sam", phones: ["2025550102"], emails: [], photoData: nil),
+                .init(id: "store-taylor", name: "Taylor", phones: ["2025550103"], emails: [], photoData: nil)
+            ]
+        }
+        return [.init(id: "navigation-contact", name: "Navigation Alice", phones: ["2025550100"], emails: [], photoData: nil)]
     }
 }
 #endif

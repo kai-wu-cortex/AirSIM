@@ -251,6 +251,8 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(settings.appearance.colorScheme)
+        .environment(\.locale, settings.language == .system ? .autoupdatingCurrent
+                     : Locale(identifier: settings.language == .en ? "en_US" : "zh_CN"))
         .safeAreaInset(edge: .top, spacing: 0) {
             if let reminder = model.otherDeviceCallReminders.first {
                 Button {

@@ -2026,17 +2026,9 @@ extension VoIPPushController: @preconcurrency PKPushRegistryDelegate {
             "app_state": String(UIApplication.shared.applicationState.rawValue)])
         guard let call, controller.currentSystemCallUUID == call.uuid else { return }
         WatchCallCoordinator.shared.publishIncoming(call)
-        if call.callerName == nil, let number = call.number {
-            Task {
-                let resolvedName = await Task.detached(priority: .userInitiated) {
-                    try? ContactFetcher().displayName(for: number)
-                }.value
-                // Contact lookup can complete after this call has already ended.
-                guard controller.currentSystemCallUUID == call.uuid else { return }
-                if let resolvedName, resolvedName != number {
-                    WatchCallCoordinator.shared.publishIncoming(call, callerName: resolvedName)
-                }
-            }
-        }
+        PushDiagnostics.record("已提交 Watch 来电镜像", fields: [
+            "call_uuid": call.uuid.uuidString, "phone_report_state": controller.incomingSystemReportState])
+        // CallKitController resolves names after its mandatory system report and
+        // enriches both iPhone and Watch using the same still-current identity.
     }
 }

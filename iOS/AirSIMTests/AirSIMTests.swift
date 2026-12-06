@@ -7272,3 +7272,269 @@ final class CallBrowsingStateTests: XCTestCase {
         XCTAssertFalse(browsing.isMinimized(sessionID: key))
     }
 }
+
+@MainActor
+final class IncomingCallerNameUpdateTests: XCTestCase {
+    private func call(number: String = "13800138000", name: String? = nil,
+                      virtual: Bool = false) throws -> IncomingVoIPCall {
+        var payload: [AnyHashable: Any] = ["event": "incoming_call", "call_id": UUID().uuidString,
+            "call_uuid": UUID().uuidString, "number": number]
+        if let name { payload["caller_name"] = name }
+        if virtual { payload["virtual_call"] = true; payload["tts_text"] = "测试" }
+        return try IncomingVoIPCall(userInfo: payload)
+    }
+
+    func testColdPushReportsBeforeLookupAndBuffersNameUntilReportSucceeds() async throws {
+        let incoming = try call(name: "13800138000")
+        let lookedUp = expectation(description: "contact lookup")
+        let completed = expectation(description: "report completed")
+        var reportDone: ((Error?) -> Void)?
+        var reports = 0, updates: [(UUID, CXCallUpdate)] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in
+                XCTAssertEqual(reports, 1, "Contacts must never delay the mandatory PushKit report")
+                lookedUp.fulfill()
+                return "测试联系人"
+            }, callerDetailsReporter: { updates.append(($0, $1)) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, update, done in
+            reports += 1; reportDone = done
+            XCTAssertEqual(update.localizedCallerName, "13800138000")
+        }) { _ in completed.fulfill() }
+        XCTAssertEqual(reports, 1)
+        await fulfillment(of: [lookedUp], timeout: 2)
+        XCTAssertTrue(updates.isEmpty)
+        reportDone?(nil)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates.first?.0, incoming.uuid)
+        XCTAssertEqual(updates.first?.1.localizedCallerName, "测试联系人")
+        XCTAssertEqual(updates.first?.1.remoteHandle?.value, incoming.number)
+        XCTAssertEqual(controller.currentIncomingPush?.number, incoming.number)
+        XCTAssertEqual(reports, 1, "Enrichment is an update, not a second incoming call")
+    }
+
+    func testLookupAfterReportUpdatesRingingCall() async throws {
+        let incoming = try call()
+        let started = expectation(description: "lookup started"), reported = expectation(description: "reported")
+        let updated = expectation(description: "updated")
+        var continuation: CheckedContinuation<String?, Never>?
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in
+                await withCheckedContinuation { continuation = $0; started.fulfill() }
+            }, callerDetailsReporter: { uuid, update in
+                XCTAssertEqual(uuid, incoming.uuid)
+                XCTAssertEqual(update.localizedCallerName, "来电姓名")
+                updated.fulfill()
+            })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [started, reported], timeout: 2)
+        continuation?.resume(returning: "来电姓名")
+        await fulfillment(of: [updated], timeout: 2)
+    }
+
+    func testModuleSyncEnrichesExistingCallAndNumberFallbackDoesNotEraseName() async throws {
+        let incoming = try call()
+        let reported = expectation(description: "reported")
+        var updates: [CXCallUpdate] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in updates.append(update) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        let now = Date()
+        let record = CallRecord(id: incoming.callID, index: 0, direction: "incoming", state: "incoming",
+                                number: incoming.number, startedAt: now, updatedAt: now, endedAt: nil, missed: false)
+        controller.synchronize(call: record, previous: nil, callerName: "本机联系人")
+        controller.synchronize(call: record, previous: nil, callerName: incoming.number)
+        controller.synchronize(call: record, previous: nil, callerName: "本机联系人")
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates.first?.localizedCallerName, "本机联系人")
+        XCTAssertEqual(controller.currentSystemCallUUID, incoming.uuid)
+        var duplicateReported = false
+        controller.reportRequiredVoIPPush(incoming, systemReport: { uuid, update, done in
+            duplicateReported = true
+            XCTAssertEqual(uuid, incoming.uuid)
+            XCTAssertEqual(update.localizedCallerName, "本机联系人", "PushKit redelivery must preserve the resolved name")
+            done(nil)
+        }) { _ in }
+        XCTAssertTrue(duplicateReported)
+    }
+
+    func testLateResultCannotRenameEndedOrDifferentCall() async throws {
+        let first = try call(), second = try call(number: "13900139000")
+        var updates: [CXCallUpdate] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in updates.append(update) })
+        controller.setEnabled(true)
+        let reported = expectation(description: "first reported")
+        controller.reportIncomingPush(first, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        controller.setEnabled(false)
+        controller.updateIncomingCallerName("迟到姓名", uuid: first.uuid, number: first.number)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let next = expectation(description: "second reported")
+        controller.reportIncomingPush(second, systemReport: { _, _, done in done(nil) }) { _ in next.fulfill() }
+        await fulfillment(of: [next], timeout: 2)
+        controller.updateIncomingCallerName("上一通姓名", uuid: first.uuid, number: first.number)
+        controller.updateIncomingCallerName("错误号码", uuid: second.uuid, number: first.number)
+        XCTAssertTrue(updates.isEmpty)
+        XCTAssertEqual(controller.currentSystemCallUUID, second.uuid)
+    }
+
+    func testFocusFilteredCallDoesNotPublishNameUpdateOrRetryReport() async throws {
+        let incoming = try call(), completed = expectation(description: "filtered")
+        var reports = 0, updates = 0
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, _ in updates += 1 })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in
+            reports += 1
+            done(NSError(domain: CXErrorDomainIncomingCall,
+                code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue))
+        }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("联系人", uuid: incoming.uuid, number: incoming.number)
+        XCTAssertEqual(reports, 1); XCTAssertEqual(updates, 0)
+        XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+    }
+
+    func testProvidedNameWithoutNumberRemainsVisibleOnFirstReport() throws {
+        let incoming = try IncomingVoIPCall(userInfo: ["event": "incoming_call",
+            "call_id": UUID().uuidString, "call_uuid": UUID().uuidString, "caller_name": "隐藏号码联系人"])
+        let controller = CallKitController(observesSystemCallbacks: false)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        var reported = false
+        controller.reportIncomingPush(incoming, systemReport: { _, update, _ in
+            reported = true
+            XCTAssertEqual(update.localizedCallerName, "隐藏号码联系人")
+        }) { _ in }
+        XCTAssertTrue(reported)
+    }
+
+    func testContactNameContainingPhoneNumberIsNotTreatedAsNumberFallback() async throws {
+        let incoming = try call(), completed = expectation(description: "reported")
+        var names: [String?] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in names.append(update.localizedCallerName) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("客户13800138000", uuid: incoming.uuid, number: incoming.number)
+        controller.updateIncomingCallerName("+86 13800138000", uuid: incoming.uuid, number: incoming.number)
+        XCTAssertEqual(names.compactMap { $0 }, ["客户13800138000"])
+    }
+
+    func testVirtualCallKeepsTitleWithoutContactLookup() async throws {
+        let incoming = try call(name: "测试通知", virtual: true), completed = expectation(description: "reported")
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in XCTFail("Virtual titles are not phone numbers"); return "错误姓名" },
+            callerDetailsReporter: { _, _ in XCTFail("Virtual title must not be overwritten") })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, update, done in
+            XCTAssertEqual(update.localizedCallerName, "测试通知"); done(nil)
+        }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("联系人", uuid: incoming.uuid, number: incoming.number)
+    }
+}
+
+@MainActor
+private final class ProviderResetHandlerProbe: CallKitActionHandling {
+    var reset: (() async -> Void)?
+    func callKitStart(number: String) async throws {}
+    func callKitAnswer(origin: CallAnswerOrigin) async throws {}
+    func callKitEnd() async throws {}
+    func callKitSetMuted(_ muted: Bool) async {}
+    func callKitPlayDTMF(_ digits: String) async throws {}
+    func callKitAudioSessionDidActivate() async {}
+    func callKitAudioSessionDidDeactivate() {}
+    func callKitProviderDidReset() async { await reset?() }
+    func callKitDidFail(_ message: String) {}
+}
+
+@MainActor
+final class CallKitProviderResetIdentityTests: XCTestCase {
+    private func incoming() throws -> IncomingVoIPCall {
+        try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": UUID().uuidString,
+            "call_uuid": UUID().uuidString, "number": "13800138000"])
+    }
+
+    func testResetAwaitCannotClearNewPendingIncomingReport() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = ProviderResetHandlerProbe()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let resetStarted = expectation(description: "reset suspended")
+        var resumeReset: CheckedContinuation<Void, Never>?
+        handler.reset = { await withCheckedContinuation { resumeReset = $0; resetStarted.fulfill() } }
+        let reset = Task { await controller.handleProviderReset() }
+        await fulfillment(of: [resetStarted], timeout: 2)
+        let call = try incoming(), completed = expectation(description: "new incoming report succeeds")
+        var reportDone: ((Error?) -> Void)?
+        var completions = 0
+        controller.reportIncomingPush(call, systemReport: { _, _, done in reportDone = done }) { error in
+            completions += 1; XCTAssertNil(error); completed.fulfill()
+        }
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        resumeReset?.resume(); await reset.value
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertEqual(completions, 0, "Old reset must not fail a newly pending system report")
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        reportDone?(nil)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertEqual(controller.incomingSystemReportState, "reported")
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testResetAwaitCannotClearNewSuccessfullyReportedCall() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = ProviderResetHandlerProbe()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let started = expectation(description: "reset suspended")
+        var resumeReset: CheckedContinuation<Void, Never>?
+        handler.reset = { await withCheckedContinuation { resumeReset = $0; started.fulfill() } }
+        let reset = Task { await controller.handleProviderReset() }
+        await fulfillment(of: [started], timeout: 2)
+        let call = try incoming(), reported = expectation(description: "new call reported")
+        controller.reportIncomingPush(call, systemReport: { _, _, done in done(nil) }) { error in
+            XCTAssertNil(error); reported.fulfill()
+        }
+        await fulfillment(of: [reported], timeout: 2)
+        resumeReset?.resume(); await reset.value
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertTrue(controller.managesCurrentCall)
+        XCTAssertEqual(controller.incomingSystemReportState, "reported")
+    }
+
+    func testResetStillClearsOriginalPendingCallAndRejectsLateCallback() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let call = try incoming(), completed = expectation(description: "original call retired")
+        var reportDone: ((Error?) -> Void)?
+        controller.reportIncomingPush(call, systemReport: { _, _, done in reportDone = done }) { error in
+            XCTAssertNotNil(error); completed.fulfill()
+        }
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        await controller.handleProviderReset()
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertNil(controller.currentSystemCallUUID)
+        XCTAssertEqual(controller.incomingSystemReportState, "not_requested")
+        reportDone?(nil)
+        await Task.yield()
+        XCTAssertNil(controller.currentSystemCallUUID)
+        XCTAssertFalse(controller.managesCurrentCall)
+    }
+}

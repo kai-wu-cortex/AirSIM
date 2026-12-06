@@ -16,6 +16,8 @@ let package = Package(name: "HistoryCore", platforms: [.macOS(.v13)],
     swiftLanguageModes: [.v5])
 ''')
 (out/'Sources/HistoryCore/CallerNumber.swift').write_text((root/'Shared/CallerNumber.swift').read_text())
+for name in ('E2ESMS.swift', 'E2ESMSPush.swift', 'E2EKeyStore.swift'):
+    (out/'Sources/HistoryCore'/name).write_text((root/'AirSIM'/name).read_text())
 source = (root/'AirSIM/APIModels.swift').read_text()
 models = source[source.index('struct CallRecord:'):source.index('struct CallStatus:')]
 models += source[source.index('enum SMSDirection:'):source.index('struct SMSStatus:')]

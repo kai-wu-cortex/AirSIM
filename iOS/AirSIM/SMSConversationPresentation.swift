@@ -60,6 +60,12 @@ enum SMSConversationPresentation {
         }
     }
 
+    static func deliveryLabel(_ message: SMSMessage, english: Bool) -> String {
+        guard english else { return message.simDeliveryLabel }
+        let line = E2ESMSPush.simSlot(message.simSlot) ?? "Unknown SIM"
+        return "\(message.isOutgoing ? "Via" : "Received on") \(line)"
+    }
+
     static func timestamp(
         _ date: Date,
         relativeTo now: Date = Date(),

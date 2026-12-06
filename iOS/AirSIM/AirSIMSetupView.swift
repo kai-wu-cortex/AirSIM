@@ -1437,6 +1437,8 @@ struct AirSIMSettingsView: View {
             .disabled(appUpdates.checking)
             Text(appUpdates.status).font(.footnote).foregroundStyle(.secondary)
             LabeledContent("更新渠道", value: AppUpdateChannel.title)
+            Link("帮助与支持", destination: URL(string: "https://airsim-support.cortexwu.workers.dev/zh/")!)
+            Link("隐私政策", destination: URL(string: "https://airsim-support.cortexwu.workers.dev/zh/privacy/")!)
             Link("GitHub 仓库", destination: AppInformation.repositoryURL)
             Link("版本发布与下载", destination: AppInformation.releasesURL)
         }
