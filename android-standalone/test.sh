@@ -134,4 +134,5 @@ if [ -z "$APKANALYZER" ]; then
 fi
 JAVA_HOME=${JAVA_HOME:-/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home} \
   "$APKANALYZER" manifest print "$APK" | python3 "$ROOT/test/verify_dialer_manifest.py"
+sh "$ROOT/../android/phone-control-app/test-local-phone.sh"
 echo "Standalone Bridge tests passed"

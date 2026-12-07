@@ -1,0 +1,52 @@
+package com.airsim.phonecontrol;
+import android.content.Context;
+import java.util.*;
+
+public final class LocalPhoneTests {
+    static int checks;
+    static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);checks++;}
+    static LocalPhonePresentation.Message message(String id,String address,String body,long date,int type,boolean read,int sub,String state){return new LocalPhonePresentation.Message(id,address,body,date,type,read,sub,state);}
+    public static void main(String[] args)throws Exception{
+        check(LocalPhonePresentation.peer("+86 138-0013-8000").equals("13800138000"),"CN formats group");
+        check(!LocalPhonePresentation.peer("+1 2025550101").equals(LocalPhonePresentation.peer("2025550101")),"do not merge unrelated countries");
+        check(LocalPhonePresentation.peer("CMHK_SIM").equals("CMHK_SIM"),"alphanumeric sender retained");
+        check(!LocalPhonePresentation.peer("my-brand").equals(LocalPhonePresentation.peer("mybrand")),"do not normalize alphanumeric senders as phone numbers");
+        long now=System.currentTimeMillis();
+        var a=message("sms-1","+8613800138000","one",now,1,false,1,"sent");
+        var b=message("sms-2","13800138000","two",now+1,1,false,2,"sent");
+        var c=message("sms-3","10000","three",now-1,1,true,1,"sent");
+        var groups=LocalPhonePresentation.threads(List.of(c,b,a));
+        check(groups.size()==2&&groups.get(0).unread()==2,"threads and unread preserve two SIM messages");
+        check(groups.get(0).latest().body().equals("two"),"latest and order");
+        var out=message("local-1","13800138000","same",now,2,true,1,"sent");
+        var provider=message("sms-4","+8613800138000","same",now+1000,2,true,1,"sent");
+        check(LocalPhonePresentation.merge(List.of(provider),List.of(out)).size()==1,"confirmed provider copy deduplicated");
+        var second=message("local-2","13800138000","same",now+1,2,true,1,"sent");
+        check(LocalPhonePresentation.merge(List.of(provider),List.of(out,second)).size()==2,"one provider row cannot hide two sends");
+        var otherSIM=message("sms-5","13800138000","same",now,2,true,2,"sent");
+        check(LocalPhonePresentation.merge(List.of(otherSIM),List.of(out)).size()==2,"different SIM sends retained");
+        var unconfirmed=message("local-3","13800138000","same",now,2,true,1,"unconfirmed");
+        check(LocalPhonePresentation.merge(List.of(provider),List.of(unconfirmed)).size()==2,"do not guess unconfirmed success");
+        Context context=new Context();LocalPhoneStore store=new LocalPhoneStore(context);
+        String id=store.reserve("13800138000","hello","sim-a",1,now);
+        check(store.outgoing().get(0).state().equals("sending"),"reservation persisted before send");
+        store=new LocalPhoneStore(context.reopen());
+        try{store.reserve("+8613800138000","hello","sim-a",1,now+1);throw new AssertionError("duplicate send allowed");}catch(IllegalStateException expected){checks++;}
+        store.complete(id,false);
+        check(store.outgoing().get(0).state().equals("unconfirmed"),"failure not labelled sent");
+        try{store.reserve("13800138000","hello","sim-a",1,now+2);throw new AssertionError("unconfirmed retry allowed");}catch(IllegalStateException expected){checks++;}
+        store.reserve("13800138000","hello","sim-b",2,now+3);
+        check(store.outgoing().size()==2,"explicit other SIM independent");
+        store.complete(id,true);check(store.outgoing().get(0).state().equals("sent"),"confirmed send");
+        store.markRead(List.of(a));check(store.locallyRead(a.id())&&!store.locallyRead(b.id()),"read only observed IDs, not later messages");
+        check(context.getSharedPreferences("standalone_sms",0).getString("records","absent").equals("absent"),"UI store cannot consume host queue");
+        store.reserve("10000","expired","",-1,now-121000);
+        check(store.outgoing().get(2).state().equals("unconfirmed"),"abandoned pending never displays success");
+        context.getSharedPreferences("local_phone_ui",0).failCommit=true;
+        try{store.reserve("10001","write fails","",-1,now);throw new AssertionError("send allowed without reservation");}catch(IllegalStateException expected){checks++;}
+        context.getSharedPreferences("local_phone_ui",0).failCommit=false;
+        context.getSharedPreferences("local_phone_ui",0).edit().putString("outgoing","broken").commit();
+        try{store.reserve("10001","corrupt ledger","",-1,now);throw new AssertionError("send allowed with corrupt reservation ledger");}catch(org.json.JSONException expected){checks++;}
+        System.out.println("LocalPhoneTests passed: "+checks+" checks; no calls or SMS sent");
+    }
+}
