@@ -1391,6 +1391,25 @@ test("relay forwards binary PCM in both directions only to the claimed iPhone", 
   assert.deepEqual(watch.sent, []);
 });
 
+test("carrier ACTIVE reaches the media owner before any PCM on the shared cloud/ECS relay", () => {
+  const agent = new MemoryMediaSocket("agent");
+  const iphone = new MemoryMediaSocket("iphone");
+  const watch = new MemoryMediaSocket("watch");
+  const state = new MemoryMediaState([agent, iphone, watch]);
+  const session = new CallMediaSession(state, {});
+  const identity = { call_id: "carrier-active", call_uuid: "d9b59660-05bb-4ea8-9aeb-4505b35c93f9", generation: 3 };
+  session.webSocketMessage(iphone, JSON.stringify({ ...identity, action: "answer" }));
+  iphone.sent = []; watch.sent = [];
+  // No binary frames/PCM READY are required to deliver a carrier fact.
+  for (const status of ["answer_ok", "early_media_unavailable", "active"]) {
+    const message = JSON.stringify({ ...identity, status });
+    session.webSocketMessage(agent, message);
+    assert.equal(iphone.sent.at(-1), message);
+  }
+  assert.deepEqual(iphone.sent.map(JSON.parse).map(v => v.status), ["answer_ok", "early_media_unavailable", "active"]);
+  assert.deepEqual(watch.sent, []);
+});
+
 test("media transport rollout is deterministic and always keeps legacy fallback", () => {
   const capable = {
     deviceID: "device-rollout-a",
