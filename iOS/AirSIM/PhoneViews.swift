@@ -582,7 +582,7 @@ private struct DialPadCurrentAgentCard: View {
     let showAll: () -> Void
 
     private var selectedSlot: AndroidSIMSlot? {
-        simSlots.first { $0.id == selectedSIMSlotID } ?? simSlots.first
+        simSlots.first { $0.id == selectedSIMSlotID }
     }
 
     var body: some View {
@@ -636,6 +636,11 @@ private struct DialPadCurrentAgentCard: View {
             // including a single-card device with a stale saved selection.
             if !simSlots.isEmpty {
                 Divider().overlay(Color.primary.opacity(0.08))
+                if selectedSlot == nil {
+                    Text("原通话卡已变更，请重新选择下面的通话卡。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 CompactSIMPicker(slots: simSlots, selectedID: selectedSIMSlotID, select: selectSIMSlot) {
                     HStack(spacing: 6) {
                         Image(systemName: "simcard.2")

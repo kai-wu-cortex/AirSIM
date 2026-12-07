@@ -43,6 +43,15 @@ private struct SystemCallHistorySession {
     var cloudGeneration: UInt64?
     var isVirtual = false
 
+    /// Capture the chosen device before preflight/network work can fail. This
+    /// records an attempted route, never infers one from a later UI selection.
+    mutating func bindOutgoingTarget(agentID source: String, slotIndex index: Int?) {
+        guard direction == "outgoing", !source.isEmpty,
+              agentID == nil || agentID == source else { return }
+        agentID = source
+        if let index, index >= 0 { slotIndex = index }
+    }
+
     mutating func observe(_ record: CallRecord, agentID source: String?) {
         if let agentID, let source, agentID != source { return }
         agentID = source ?? agentID
@@ -50,7 +59,7 @@ private struct SystemCallHistorySession {
         androidID = record.androidID ?? androidID
         number = record.number ?? number
         startedAt = min(startedAt, record.startedAt)
-        slotIndex = record.slotIndex ?? slotIndex
+        slotIndex = record.physicalSIMSlotIndex ?? slotIndex
         slotID = record.slotID ?? slotID
         // Accept confirmed state/evidence only, never the system's answer tap.
         if connectedAt == nil {
@@ -335,6 +344,11 @@ final class CallKitController: NSObject {
         guard currentUUID == uuid else { return }
         currentAgentID = agentID
         synchronize(call: call, previous: nil, callerName: nil)
+    }
+
+    func bindOutgoingHistory(systemUUID: UUID, agentID: String, slotIndex: Int? = nil) {
+        guard currentUUID == systemUUID, historySession?.uuid == systemUUID else { return }
+        historySession?.bindOutgoingTarget(agentID: agentID, slotIndex: slotIndex)
     }
 
     /// A cloud call UUID can differ from the original CXStartCallAction UUID.
@@ -1034,6 +1048,20 @@ final class CallKitController: NSObject {
             // may have ended it and started another while the request was pending.
             guard currentUUID == action.callUUID else { return }
             if let backendError {
+                // Capture now: finishCurrentCall resets the current session.
+                let reason: String
+                if backendError is SIMAccountSelection.SelectionError { reason = "sim_selection_unconfirmed" }
+                else if let routing = backendError as? DeviceCallRoutingError { reason = "routing_\(routing)" }
+                else if let recent = backendError as? RecentCallDialError { reason = "recent_\(recent)" }
+                else { reason = "backend_error" }
+                let fields = ["call_uuid": action.callUUID.uuidString.lowercased(), "reason": reason,
+                    "error_type": String(reflecting: type(of: backendError)),
+                    "error_domain": (backendError as NSError).domain,
+                    "error_code": String((backendError as NSError).code),
+                    "source_recorded": String(historySession?.agentID != nil),
+                    "slot_recorded": String(historySession?.slotIndex != nil)]
+                Task { await AgentVerboseTraceRecorder.shared.recordEvent(source: "IOS",
+                    category: "callkit", phase: "outgoing_failed", title: "呼出失败", fields: fields) }
                 finishCurrentCall(previous: nil, reason: .failed)
                 handler.callKitDidFail(backendError.localizedDescription)
                 return
@@ -1060,6 +1088,7 @@ final class CallKitController: NSObject {
         // is cleanup, not a new user hangup whose missing transport needs an alert.
         let systemCallWasCurrent = currentUUID == action.callUUID
         guard systemCallWasCurrent else { action.fulfill(); return }
+        WatchCallCoordinator.shared.endPhoneCall(uuid: action.callUUID)
         endActionFulfilled = true
         action.fulfill()
         var backendError: Error?

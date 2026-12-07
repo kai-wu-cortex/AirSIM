@@ -34,7 +34,14 @@ final class SMSInboxScanner {
                 != PackageManager.PERMISSION_GRANTED) return;
         long now = System.currentTimeMillis();
         if (now - lastScanTime < INTERVAL_MS) return;
-        lastScanTime = now;
+        scanAfterNotification(context);
+    }
+
+    /** Notification retries bypass the polling interval, but never bypass READ_SMS consent. */
+    static synchronized void scanAfterNotification(Context context) {
+        if (context.checkSelfPermission(Manifest.permission.READ_SMS)
+                != PackageManager.PERMISSION_GRANTED) return;
+        lastScanTime = System.currentTimeMillis();
         try {
             scan(context.getApplicationContext());
         } catch (Exception error) {

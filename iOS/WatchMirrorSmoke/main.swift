@@ -25,6 +25,7 @@ enum CloudModePreference { static func isEnabled() -> Bool { false } }
     var localWatchCall: CallReference?
     var watchOutgoingCall: (requestID: UUID, call: CallReference)?
     var abandonedAnswers = [UUID]()
+    var phoneAnswers = WatchPhoneAnswerTracker()
     var lastPayload: WatchCallPayload?
     var lastCloudMediaAllowed: Bool?
     var sent = [WatchCallPayload]()
@@ -52,6 +53,17 @@ enum CloudModePreference { static func isEnabled() -> Bool { false } }
         let total = coordinator.sent.count
         coordinator.publish(payload("B", b, .ended))
         check(coordinator.sent.count == total, "Duplicate terminal does not queue again")
+        let rejected = UUID()
+        coordinator.publish(payload("rejected", rejected, .incoming))
+        coordinator.endPhoneCall(uuid: rejected)
+        check(coordinator.sent.last?.phase == .ended, "Phone rejection retires Watch without an accepted answer or backend reply")
+        coordinator.publish(payload("rejected", rejected, .incoming))
+        check(coordinator.lastPayload?.phase == .ended, "Late incoming snapshot cannot restart ringing")
+        let next = UUID()
+        coordinator.publish(payload("rejected", next, .incoming))
+        coordinator.endPhoneCall(uuid: rejected)
+        check(coordinator.lastPayload?.callUUID == next && coordinator.lastPayload?.phase == .incoming,
+              "Delayed end must preserve a different UUID even with a reused backend ID")
         let controller = coordinator.model!.callKit
         controller.uuid = a; controller.id = "A"
         func ownership(_ id: String, _ uuid: UUID) -> [String: Any] {

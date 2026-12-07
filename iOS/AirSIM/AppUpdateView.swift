@@ -4,8 +4,9 @@ import WebKit
 enum AppUpdatePresentation: Identifiable {
     case notes
     case result(AppUpdateResult)
+    case android(AndroidStandaloneRelease)
     var id: String {
-        switch self { case .notes: return "notes"; case .result: return "result" }
+        switch self { case .notes: return "notes"; case .result: return "result"; case .android: return "android" }
     }
 }
 
@@ -88,8 +89,20 @@ struct AppUpdateSheet: View {
                 onConfirm: {
                     updates.acknowledgeNotes()
                     dismiss()
-                }
+                }, androidUpdates: updates
             )
+        case .android(let release):
+            NavigationStack {
+                AndroidStandaloneDownloadView(updates: updates, announcement: release)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("知道了") {
+                                updates.acknowledgeAndroidRelease(release)
+                                dismiss()
+                            }
+                        }
+                    }
+            }
         case .result(let result):
             NavigationStack {
                 List {
@@ -138,6 +151,24 @@ private struct NewFeaturePage: Identifiable {
 
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
+        NewFeaturePage(
+            id: 22, kicker: "回拨与 SIM",
+            title: "记录不完整，\n也能顺畅回拨",
+            body: "历史设备与 SIM 仍有效时沿用原线路；记录缺失或无法匹配时，使用拨号页当前选择拨出。云端自检与拨号页同步最新卡槽，避免旧标识造成误报。",
+            symbol: "phone.arrow.up.right", accent: .cyan, demo: .simPrivacy
+        ),
+        NewFeaturePage(
+            id: 23, kicker: "来电与云端状态",
+            title: "挂断及时同步，\n接通不再等音频",
+            body: "改进 iPhone 挂断后的 Watch 停铃与通话记录。配套安卓端把运营商接通状态与音频初始化分开，修复部分云端通话已接通仍显示等待的问题。",
+            symbol: "phone.connection.fill", accent: .green, demo: .connectionModes
+        ),
+        NewFeaturePage(
+            id: 24, kicker: "安卓配套与快捷指令",
+            title: "下载配套安卓，\n快捷控制灵动岛",
+            body: "开屏和设置可获取最新 Standalone 下载地址与更新提醒。快捷指令可开启或关闭灵动岛。安卓新增本机通话短信页面，改善重复短信及内容读取。",
+            symbol: "apps.iphone", accent: .blue, demo: .smsReading
+        ),
         NewFeaturePage(
             id: 19, kicker: "设备切换与 SIM 展示",
             title: "选中哪台手机，\n灵动岛就跟随哪台",
@@ -264,6 +295,8 @@ private enum NewFeatureCatalog {
 struct NewFeatureOnboardingView: View {
     let version: String
     let onConfirm: () -> Void
+    var androidUpdates: AppUpdateController? = nil
+    @State private var showingAndroidDownload = false
     @State private var page = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -325,6 +358,14 @@ struct NewFeatureOnboardingView: View {
                             .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8), value: page)
                     }
                 }
+                if androidUpdates != nil {
+                    Button { showingAndroidDownload = true } label: {
+                        Label("下载安卓端 · Standalone", systemImage: "arrow.down.circle")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    }.accessibilityIdentifier("onboarding.androidDownload")
+                } else {
+                    Link("下载安卓端 · Standalone", destination: AndroidStandaloneReleasePolicy.latestPage)
+                }
                 Text("左右滑动 · 查看全部新功能")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.white.opacity(0.55))
@@ -333,6 +374,16 @@ struct NewFeatureOnboardingView: View {
             .padding(.top, 4)
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingAndroidDownload) {
+            if let androidUpdates {
+                NavigationStack {
+                    AndroidStandaloneDownloadView(updates: androidUpdates)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showingAndroidDownload = false }
+                        } }
+                }
+            }
+        }
         .interactiveDismissDisabled()
     }
 }
@@ -687,4 +738,56 @@ private enum FeatureDemoHTML {
     <text x="271" y="173" text-anchor="middle" fill="white" font-size="12" font-weight="700">3</text></g>
     <text x="180" y="216" text-anchor="middle" fill="#B5C5D8" font-size="10">示意数据 · 数字角标与记录标记</text>
     """
+}
+
+
+struct AndroidStandaloneDownloadView: View {
+    @ObservedObject var updates: AppUpdateController
+    var announcement: AndroidStandaloneRelease? = nil
+    @State private var copied = false
+    private var release: AndroidStandaloneRelease? { announcement ?? updates.latestAndroidRelease }
+    private var downloadURL: URL { release?.download ?? AndroidStandaloneReleasePolicy.latestPage }
+
+    var body: some View {
+        List {
+            Section {
+                Label("AirSIM Android Standalone", systemImage: "iphone.and.arrow.right.inward")
+                    .font(.headline)
+                Text("在安卓手机上安装独立版，再返回 AirSIM 完成配对。")
+                if let release { LabeledContent("正式发布版本", value: release.version) }
+                Text(updates.androidStatus).font(.footnote).foregroundStyle(.secondary)
+            } header: { Text(announcement == nil ? "安卓端下载" : "安卓新版已发布") }
+            Section {
+                Link(destination: downloadURL) {
+                    Label(release == nil ? "打开 GitHub 最新发布页" : "下载 Standalone APK", systemImage: "arrow.down.circle")
+                }
+                Button {
+                    UIPasteboard.general.url = downloadURL
+                    copied = true
+                } label: {
+                    Label(copied ? "已复制下载地址" : "复制下载地址", systemImage: "doc.on.doc")
+                }
+                ShareLink(item: downloadURL) { Label("分享给安卓手机", systemImage: "square.and.arrow.up") }
+                if let release { Link("查看此版本发布说明", destination: release.page) }
+                Text("APK 需要在安卓手机上打开安装。请先对照安卓端的当前版本，测试版可能高于公开版本。发布页中请选择文件名含 Standalone 的 APK。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("提醒安卓端新版本", isOn: Binding(get: { updates.androidRemindersEnabled },
+                    set: { updates.setAndroidReminders($0) }))
+                Button(updates.androidChecking ? "正在检查安卓更新…" : "检查安卓更新") {
+                    Task { await updates.checkAndroid(manual: true) }
+                }.disabled(updates.androidChecking)
+                if announcement == nil, let pending = updates.pendingAndroidRelease {
+                    Button("此版本已知晓") { updates.acknowledgeAndroidRelease(pending) }
+                }
+            } footer: {
+                Text("打开或回到 AirSIM 时检查 GitHub 正式 Release，自动检查最多每天一次，同一版本只提醒一次。此提示不代表已核实每台安卓手机的安装版本；不会自动安装。")
+            }
+        }
+        .navigationTitle("安卓下载与更新")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await updates.checkAndroid(manual: false) }
+        .onChange(of: downloadURL) { _ in copied = false }
+    }
 }

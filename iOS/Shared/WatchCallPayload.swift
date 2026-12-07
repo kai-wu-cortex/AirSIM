@@ -108,9 +108,17 @@ struct WatchCallPayload: Equatable, Sendable {
 struct WatchPhoneAnswerTracker {
     private var accepted: [UUID: WatchCallPayload] = [:]
     private var order: [UUID] = []
+    private var observed: [UUID: WatchCallPayload] = [:]
+    private var observedOrder: [UUID] = []
 
     mutating func applying(to payload: WatchCallPayload) -> WatchCallPayload {
         guard let uuid = payload.callUUID else { return payload }
+        // Ending on the phone is terminal even if an older poll subsequently
+        // republishes incoming. Key by UUID so a later call can reuse backend IDs.
+        if let terminal = observed[uuid], terminal.phase == .ended { return terminal }
+        if observed[uuid] == nil { observedOrder.append(uuid) }
+        observed[uuid] = payload
+        while observedOrder.count > 32 { observed.removeValue(forKey: observedOrder.removeFirst()) }
         if payload.phase == .ended {
             accepted.removeValue(forKey: uuid)
             order.removeAll { $0 == uuid }
@@ -125,8 +133,8 @@ struct WatchPhoneAnswerTracker {
         return result
     }
 
-    func terminal(uuid: UUID, at now: Date = Date()) -> WatchCallPayload? {
-        guard let call = accepted[uuid] else { return nil }
+    func terminal(uuid: UUID, at now: Date = Date(), includingUnanswered: Bool = false) -> WatchCallPayload? {
+        guard let call = includingUnanswered ? observed[uuid] : accepted[uuid] else { return nil }
         return .init(callID: call.callID, callUUID: uuid, aliases: call.aliases, phase: .ended,
             number: call.number, callerName: call.callerName, transport: call.transport, updatedAt: now)
     }

@@ -289,15 +289,21 @@ struct RootView: View {
             presentAppUpdateIfIdle()
             if firstConnectionComplete && appUpdateCallIdle {
                 _ = await appUpdates.check(manual: false)
+                if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
                 presentAppUpdateIfIdle()
             }
         }
         .onChange(of: appUpdates.needsNotes) { _ in presentAppUpdateIfIdle() }
         .onChange(of: appUpdates.pendingUpdate) { _ in presentAppUpdateIfIdle() }
+        .onChange(of: appUpdates.pendingAndroidRelease) { _ in presentAppUpdateIfIdle() }
         .onChange(of: selectedTabRawValue) { _ in presentAppUpdateIfIdle() }
         .onChange(of: firstConnectionComplete) { complete in
             if complete && scenePhase == .active && appUpdateCallIdle {
-                Task { _ = await appUpdates.check(manual: false); presentAppUpdateIfIdle() }
+                Task {
+                    _ = await appUpdates.check(manual: false)
+                    if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
+                    presentAppUpdateIfIdle()
+                }
             }
         }
         .onChange(of: model.inAppPresentedCall?.id) { _ in handleAppUpdateCallChange() }
@@ -440,6 +446,9 @@ struct RootView: View {
         } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
                   let candidate = appUpdates.pendingUpdate {
             appUpdatePresentation = .result(.init(message: "发现应用新版本", candidate: candidate))
+        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
+                  let candidate = appUpdates.pendingAndroidRelease {
+            appUpdatePresentation = .android(candidate)
         }
     }
 
@@ -470,13 +479,21 @@ struct RootView: View {
 
     private func dialRecentCall(_ call: CallRecord) {
         guard let number = RecentCallDialPolicy.numberToDial(call.number) else { return }
-        do {
-            let line = try model.recentCallDialTarget(for: call)
-            showingConversation = false
-            model.numberInput = number
-            selectedTab = .dial
-            Task { await model.dial(line: line) }
-        } catch { model.errorMessage = error.localizedDescription }
+        guard let line = model.recentCallDialTarget(for: call) else {
+            // Missing/obsolete history uses precisely the ordinary dial-pad route,
+            // including its currently selected phone and SIM, without a history alert.
+            dialUsingCurrentSIM(number)
+            return
+        }
+        guard !dialRequestInFlight else { return }
+        dialRequestInFlight = true
+        showingConversation = false
+        model.numberInput = number
+        selectedTab = .dial
+        Task {
+            defer { dialRequestInFlight = false }
+            await model.dial(line: line)
+        }
     }
 
     private func dial(_ number: String) {
@@ -492,16 +509,30 @@ struct RootView: View {
     }
 
     private func confirmCallbackSIM(_ request: CallbackSIMDialRequest, _ slot: AndroidSIMSlot) {
-        let agentID = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id
+        let agentID = request.usesOriginalDevice ? request.agentID
+            : (AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id)
         guard request.permits(agentID: agentID, liveSlots: agentID.map { model.simSlots(for: $0) } ?? [],
                               slotID: slot.id, callInProgress: model.callLifecycleSnapshot.state.representsCall || model.pendingOutgoingCall != nil) else {
             callbackSIMRequest = nil
             model.errorMessage = "设备或 SIM 卡已变化，请重新选择后拨号"
             return
         }
-        model.selectSIMSlot(slot.id, for: request.agentID)
         callbackSIMRequest = nil
-        dialUsingCurrentSIM(request.number)
+        if request.usesOriginalDevice {
+            guard PairedAndroidDeviceStore.permits(request.agentID),
+                  model.pairedDeviceRecords.contains(where: { $0.id == request.agentID }) else {
+                model.errorMessage = RecentCallDialError.missingDevice.localizedDescription
+                return
+            }
+            showingConversation = false
+            model.numberInput = request.number
+            selectedTab = .dial
+            let line = RecentCallDialTarget(agentID: request.agentID, simAccount: slot.id, slotIndex: slot.slotIndex)
+            Task { await model.dial(line: line) }
+        } else {
+            model.selectSIMSlot(slot.id, for: request.agentID)
+            dialUsingCurrentSIM(request.number)
+        }
     }
 
     private func dialUsingCurrentSIM(_ number: String) {
@@ -858,6 +889,7 @@ struct CallbackSIMDialRequest: Identifiable {
     let agentID: String
     let number: String
     let slots: [AndroidSIMSlot]
+    var usesOriginalDevice = false
     func permits(agentID current: String?, liveSlots: [AndroidSIMSlot], slotID: String, callInProgress: Bool) -> Bool {
         !callInProgress && current == agentID && slots.contains { $0.id == slotID }
             && liveSlots.contains { $0.id == slotID }
@@ -873,7 +905,7 @@ private struct CallbackSIMDialChoice: ViewModifier {
             Color.clear.frame(width: 1, height: 1)
                 .popover(item: $request) { captured in
                     CompactSIMSelectionPanel(slots: captured.slots,
-                        selectedID: model.selectedSIMSlotID(for: captured.agentID), title: "拨号用卡") { slot in
+                        selectedID: model.selectedSIMSlotID(for: captured.agentID), title: captured.usesOriginalDevice ? "原通话卡槽不明确，请选择回拨用卡" : "拨号用卡") { slot in
                         choose(captured, slot)
                     }.compactSIMPopoverPresentation()
                 }

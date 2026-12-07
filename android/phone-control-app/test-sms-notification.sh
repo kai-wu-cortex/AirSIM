@@ -18,3 +18,11 @@ test "$(shasum -a 256 "$JSON_JAR" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e
   "$ROOT/src/com/airsim/phonecontrol/StandaloneSMSStore.java" \
   "$ROOT/test/com/airsim/phonecontrol/SMSNotificationStoreTests.java"
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$JSON_JAR" com.airsim.phonecontrol.SMSNotificationStoreTests
+
+"$TASK_JAVA_HOME/bin/javac" --release 17 -d "$OUT" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSNotificationRecovery.java" \
+  "$ROOT/test/com/airsim/phonecontrol/SMSNotificationFallbackTests.java" \
+  "$ROOT/test/com/airsim/phonecontrol/SMSNotificationRecoveryTests.java"
+"$TASK_JAVA_HOME/bin/java" -cp "$OUT" com.airsim.phonecontrol.SMSNotificationFallbackTests
+"$TASK_JAVA_HOME/bin/java" -cp "$OUT" com.airsim.phonecontrol.SMSNotificationRecoveryTests

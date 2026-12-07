@@ -403,7 +403,11 @@ sh "$ROOT/test-privileged-sms.sh"
 # Read-only SIM mapping: core Telecom fixtures plus the actual privileged service.
 "$JAVAC" --release 17 -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" -d "$OUT/privileged-sms" \
   "$ROOT/test/com/airsim/phonecontrol/PrivilegedSIMMappingTests.java"
-"$JAVA" -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
+# The core suite's no-op JSON stub cannot exercise a real Binder metadata reply.
+mkdir -p "$OUT/sim-mapping-json"
+"$JAVAC" --release 17 -d "$OUT/sim-mapping-json" \
+  "$ROOT/test/privileged-sms/org/json/JSONObject.java"
+"$JAVA" -cp "$OUT/sim-mapping-json:$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
 
 sh "$ROOT/test-e2e-sms.sh"
 

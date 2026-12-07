@@ -146,4 +146,110 @@ storeDefaults.removePersistentDomain(forName: storeSuite)
 defaults.removePersistentDomain(forName: suite)
 failingDefaults.removePersistentDomain(forName: failingSuite)
 concurrentDefaults.removePersistentDomain(forName: concurrentSuite)
+
+// Android companion releases are not gated by the iOS App Store update policy.
+let apk = release("v0.9.8.29", "AirSIM-Android-Standalone-0.9.8.29.apk")
+let nextAPK = release("v0.9.8.30", "AirSIM-Android-Standalone-0.9.8.30.apk")
+let androidCandidate = AndroidStandaloneReleasePolicy.select(apk)!
+check(androidCandidate.version == "0.9.8.29", "real published Android asset format")
+check(androidCandidate.download.lastPathComponent == "AirSIM-Android-Standalone-0.9.8.29.apk", "standalone download URL")
+check(androidCandidate.page.lastPathComponent == "v0.9.8.29", "version-specific release notes")
+for invalid in [
+    release("v0.9.8.29", "AirSIM-Android-AVF-0.9.8.29.apk"),
+    release("v0.9.8.29", "AirSIM-Android-Standalone-0.9.8.28.apk"),
+    release("v0.9.8.29", "AirSIM-Android-Standalone-0.9.8.29.apk", draft: true),
+    release("v0.9.8.29", "AirSIM-Android-Standalone-0.9.8.29.apk", beta: true),
+    release("v0.9.8.29", "AirSIM-iOS-0.9.8-build208-unsigned.ipa"),
+    release("v0.9.8.29", "AirSIM-Android-Standalone-0.9.8.29.apk", host: "https://evil.invalid")
+] { check(AndroidStandaloneReleasePolicy.select(invalid) == nil, "invalid Android candidate rejected") }
+for url in [
+    androidCandidate.download.absoluteString + "?download=1",
+    androidCandidate.download.absoluteString + "#fragment",
+    androidCandidate.download.absoluteString.replacingOccurrences(of: "https:", with: "http:"),
+    androidCandidate.download.absoluteString.replacingOccurrences(of: "github.com/", with: "github.com:444/"),
+    androidCandidate.download.absoluteString.replacingOccurrences(of: "github.com/", with: "user@github.com/"),
+    androidCandidate.download.absoluteString.replacingOccurrences(of: "kai-wu-cortex", with: "someone-else")
+] {
+    let altered = AppRelease(tag_name: apk.tag_name, draft: false, prerelease: false,
+        assets: [.init(name: apk.assets[0].name, browser_download_url: url)], body: nil)
+    check(AndroidStandaloneReleasePolicy.select(altered) == nil, "APK URL trust boundary")
+}
+let unfinishedAPK = AppRelease(tag_name: apk.tag_name, draft: false, prerelease: false,
+    assets: [.init(name: apk.assets[0].name, browser_download_url: apk.assets[0].browser_download_url, state: "starter")], body: nil)
+check(AndroidStandaloneReleasePolicy.select(unfinishedAPK) == nil, "unfinished APK rejected")
+let ambiguousAPK = AppRelease(tag_name: apk.tag_name, draft: false, prerelease: false,
+    assets: [apk.assets[0], apk.assets[0]], body: nil)
+check(AndroidStandaloneReleasePolicy.select(ambiguousAPK) == nil, "ambiguous APK rejected")
+let androidSuite = "AirSIM.AndroidUpdateTests.\(UUID().uuidString)"
+let androidDefaults = UserDefaults(suiteName: androidSuite)!
+var androidRequests = 0
+var newest = apk
+var androidFetchFails = false
+let companion = await MainActor.run {
+    AppUpdateController(defaults: androidDefaults, installed: "0.9.8", build: 212,
+        now: { now }, permitsExternalUpdates: false, fetch: { fatalError("iOS external update should remain disabled") },
+        fetchAndroid: { androidRequests += 1; if androidFetchFails { throw URLError(.notConnectedToInternet) }; return newest })
+}
+await companion.checkAndroid(manual: false)
+check(companion.latestAndroidRelease == androidCandidate, "App Store channel can discover companion APK")
+check(companion.pendingAndroidRelease == androidCandidate, "first official APK announcement queued")
+await companion.checkAndroid(manual: false)
+check(androidRequests == 1, "Android foreground checks throttled")
+await companion.acknowledgeAndroidRelease(androidCandidate)
+await companion.checkAndroid(manual: true)
+check(companion.pendingAndroidRelease == nil && androidRequests == 2, "same release announced only once")
+let restoredCompanion = await MainActor.run { AppUpdateController(defaults: androidDefaults, fetchAndroid: { apk }) }
+check(restoredCompanion.latestAndroidRelease == androidCandidate, "validated download cached across restart")
+check(restoredCompanion.pendingAndroidRelease == nil, "ack survives process restart")
+newest = nextAPK
+await companion.checkAndroid(manual: true)
+check(companion.pendingAndroidRelease?.version == "0.9.8.30", "next GitHub release queues a new announcement")
+await companion.setAndroidReminders(false)
+check(companion.pendingAndroidRelease == nil, "disabled reminders clear pending announcement")
+let requestsBeforeDisabled = androidRequests
+await companion.checkAndroid(manual: false)
+check(androidRequests == requestsBeforeDisabled, "disabled automatic checks do not fetch")
+await companion.checkAndroid(manual: true)
+check(androidRequests == requestsBeforeDisabled + 1 && companion.pendingAndroidRelease == nil,
+      "manual download discovery works with reminders off")
+await companion.setAndroidReminders(true)
+check(companion.pendingAndroidRelease?.version == "0.9.8.30", "enabling reminders restores unseen release")
+androidFetchFails = true
+await companion.checkAndroid(manual: true)
+check(companion.androidStatus.contains("失败"), "network failure is not reported as up to date")
+check(companion.latestAndroidRelease?.version == "0.9.8.30", "offline download cache retained")
+let failureRequestCount = androidRequests
+await companion.checkAndroid(manual: false)
+check(androidRequests == failureRequestCount, "failed automatic checks throttled")
+androidFetchFails = false
+newest = release("v0.9.8.31", "AirSIM-Android-AVF-0.9.8.31.apk")
+await companion.checkAndroid(manual: true)
+check(companion.latestAndroidRelease == nil && companion.pendingAndroidRelease == nil,
+      "latest release without standalone does not offer stale or AVF APK")
+check(companion.androidStatus.contains("暂无"), "missing APK explained")
+check(androidDefaults.data(forKey: "airsim.android-update.cached-release") == nil, "obsolete cache removed")
+let androidConcurrentSuite = "AirSIM.AndroidConcurrent.\(UUID().uuidString)"
+let androidConcurrentDefaults = UserDefaults(suiteName: androidConcurrentSuite)!
+var androidContinuation: CheckedContinuation<AppRelease, Error>?
+var concurrentAndroidRequests = 0
+let androidConcurrent = await MainActor.run {
+    AppUpdateController(defaults: androidConcurrentDefaults, fetchAndroid: {
+        concurrentAndroidRequests += 1
+        return try await withCheckedThrowingContinuation { androidContinuation = $0 }
+    })
+}
+let androidTask = Task { await androidConcurrent.checkAndroid(manual: false) }
+for _ in 0..<100 where androidContinuation == nil { try await Task.sleep(nanoseconds: 1_000_000) }
+check(androidContinuation != nil, "Android fixture request started")
+await androidConcurrent.checkAndroid(manual: true)
+check(concurrentAndroidRequests == 1, "concurrent manual and automatic check single flight")
+androidTask.cancel()
+androidContinuation?.resume(returning: apk)
+await androidTask.value
+check(androidConcurrent.latestAndroidRelease == nil, "cancelled request cannot publish stale result")
+check(androidConcurrentDefaults.object(forKey: "airsim.android-update.attempt") == nil, "cancelled check retryable")
+check(!androidConcurrent.androidChecking, "cancellation releases in-flight state")
+androidDefaults.removePersistentDomain(forName: androidSuite)
+androidConcurrentDefaults.removePersistentDomain(forName: androidConcurrentSuite)
+
 print("App updates including lifecycle: \(checks) checks passed")

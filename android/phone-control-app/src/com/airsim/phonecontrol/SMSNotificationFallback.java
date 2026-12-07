@@ -17,6 +17,27 @@ final class SMSNotificationFallback {
         boolean contains(String id) { return id.equals(nativeID) || id.equals(notificationID); }
     }
 
+    // Exact system placeholders only. Never redact a real SMS just because it
+    // mentions sensitive information, passwords, a bank, or a verification code.
+    static boolean isRedactedBody(String value) {
+        if (value == null) return false;
+        String text = value.trim().replaceAll("[。.!！]+$", "").toLowerCase(java.util.Locale.ROOT);
+        return switch (text) {
+            case "收到敏感短信", "收到一条敏感短信", "你收到一条敏感短信", "您收到一条敏感短信",
+                 "您收到了一条敏感短信", "你收到了一条敏感短信", "敏感通知内容已隐藏",
+                 "敏感通知内容已被隐藏", "敏感内容已隐藏", "sensitive notification content hidden" -> true;
+            default -> false;
+        };
+    }
+
+    static String notificationBody(String text, String expanded) {
+        String body = text == null ? "" : text.trim();
+        String big = expanded == null ? "" : expanded.trim();
+        if (!big.isEmpty() && !isRedactedBody(big)
+                && (body.isEmpty() || isRedactedBody(body) || big.startsWith(body))) return big;
+        return body;
+    }
+
     static String fingerprint(String sender, String body) throws Exception {
         String value = sender == null ? "" : sender.trim();
         if (value.isEmpty() || body == null || body.isBlank()) return "";

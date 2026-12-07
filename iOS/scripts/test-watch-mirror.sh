@@ -16,7 +16,8 @@ def method(signature):
     return source[start:i]
 # Exercise production orchestration, with only framework/network boundaries replaced.
 body='\n'.join(method(sig).replace('private func','func',1) for sig in [
-    'private func publish(_ payload: WatchCallPayload)',
+    'private func publish(_ incoming: WatchCallPayload)',
+    'func endPhoneCall(uuid: UUID)',
     'func consumeWatchOwnership(_ message: [String: Any]) async -> Bool'])
 fixture=(root/'WatchMirrorSmoke/main.swift').read_text()
 (out/'main.swift').write_text(fixture.replace('// PRODUCTION_METHODS',body))

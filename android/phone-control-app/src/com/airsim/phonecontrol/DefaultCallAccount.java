@@ -26,6 +26,14 @@ public final class DefaultCallAccount {
     }
     public record Snapshot(List<Account> accounts, String error) {}
     interface SubscriptionResolver { int resolve(String accountKey); }
+    /** Metadata for the exact enabled account, read by the already-authorized service. */
+    record SIMMetadata(int subscriptionId, int slotIndex, String carrierName,
+                       boolean embedded, boolean defaultVoice) {
+        boolean valid() { return subscriptionId >= 0 && slotIndex >= 0 && slotIndex < 8; }
+    }
+    interface MetadataResolver { SIMMetadata resolve(String accountKey); }
+    private static volatile MetadataResolver metadataResolver;
+    static void setMetadataResolver(MetadataResolver resolver) { metadataResolver = resolver; }
     private static volatile SubscriptionResolver subscriptionResolver;
     static void setSubscriptionResolver(SubscriptionResolver resolver) { subscriptionResolver = resolver; }
     private static final String SYSTEM = "跟随系统默认";
@@ -87,6 +95,27 @@ public final class DefaultCallAccount {
                     }
                 } catch (RuntimeException ignored) {
                     // A missing number or OEM metadata restriction must not block an enabled account.
+                }
+                // On some MIUI builds the app can resolve subId but cannot read its
+                // SubscriptionInfo. The privileged service must return the slot too,
+                // not just the same subId that the app already knows.
+                if (slotIndex < 0 || slotIndex >= 8) {
+                    MetadataResolver resolver = metadataResolver;
+                    try {
+                        SIMMetadata metadata = resolver == null ? null : resolver.resolve(key);
+                        if (metadata != null && metadata.valid()
+                                && (subscriptionId < 0 || subscriptionId == metadata.subscriptionId())) {
+                            subscriptionId = metadata.subscriptionId();
+                            slotIndex = metadata.slotIndex();
+                            carrierName = metadata.carrierName() == null ? "" : metadata.carrierName();
+                            embedded = metadata.embedded();
+                            defaultVoice = metadata.defaultVoice();
+                            label = (embedded ? "eSIM " : "SIM ") + (slotIndex + 1) + " · "
+                                    + (carrierName.isEmpty() ? label : carrierName);
+                        }
+                    } catch (RuntimeException ignored) {
+                        // Keep the exact Telecom account usable without inventing a slot.
+                    }
                 }
                 if (context.checkSelfPermission(Manifest.permission.READ_PHONE_NUMBERS)
                         == PackageManager.PERMISSION_GRANTED && (number == null || number.trim().isEmpty())) {

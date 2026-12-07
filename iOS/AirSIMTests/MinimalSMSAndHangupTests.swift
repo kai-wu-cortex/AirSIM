@@ -54,7 +54,126 @@ final class RecentCallGroupingUpgradeTests: XCTestCase {
 }
 
 
+final class SIMAccountSelectionConsistencyTests: XCTestCase {
+    private func slots(_ ids: [String]) throws -> [AndroidSIMSlot] {
+        try JSONDecoder().decode([AndroidSIMSlot].self, from: JSONSerialization.data(withJSONObject:
+            ids.enumerated().map { ["id": $0.element, "label": "SIM \($0.offset + 1)", "default": $0.offset == 0] as [String: Any] }))
+    }
+    func testSingleReplacementRequiresExplicitConfirmationAndThenPassesSelfTest() throws {
+        let roster = try slots(["current"])
+        XCTAssertThrowsError(try SIMAccountSelection.resolve(savedID: "old", slots: roster).commandAccount())
+        let repair = try XCTUnwrap(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: roster))
+        let confirmed = repair.confirmedID("current", agentID: "phone", currentSavedID: "old", currentSlots: roster)
+        XCTAssertEqual(confirmed, "current")
+        XCTAssertEqual(try SIMAccountSelection.resolve(savedID: confirmed, slots: roster).commandAccount(), "current")
+        var report = CloudSelfTestReport.initial
+        report.checkSIMRoster(roster, selectedID: confirmed)
+        XCTAssertEqual(report.steps.first { $0.id == .simRoster }?.state, .passed)
+    }
+
+    func testRepairRejectsChangedDeviceSavedChoiceAndRoster() throws {
+        let roster = try slots(["current", "other"])
+        let repair = try XCTUnwrap(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: roster))
+        XCTAssertNil(repair.confirmedID("current", agentID: "other-phone", currentSavedID: "old", currentSlots: roster))
+        XCTAssertNil(repair.confirmedID("current", agentID: "phone", currentSavedID: "other", currentSlots: roster))
+        XCTAssertNil(repair.confirmedID("current", agentID: "phone", currentSavedID: "old", currentSlots: []))
+        XCTAssertNil(repair.confirmedID("current", agentID: "phone", currentSavedID: "old", currentSlots: roster + roster))
+        XCTAssertNil(repair.confirmedID("not-offered", agentID: "phone", currentSavedID: "old", currentSlots: try slots(["not-offered"])))
+        XCTAssertEqual(repair.confirmedID("other", agentID: "phone", currentSavedID: "old", currentSlots: roster.reversed()), "other")
+    }
+
+    func testRepairDoesNotOfferDuplicateEmptyOrAlreadyValidChoices() throws {
+        XCTAssertNil(SIMSelectionRepair(agentID: "phone", savedID: "valid", slots: try slots(["valid"])))
+        XCTAssertNil(SIMSelectionRepair(agentID: "phone", savedID: nil, slots: try slots(["valid"])))
+        XCTAssertNil(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: []))
+        XCTAssertNil(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: try slots(["same", "same", ""])))
+        let repair = try XCTUnwrap(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: try slots(["same", "same", "", "unique"])))
+        XCTAssertEqual(repair.choices.map(\.id), ["unique"])
+    }
+
+    func testRepairPreservesOpaqueAccountAndDoesNotGuessHistoricalSlot() throws {
+        let id = "component/service\nopaque-new-account\nUserHandle{0}"
+        let roster = try slots([id])
+        let repair = try XCTUnwrap(SIMSelectionRepair(agentID: "phone", savedID: "old", slots: roster))
+        XCTAssertNil(repair.choices.first?.slotIndex)
+        XCTAssertEqual(repair.confirmedID(id, agentID: "phone", currentSavedID: "old", currentSlots: roster), id)
+        XCTAssertNil(repair.confirmedID(id.replacingOccurrences(of: "\n", with: " "), agentID: "phone", currentSavedID: "old", currentSlots: roster))
+    }
+
+    func testRemovedSelectionIsNotReplacedByDefaultInUIOrCommandOrSelfTest() throws {
+        let roster = try slots(["new-card", "other-card"])
+        let selection = SIMAccountSelection.resolve(savedID: "removed-card", slots: roster)
+        XCTAssertNil(selection.selectedID)
+        XCTAssertThrowsError(try selection.commandAccount())
+        var report = CloudSelfTestReport.initial
+        report.checkSIMRoster(roster, selectedID: "removed-card")
+        XCTAssertEqual(report.steps.first { $0.id == .simRoster }?.state, .failed)
+    }
+    func testExplicitReselectionMatchesEveryConsumer() throws {
+        let roster = try slots(["card-1", "card-2"])
+        let selection = SIMAccountSelection.resolve(savedID: "card-2", slots: roster)
+        XCTAssertEqual(selection.selectedID, "card-2")
+        XCTAssertEqual(try selection.commandAccount(), "card-2")
+        var report = CloudSelfTestReport.initial
+        report.checkSIMRoster(roster, selectedID: "card-2")
+        XCTAssertEqual(report.steps.first { $0.id == .simRoster }?.state, .passed)
+        XCTAssertEqual(SIMAccountSelection.resolve(savedID: "card-2", slots: roster.reversed()).selectedID, "card-2")
+    }
+    func testMissingAndEmptyRosterKeepSavedChoiceUnconfirmed() {
+        for roster: [AndroidSIMSlot]? in [nil, []] {
+            let selection = SIMAccountSelection.resolve(savedID: "saved", slots: roster)
+            XCTAssertNil(selection.selectedID)
+            XCTAssertThrowsError(try selection.commandAccount())
+            var report = CloudSelfTestReport.initial
+            report.checkSIMRoster(roster, selectedID: "saved")
+            XCTAssertEqual(report.steps.first { $0.id == .simRoster }?.state, .failed)
+        }
+    }
+    func testNoSavedChoiceUsesSameDefaultAndPreservesLegacyDefaultCommands() throws {
+        let selection = SIMAccountSelection.resolve(savedID: nil, slots: try slots(["default", "second"]))
+        XCTAssertEqual(selection.selectedID, "default")
+        XCTAssertEqual(try selection.commandAccount(), "default")
+        XCTAssertNil(try SIMAccountSelection.resolve(savedID: nil, slots: nil).commandAccount())
+    }
+    func testOpaqueIDsRemainExactAndDuplicatesCannotAuthorizeCommand() throws {
+        let id = "com.android.phone/com.android.services.telephony.TelephonyConnectionService\nopaque-2\nUserHandle{0}"
+        let roster = try slots([id])
+        XCTAssertEqual(try SIMAccountSelection.resolve(savedID: id, slots: roster).commandAccount(), id)
+        XCTAssertThrowsError(try SIMAccountSelection.resolve(savedID: id.replacingOccurrences(of: "\n", with: " "), slots: roster).commandAccount())
+        let duplicate = roster + roster
+        XCTAssertThrowsError(try SIMAccountSelection.resolve(savedID: id, slots: duplicate).commandAccount())
+        var report = CloudSelfTestReport.initial
+        report.checkSIMRoster(duplicate, selectedID: id)
+        XCTAssertEqual(report.steps.first { $0.id == .simRoster }?.state, .failed)
+        XCTAssertFalse(report.copyText.contains(id))
+        XCTAssertThrowsError(try SIMAccountSelection.resolve(savedID: "", slots: roster).commandAccount())
+    }
+}
+
 final class RecentCallSIMPresentationTests: XCTestCase {
+    func testUnknownHistoryShowsAvailableLinesWithoutInventingHistoricalSIM() throws {
+        let roster = try slots(#"[{"id":"a","label":"SIM 1","slot_index":0,"number":"2025550101"},{"id":"b","label":"SIM 2","slot_index":1,"number":"2025550102"}]"#)
+        let view = RecentCallSIMPresentation(call: record(slot: nil), deviceID: "phone-A", deviceName: "Redmi", slots: roster)
+        XCTAssertNil(view.phoneNumber)
+        XCTAssertEqual(view.availableLines.count, 2)
+        XCTAssertTrue(view.title.contains("当前可用"))
+        XCTAssertTrue(view.title.contains("2025550102"))
+        XCTAssertTrue(RecentCallSIMPresentation(call: record(slot: nil), deviceID: "wrong", deviceName: nil, slots: roster).availableLines.isEmpty)
+    }
+
+    func testNegativeSlotDoesNotHideLegacySIMOrEraseHistoryEvidence() throws {
+        var old = record(slot: 1)
+        var incoming = record(slot: -1)
+        incoming.slotID = 1
+        XCTAssertEqual(incoming.physicalSIMSlotIndex, 1)
+        let roster = try slots(#"[{"id":"b","label":"SIM 2","slot_index":1,"number":"2025550102"}]"#)
+        XCTAssertEqual(RecentCallSIMPresentation(call: incoming, deviceID: "phone-A", deviceName: nil, slots: roster).phoneNumber, "2025550102")
+        incoming.slotID = nil
+        old.slotID = nil
+        XCTAssertEqual(incoming.preservingHistoryEvidence(from: old).physicalSIMSlotIndex, 1)
+        XCTAssertNil(incoming.physicalSIMSlotIndex)
+    }
+
     private func record(source: String? = "phone-A", slot: Int? = 0) -> CallRecord {
         CallRecord(id: "missed", index: 0, direction: "incoming", state: "ended", number: "10086",
             startedAt: Date(timeIntervalSince1970: 100), updatedAt: Date(timeIntervalSince1970: 101),
@@ -345,6 +464,34 @@ final class RecentCallDialTargetTests: XCTestCase {
         XCTAssertEqual(try RecentCallDialTarget.resolve(call: record(slot: nil), pairedIDs: ["callback-phone"], slots: [slots[0]]).simAccount, "card-1")
     }
 
+    func testNegativeSlotFallsBackToValidLegacySlot() throws {
+        let roster = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"id":"card-2","label":"SIM 2","slot_index":1}]"#.utf8))
+        var call = record(slot: -1)
+        call.slotID = 1
+        XCTAssertEqual(try RecentCallDialTarget.resolve(call: call, pairedIDs: ["callback-phone"], slots: roster).simAccount, "card-2")
+        call.slotID = nil
+        XCTAssertEqual(try RecentCallDialTarget.resolve(call: call, pairedIDs: ["callback-phone"], slots: roster).simAccount, "card-2")
+        XCTAssertThrowsError(try RecentCallDialTarget.resolve(call: call, pairedIDs: ["callback-phone"], slots: roster + roster))
+    }
+
+    func testUnresolvableHistoryUsesCurrentDialSelectionWithoutHistoricalError() throws {
+        let roster = try slots()
+        for call in [record(agent: nil), record(agent: "removed"), record(slot: nil), record(slot: 7)] {
+            XCTAssertNil(RecentCallDialTarget.resolveOrCurrentSelection(call: call,
+                pairedIDs: ["callback-phone"], slots: roster))
+        }
+        XCTAssertNil(RecentCallDialTarget.resolveOrCurrentSelection(call: record(),
+            pairedIDs: ["callback-phone"], slots: []))
+        XCTAssertNil(RecentCallDialTarget.resolveOrCurrentSelection(call: record(),
+            pairedIDs: ["callback-phone"], slots: roster + [roster[1]]))
+        XCTAssertNil(RecentCallDialTarget.resolveOrCurrentSelection(call: record(slot: nil),
+            pairedIDs: ["callback-phone"], slots: [roster[0]]))
+        let original = RecentCallDialTarget.resolveOrCurrentSelection(call: record(),
+            pairedIDs: ["callback-phone"], slots: roster)
+        XCTAssertEqual(original?.agentID, "callback-phone")
+        XCTAssertEqual(original?.simAccount, "card-2")
+    }
+
     func testCallbackDispatchIgnoresDialpadDeviceAndRevalidatesSIMBeforeSending() async throws {
         let defaults = UserDefaults.standard
         let keys = ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1",
@@ -360,6 +507,8 @@ final class RecentCallDialTargetTests: XCTestCase {
         ConnectionModePreference.set(.cloud); AndroidAgentBindingPreference.set("dialpad-phone")
         PairedAndroidDeviceStore.allowPairing("callback-phone")
         PairedAndroidDeviceStore.remember(.init(id: "callback-phone", deviceName: "Callback Phone", agentKind: "android"))
+        PairedAndroidDeviceStore.allowPairing("dialpad-phone")
+        PairedAndroidDeviceStore.remember(.init(id: "dialpad-phone", deviceName: "Dialpad Phone", agentKind: "android"))
         func status(_ removed: Bool) throws -> CloudAgentStatus {
             try JSONDecoder().decode(CloudAgentStatus.self, from: Data("""
             {"cloud_online":true,"capabilities":{"agent_command_routing":1},"agents":[
@@ -380,7 +529,7 @@ final class RecentCallDialTargetTests: XCTestCase {
         callKit.setEnabled(false) // Exercise app fallback without a system/real outgoing call.
         _ = await model.refreshCloudStatusForDiagnostics()
         model.selectSIMSlot("card-1", for: "callback-phone")
-        let line = try model.recentCallDialTarget(for: record())
+        let line = try XCTUnwrap(model.recentCallDialTarget(for: record()))
         model.numberInput = "10086"
         await model.dial(line: line)
         XCTAssertEqual(submitted.count, 1)
@@ -392,7 +541,20 @@ final class RecentCallDialTargetTests: XCTestCase {
         _ = await model.refreshCloudStatusForDiagnostics()
         model.numberInput = "10086"
         await model.dial(line: line)
-        XCTAssertEqual(submitted.count, 1, "Removed SIM must not silently use default")
-        XCTAssertTrue(model.errorMessage?.contains("SIM") == true)
+        XCTAssertEqual(submitted.count, 2, "A removed historical SIM uses the current dial-pad selection before submission")
+        XCTAssertEqual(submitted.last?.0, "dialpad-phone")
+        XCTAssertEqual(submitted.last?.1, "other")
+        model.selectSIMSlot("other", for: "dialpad-phone")
+        for history in [record(agent: nil), record(agent: "removed-phone"), record()] {
+            let fallback = model.recentCallDialTarget(for: history)
+            XCTAssertNil(fallback)
+            let before = submitted.count
+            model.numberInput = "10086"
+            await model.dial(line: fallback)
+            XCTAssertEqual(submitted.count, before + 1)
+            XCTAssertEqual(submitted.last?.0, "dialpad-phone")
+            XCTAssertEqual(submitted.last?.1, "other")
+            XCTAssertEqual(submitted.last?.2, "10086")
+        }
     }
 }

@@ -172,6 +172,41 @@ final class PhoneNavigationPolicyTests: XCTestCase {
 final class LiveActivityReconciliationTests: XCTestCase {
     private typealias State = AirSIMCallActivityAttributes.ContentState
 
+    func testShortcutVisibilityUsesSettingsPreferenceAndDoesNotEndCall() async throws {
+        let defaults = UserDefaults.standard
+        let key = LiveActivityVisibilityPreference.key
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            callKitController: CallKitController(observesSystemCallbacks: false),
+            liveActivityController: controller)
+        defer { model.stop() }
+        model.callKit.setEnabled(false)
+        let call = IncomingVoIPCall(bluetoothCallID: "shortcut-call", uuid: UUID(), generation: 1,
+            number: nil, agentID: "shortcut-phone")
+        model.callKitDidReceiveIncoming(call)
+        let selection = AndroidAgentBindingPreference.selected()
+        let lifecycle = model.callLifecycleSnapshot
+        await model.setLiveActivityFromShortcut(true)
+        await publish(controller, online: true)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertFalse(store.values.isEmpty)
+        await model.setLiveActivityFromShortcut(false)
+        XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertTrue(store.values.isEmpty, "Shortcut must await activity termination")
+        await publish(controller, online: true)
+        XCTAssertTrue(store.values.isEmpty, "Polling must not recreate a disabled island")
+        XCTAssertEqual(model.callLifecycleSnapshot.callUUID, lifecycle.callUUID)
+        XCTAssertEqual(model.callLifecycleSnapshot.state, lifecycle.state)
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), selection)
+        await model.setLiveActivityFromShortcut(true)
+        await publish(controller, online: true)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertEqual(store.values.count, 1)
+    }
+
     func testAgentSelectionWaitsForQueuedActivityWriteBeforeIntentCompletes() async throws {
         let store = MemoryActivityStore([])
         let controller = LiveActivityController(store: store)
@@ -2447,6 +2482,21 @@ final class VoWLANNetworkRecoveryTests: XCTestCase {
 }
 
 final class HistoryAttentionTests: XCTestCase {
+    func testNegativeSlotSnapshotCannotErasePersistedKnownLine() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalHistoryStore(directoryURL: directory)
+        let old = CallRecord(id: "call", index: 0, direction: "incoming", state: "ended", number: "10086",
+            startedAt: Date(timeIntervalSince1970: 100), updatedAt: Date(timeIntervalSince1970: 101),
+            endedAt: Date(timeIntervalSince1970: 101), missed: true, sourceAgentID: "redmi", slotIndex: 1)
+        _ = try XCTUnwrap(store.ingestCallHistory([old]))
+        var legacy = old
+        legacy.slotIndex = -1
+        let merged = try XCTUnwrap(store.ingestCallHistory([legacy]))
+        XCTAssertEqual(merged.first?.physicalSIMSlotIndex, 1)
+        XCTAssertEqual(LocalHistoryStore(directoryURL: directory).loadCallHistory().first?.physicalSIMSlotIndex, 1)
+    }
+
     func testReadStatePersistsAndKeepsDevicesAndNewDeliveriesSeparate() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -6542,6 +6592,27 @@ final class CloudSIMSelectionTests: XCTestCase {
         catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
         XCTAssertEqual(submitted, ["sim-2"])
         XCTAssertEqual(queries, 1, "dial must not add a status round trip")
+
+        // A diagnostic snapshot and the picker must agree when a saved account
+        // disappears. Never substitute the other SIM when dispatching a call.
+        response = try status("[{\"id\":\"sim-1\",\"label\":\"SIM 1\",\"default\":true}]")
+        model.acceptCloudDiagnosticStatus(response)
+        XCTAssertNil(model.selectedSIMSlotID(for: agent))
+        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "sim-2")
+        do { try await model.callKitStart(number: "10086"); XCTFail("stale SIM must not dial") }
+        catch { XCTAssertTrue(error is SIMAccountSelection.SelectionError) }
+        XCTAssertEqual(submitted, ["sim-2"], "invalid selection must not reach the backend")
+        XCTAssertEqual(queries, 1, "accepting the diagnostic result must not fetch a second snapshot")
+
+        let repair = try XCTUnwrap(model.cloudSIMSelectionRepair)
+        XCTAssertEqual(repair.agentID, agent)
+        XCTAssertFalse(model.confirmCloudSIMSelection("not-offered", repair: repair))
+        XCTAssertTrue(model.confirmCloudSIMSelection("sim-1", repair: repair))
+        XCTAssertFalse(model.confirmCloudSIMSelection("sim-1", repair: repair), "old repair cannot apply twice")
+        XCTAssertEqual(model.selectedSIMSlotID(for: agent), "sim-1")
+        do { try await model.callKitStart(number: "10086"); XCTFail("fixture must fail") }
+        catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
+        XCTAssertEqual(submitted, ["sim-2", "sim-1"])
         response = try status("[]")
         _ = await model.refreshCloudStatusForDiagnostics()
         XCTAssertTrue(model.simSlots(for: agent).isEmpty)

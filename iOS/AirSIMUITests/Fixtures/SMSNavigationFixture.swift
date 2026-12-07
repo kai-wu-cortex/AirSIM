@@ -113,7 +113,8 @@ struct SMSNavigationFixture {
             }
             history.saveCallHistory(calls); model.callHistory = calls
         }
-        let updates = AppUpdateController(defaults: defaults, fetch: { [] })
+        let updates = AppUpdateController(defaults: defaults, fetch: { [] },
+            fetchAndroid: { throw URLError(.notConnectedToInternet) })
         updates.acknowledgeNotes()
         return Self(model: model, updates: updates, defaults: defaults)
     }

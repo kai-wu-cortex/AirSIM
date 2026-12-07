@@ -107,6 +107,8 @@ public final class ShizukuBridgeUserService extends Binder {
                 case PrivilegedBridgeProtocol.TRANSACTION_SMS_PREFLIGHT -> smsPreflight();
                 case PrivilegedBridgeProtocol.TRANSACTION_RESOLVE_SMS_SUBSCRIPTION ->
                         resolveSmsSubscription(data.readString());
+                case PrivilegedBridgeProtocol.TRANSACTION_RESOLVE_SIM_METADATA ->
+                        resolveSIMMetadata(data.readString());
                 case PrivilegedBridgeProtocol.TRANSACTION_RECENT_SMS ->
                         recentSms(data.readLong(), data.readLong(), data.readInt());
                 default -> null;
@@ -209,6 +211,29 @@ public final class ShizukuBridgeUserService extends Binder {
             if (subscriptions == null || subscriptions.getActiveSubscriptionInfo(subscription) == null) return "-1";
             return Integer.toString(subscription);
         } catch (Exception error) { return "-1"; }
+        finally { Binder.restoreCallingIdentity(identity); }
+    }
+
+    private String resolveSIMMetadata(String key) {
+        if (serviceContext == null || key == null || key.isEmpty() || key.length() > 8192) return "{}";
+        long identity = Binder.clearCallingIdentity();
+        try {
+            Context context = PrivilegedSmsRuntime.prepare(serviceContext);
+            var snapshot = DefaultCallAccount.snapshot(context);
+            if (!snapshot.error().isEmpty()) return "{}";
+            DefaultCallAccount.Account matched = null;
+            for (var account : snapshot.accounts()) {
+                if (!key.equals(account.key())) continue;
+                if (matched != null) return "{}"; // ambiguous account, never guess
+                matched = account;
+            }
+            if (matched == null || matched.subscriptionId() < 0
+                    || matched.slotIndex() < 0 || matched.slotIndex() >= 8) return "{}";
+            // No ICCID, phone number or other account's data crosses the Binder reply.
+            return new JSONObject().put("sub_id", matched.subscriptionId())
+                    .put("slot_index", matched.slotIndex()).put("carrier_name", matched.carrierName())
+                    .put("is_embedded", matched.embedded()).put("is_default_voice", matched.defaultVoice()).toString();
+        } catch (Exception error) { return "{}"; }
         finally { Binder.restoreCallingIdentity(identity); }
     }
 

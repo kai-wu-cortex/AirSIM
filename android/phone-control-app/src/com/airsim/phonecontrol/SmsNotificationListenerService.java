@@ -14,7 +14,8 @@ import org.json.JSONObject;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * MIUI does not reliably deliver SMS to a non-default app. With user-granted
@@ -23,7 +24,8 @@ import java.util.concurrent.ExecutorService;
  */
 public final class SmsNotificationListenerService extends NotificationListenerService {
     private static final String MIUI_MESSAGES = "com.android.mms";
-    private static final ExecutorService FALLBACK = Executors.newSingleThreadExecutor();
+    private static final ScheduledExecutorService FALLBACK = Executors.newSingleThreadScheduledExecutor();
+    private static final SMSNotificationRecovery RECOVERY = new SMSNotificationRecovery();
 
     static boolean isEnabled(Context context) {
         String enabled = Settings.Secure.getString(context.getContentResolver(),
@@ -40,9 +42,22 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
         if (notification == null || notification.extras == null) return;
         Bundle extras = notification.extras;
         String sender = text(extras.getCharSequence(Notification.EXTRA_TITLE));
-        String body = text(extras.getCharSequence(Notification.EXTRA_TEXT));
-        if (sender.isEmpty() || body.isEmpty()) return;
+        String body = SMSNotificationFallback.notificationBody(
+                text(extras.getCharSequence(Notification.EXTRA_TEXT)),
+                text(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)));
+        if (body.isEmpty()) return;
         if (!isActualMessageNotification(notification, sender, body)) return;
+        if (SMSNotificationFallback.isRedactedBody(body)) {
+            Context application = getApplicationContext();
+            // Do not create a fake SMS from a privacy placeholder. Read the
+            // authorized inbox instead; retries allow the provider to commit.
+            RECOVERY.request(() -> {
+                if (isEnabled(application)) SMSInboxScanner.scanAfterNotification(application);
+            }, (task, delay) -> FALLBACK.schedule(task, delay, TimeUnit.MILLISECONDS));
+            BridgeLog.info("sms_notification_redacted inbox_recovery_scheduled");
+            return;
+        }
+        if (sender.isEmpty()) return;
         long postedAt = sbn.getPostTime() > 0 ? sbn.getPostTime() : System.currentTimeMillis();
         Context application = getApplicationContext();
         NotificationIdentity identity = messageIdentity(application, notification, body, postedAt);

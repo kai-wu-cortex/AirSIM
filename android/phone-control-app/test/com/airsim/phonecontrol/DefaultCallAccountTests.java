@@ -14,6 +14,7 @@ import java.util.List;
 
 public final class DefaultCallAccountTests {
     public static void main(String[] args) {
+        privilegedSlotMetadataFillsOEMGapWithoutChangingAccount();
         followsSystemWithoutPhoneStatePermission();
         choosesExactAccountAndPersistsAcrossReload();
         missingAccountAndRevokedPermissionNeverFallBack();
@@ -27,6 +28,49 @@ public final class DefaultCallAccountTests {
         supportsMoreThanTwoAccountsAndKeepsIdentityAcrossReordering();
         telecomNumbersSurviveSubscriptionFailureWithoutCrossingAccounts();
         System.out.println("default call account tests passed");
+    }
+
+    private static void privilegedSlotMetadataFillsOEMGapWithoutChangingAccount() {
+        PhoneAccountHandle one = handle("opaque-one"), two = handle("opaque-two");
+        TelecomManager telecom = telecom(one, two);
+        Context context = context(telecom);
+        context.setSystemService(TelephonyManager.class, new TelephonyManager() {
+            @Override public int getSubscriptionId(PhoneAccountHandle h) { return h.equals(two) ? 9 : 42; }
+        });
+        // Models Redmi: exact subscription is readable, SubscriptionInfo is absent.
+        context.setSystemService(SubscriptionManager.class, new SubscriptionManager());
+        var original = DefaultCallAccount.snapshot(context).accounts();
+        String key = original.get(1).key();
+        java.util.List<String> requests = new java.util.ArrayList<>();
+        try {
+            DefaultCallAccount.setMetadataResolver(k -> {
+                requests.add(k);
+                return k.equals(key) ? new DefaultCallAccount.SIMMetadata(9, 1, "Carrier", false, true) : null;
+            });
+            var result = DefaultCallAccount.snapshot(context).accounts();
+            assertEquals(-1, result.get(0).slotIndex());
+            assertEquals(1, result.get(1).slotIndex());
+            assertEquals(9, result.get(1).subscriptionId());
+            assertEquals("SIM 2 · Carrier", result.get(1).label());
+            assertEquals(key, result.get(1).key());
+            assertEquals("", result.get(1).number()); // no number permission bypass
+            telecom.enabled = List.of(two, one);
+            assertEquals(1, DefaultCallAccount.snapshot(context).accounts().get(0).slotIndex());
+            assertEquals(two, DefaultCallAccount.dialExtras(context, key).getParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE));
+            for (var invalid : List.of(new DefaultCallAccount.SIMMetadata(73, 1, "", false, false),
+                    new DefaultCallAccount.SIMMetadata(9, -1, "", false, false),
+                    new DefaultCallAccount.SIMMetadata(9, 8, "", false, false))) {
+                DefaultCallAccount.setMetadataResolver(k -> invalid);
+                assertEquals(-1, DefaultCallAccount.snapshot(context).accounts().get(0).slotIndex());
+            }
+            DefaultCallAccount.setMetadataResolver(k -> { throw new IllegalStateException("service unavailable"); });
+            assertEquals(-1, DefaultCallAccount.snapshot(context).accounts().get(0).slotIndex());
+            context.revoke(Manifest.permission.READ_PHONE_STATE);
+            requests.clear();
+            DefaultCallAccount.setMetadataResolver(k -> { requests.add(k); return null; });
+            assertTrue(DefaultCallAccount.snapshot(context).accounts().isEmpty());
+            assertTrue(requests.isEmpty());
+        } finally { DefaultCallAccount.setMetadataResolver(null); }
     }
 
     private static Context context(TelecomManager telecom) {
