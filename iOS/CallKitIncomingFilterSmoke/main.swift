@@ -14,17 +14,41 @@ private struct CXCallUpdate {}
 
 @MainActor
 enum PushDiagnostics {
-    static func record(_ message: String, fields: [String: String] = [:], error: Error? = nil) {}
+    static func record(_ message: String, error: Error? = nil, fields: [String: String] = [:]) {}
 }
 
 @MainActor
-private final class HandlerProbe {
+private class HandlerProbe {
     var failures = [String]()
     func callKitDidFail(_ message: String) { failures.append(message) }
 }
 
+// Contacts and Watch are platform boundaries; filtering fixtures supply no
+// number/name. The iOS caller-name suite exercises their real presentation types.
+@MainActor
+private final class AppModel: HandlerProbe {
+    let contacts = ContactStore()
+}
+private struct ContactStore {
+    struct Contact { let name: String }
+    func contact(for number: String) -> Contact? { nil }
+    static func normalized(_ value: String) -> String { value.filter(\.isNumber) }
+}
+private enum CallerNumber { static func display(_ value: String) -> String { value } }
+private struct IncomingPush { var isVirtual = false }
+@MainActor
+private final class WatchCallCoordinator {
+    static let shared = WatchCallCoordinator()
+    func publishIncoming(_ call: IncomingPush, callerName: String) {
+        fatalError("Filter fixtures must not publish caller details")
+    }
+}
+
 @MainActor
 private final class ProviderProbe {
+    func reportCall(with uuid: UUID, updated update: CXCallUpdate) {
+        fatalError("Filter fixtures must not update a system call")
+    }
     func reportNewIncomingCall(with uuid: UUID, update: CXCallUpdate, completion: (Error?) -> Void) {
         fatalError("Smoke tests must never reach a real system presentation")
     }
@@ -34,6 +58,15 @@ private final class ProviderProbe {
 private final class IncomingReportHarness {
     typealias RequiredSystemReporter = (UUID, CXCallUpdate, @escaping (Error?) -> Void) -> Void
     var currentUUID: UUID? = UUID()
+    var currentDirection: String? = "incoming"
+    var currentNumber: String?
+    var currentState: String? = "incoming"
+    var currentIncomingPush: IncomingPush?
+    var incomingCallerName: String?
+    var reportedCallerName: String?
+    var callerNameTask: Task<Void, Never>?
+    var callerNameResolver: ((String) async -> String?)?
+    var callerDetailsReporter: ((UUID, CXCallUpdate) -> Void)?
     var incomingReportRequested = false
     var incomingReportFailed = false
     var incomingReportError: Error?

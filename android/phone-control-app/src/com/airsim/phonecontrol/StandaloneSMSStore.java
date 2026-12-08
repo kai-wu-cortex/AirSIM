@@ -6,6 +6,8 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -14,6 +16,7 @@ final class StandaloneSMSStore {
     private static final String FILE = "standalone_sms";
     private static final String RECORDS = "records";
     private static final String REVISION = "revision";
+    private static final String RECEIPTS = "notification_receipts_v1";
     private static final String RECENT_IDS = "recent_delivery_ids";
     private static final int MAX_RECORDS = 512;
     private static final Object LOCK = new Object();
@@ -23,25 +26,123 @@ final class StandaloneSMSStore {
         preferences = context.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
+    record Ingestion(boolean changed, boolean firstDelivery, JSONObject message) {}
+
     boolean add(JSONObject event, boolean cloudEnabled) throws Exception {
+        return ingest(event, cloudEnabled, System.currentTimeMillis()).changed();
+    }
+
+    Ingestion ingest(JSONObject event, boolean cloudEnabled, long now) throws Exception {
         synchronized (LOCK) {
             String id = event.getString("delivery_id");
-            SMSRecentDeliveryIDs recent = recentIDs();
-            if (recent.contains(id)) return false;
-            JSONArray records = records();
-            for (int i = 0; i < records.length(); i++) {
-                if (id.equals(records.getJSONObject(i).optString("delivery_id"))) return false;
+            String source = event.optString("sms_source");
+            boolean nativeSMS = source.equals("native");
+            boolean correlate = nativeSMS || source.equals("notification");
+            String sim = SMSNotificationFallback.slot(event.optString("sim_slot"));
+            long receivedAt = event.optLong("sms_received_at", 0);
+            String fingerprint = correlate ? SMSNotificationFallback.fingerprint(
+                    event.optString("sms_address", event.optString("sender")), event.optString("content")) : "";
+            List<SMSNotificationFallback.Receipt> receipts = receipts(now);
+            SMSNotificationFallback.Receipt linked = null;
+            List<SMSNotificationFallback.Receipt> exact = new ArrayList<>();
+            if (correlate) {
+                for (var receipt : receipts) if (receipt.contains(id)) exact.add(receipt);
+                // Legacy native IDs do not include SIM. Prefer exact known-slot identity;
+                // otherwise use an unattributed receipt only when it is unambiguous.
+                List<SMSNotificationFallback.Receipt> sameSlot = new ArrayList<>();
+                for (var receipt : exact) if (receipt.simSlot().equals(sim)) sameSlot.add(receipt);
+                if (sameSlot.size() == 1) linked = sameSlot.get(0);
+                else if (sameSlot.isEmpty() && exact.size() == 1
+                        && (sim.isEmpty() || exact.get(0).simSlot().isEmpty())) linked = exact.get(0);
+                if (linked == null && exact.isEmpty())
+                    linked = SMSNotificationFallback.match(receipts, nativeSMS, fingerprint, receivedAt, sim);
             }
-            JSONObject record = new JSONObject(event.toString())
-                    .put("local_ack", false).put("cloud_sent", !cloudEnabled || RelayEgressGate.shared.isBlocked());
-            records.put(record);
+            SMSRecentDeliveryIDs recent = recentIDs();
+            JSONArray records = records();
+            // Upgrade a pre-ledger native row without changing its already delivered ID.
+            if (linked == null && nativeSMS && !sim.isEmpty()) {
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject old = records.getJSONObject(i);
+                    if (id.equals(old.optString("delivery_id")) && sim.equals(old.optString("sim_slot"))) {
+                        linked = new SMSNotificationFallback.Receipt(id, id, "", fingerprint, receivedAt, now, sim);
+                        break;
+                    }
+                }
+            }
+            boolean collision = linked == null && !exact.isEmpty();
+            if (linked == null && nativeSMS && !sim.isEmpty()) {
+                for (int i = 0; i < records.length(); i++) {
+                    JSONObject old = records.getJSONObject(i);
+                    if (id.equals(old.optString("delivery_id")) && !SMSNotificationFallback.slot(old.optString("sim_slot")).isEmpty()
+                            && !sim.equals(old.optString("sim_slot"))) collision = true;
+                }
+            }
+            // A persisted random alias keeps conflicting SIMs separate without exposing
+            // the slot in a reversible delivery-ID suffix to the Relay.
+            String canonical = linked != null ? linked.canonicalID() : collision
+                    ? "android-sms-" + java.util.UUID.randomUUID().toString().replace("-", "") : id;
+            JSONObject existing = null;
+            for (int i = 0; i < records.length(); i++) {
+                if (canonical.equals(records.getJSONObject(i).optString("delivery_id"))) existing = records.getJSONObject(i);
+            }
+            boolean known = linked != null || existing != null || recent.contains(canonical) || (!collision && recent.contains(id));
+            boolean changed = false;
+            JSONObject record = existing;
+            // Only a native SIM enrichment may replay an acknowledged row. It keeps its exact
+            // delivery ID, so iPhone preserves read/deletion state and Relay never alerts twice.
+            if (!known || (record == null && linked != null && nativeSMS && !sim.isEmpty()
+                    && (linked.nativeID().isEmpty() || linked.simSlot().isEmpty()))) {
+                record = publicMessage(event).put("delivery_id", canonical)
+                        .put("local_ack", false)
+                        .put("cloud_sent", known || !cloudEnabled || RelayEgressGate.shared.isBlocked());
+                records.put(record);
+                changed = true;
+            } else if (record != null && nativeSMS) {
+                if (!sim.isEmpty() && SMSNotificationFallback.slot(record.optString("sim_slot")).isEmpty()) {
+                    record.put("sim_slot", sim);
+                    changed = true;
+                }
+                if (linked != null && !event.optString("sender").isBlank()
+                        && !event.optString("sender").equals(record.optString("sender"))) {
+                    record.put("sender", event.optString("sender"));
+                    changed = true;
+                }
+                if (changed) record.put("local_ack", false);
+            }
+            if (correlate && !fingerprint.isEmpty() && receivedAt > 0
+                    && receivedAt >= now - SMSNotificationFallback.RETAIN_MS && receivedAt <= now + 5_000) {
+                if (linked != null) receipts.remove(linked);
+                receipts.add(new SMSNotificationFallback.Receipt(canonical,
+                        nativeSMS ? id : linked == null ? "" : linked.nativeID(),
+                        nativeSMS ? linked == null ? "" : linked.notificationID() : id,
+                        fingerprint, linked == null ? receivedAt : linked.receivedAt(), now,
+                        !sim.isEmpty() ? sim : linked == null ? "" : linked.simSlot()));
+                while (receipts.size() > SMSNotificationFallback.MAX_RECENT) receipts.remove(0);
+            }
+            if (!id.equals(canonical)) recent.remember(id);
             while (records.length() > MAX_RECORDS) {
                 recent.remember(records.getJSONObject(0).optString("delivery_id"));
                 records.remove(0);
             }
-            persist(records, recent, true);
-            return true;
+            // Alias binding and queue mutation must survive or fail together.
+            persist(records, recent, changed, receipts);
+            JSONObject message = record == null ? publicMessage(event).put("delivery_id", canonical) : publicMessage(record);
+            return new Ingestion(changed, !known, message);
         }
+    }
+
+    private List<SMSNotificationFallback.Receipt> receipts(long now) throws Exception {
+        JSONArray values = new JSONArray(preferences.getString(RECEIPTS, "[]"));
+        List<SMSNotificationFallback.Receipt> result = new ArrayList<>();
+        for (int i = 0; i < values.length(); i++) {
+            JSONObject value = values.getJSONObject(i);
+            long saved = value.getLong("saved");
+            if (saved < now - SMSNotificationFallback.RETAIN_MS || saved > now + 5_000) continue;
+            result.add(new SMSNotificationFallback.Receipt(value.getString("canonical"),
+                    value.optString("native"), value.optString("notification"), value.getString("fingerprint"),
+                    value.getLong("received"), saved, value.optString("sim")));
+        }
+        return result;
     }
 
     JSONArray localMessages() throws Exception {
@@ -139,11 +240,24 @@ final class StandaloneSMSStore {
                 .put("timestamp", record.optString("timestamp"));
     }
 
-    private void persist(JSONArray records, SMSRecentDeliveryIDs recent, boolean advanceRevision) {
+    private void persist(JSONArray records, SMSRecentDeliveryIDs recent, boolean advanceRevision) throws Exception {
+        persist(records, recent, advanceRevision, null);
+    }
+
+    private void persist(JSONArray records, SMSRecentDeliveryIDs recent, boolean advanceRevision,
+                         List<SMSNotificationFallback.Receipt> receipts) throws Exception {
         JSONArray tombstones = new JSONArray();
         for (String id : recent.snapshot()) tombstones.put(id);
         SharedPreferences.Editor editor = preferences.edit().putString(RECORDS, records.toString())
                 .putString(RECENT_IDS, tombstones.toString());
+        if (receipts != null) {
+            JSONArray values = new JSONArray();
+            for (var receipt : receipts) values.put(new JSONObject()
+                    .put("canonical", receipt.canonicalID()).put("native", receipt.nativeID())
+                    .put("notification", receipt.notificationID()).put("fingerprint", receipt.fingerprint())
+                    .put("received", receipt.receivedAt()).put("saved", receipt.savedAt()).put("sim", receipt.simSlot()));
+            editor.putString(RECEIPTS, values.toString());
+        }
         if (advanceRevision) editor.putLong(REVISION, revision() + 1);
         if (!editor.commit()) throw new IllegalStateException("无法保存接收短信");
     }

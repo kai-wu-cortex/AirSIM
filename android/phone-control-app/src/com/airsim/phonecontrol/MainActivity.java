@@ -65,19 +65,21 @@ public final class MainActivity extends Activity {
     private static final java.util.concurrent.ExecutorService SMS_SCAN_WORKER =
             Executors.newSingleThreadExecutor();
 
-    private static final int BG = Color.rgb(8, 14, 20);
-    private static final int SURFACE = Color.rgb(17, 28, 39);
-    private static final int SURFACE_HIGH = Color.rgb(23, 36, 49);
-    private static final int BORDER = Color.rgb(42, 58, 73);
-    private static final int PRIMARY = Color.rgb(52, 229, 170);
-    private static final int CYAN = Color.rgb(73, 231, 224);
-    private static final int BLUE = Color.rgb(47, 128, 237);
-    private static final int TEXT = Color.rgb(244, 247, 250);
-    private static final int MUTED = Color.rgb(166, 179, 193);
-    private static final int WARNING = Color.rgb(255, 184, 77);
-    private static final int DANGER = Color.rgb(255, 99, 99);
+    private int BG = Color.rgb(8, 14, 20);
+    private int SURFACE = Color.rgb(17, 28, 39);
+    private int SURFACE_HIGH = Color.rgb(23, 36, 49);
+    private int BORDER = Color.rgb(42, 58, 73);
+    private int PRIMARY = Color.rgb(52, 229, 170);
+    private int CYAN = Color.rgb(73, 231, 224);
+    private int BLUE = Color.rgb(47, 128, 237);
+    private int TEXT = Color.rgb(244, 247, 250);
+    private int MUTED = Color.rgb(166, 179, 193);
+    private int WARNING = Color.rgb(255, 184, 77);
+    private int DANGER = Color.rgb(255, 99, 99);
 
-    private enum Page { STATUS, CALLS, DEBUG, SETTINGS }
+    private enum Page { STATUS, CALLS, MESSAGES, DEBUG, SETTINGS }
+    private LocalPhonePanel localPhonePanel;
+    private String localDialDraft = "";
     private enum Feature { VOWLAN, AGENT, PCM, PUSH, SHIZUKU }
 
     private FrameLayout contentHost;
@@ -161,6 +163,15 @@ public final class MainActivity extends Activity {
     };
 
     @Override protected void onCreate(Bundle state) {
+        if (RuntimeMode.isStandalone(this)) {
+            LocalPhoneUI.theme(this);
+            BG = LocalPhoneUI.bg(this); SURFACE = LocalPhoneUI.surface(this);
+            SURFACE_HIGH = SURFACE; BORDER = LocalPhoneUI.outline(this);
+            PRIMARY = LocalPhoneUI.accent(this); CYAN = PRIMARY; BLUE = PRIMARY;
+            TEXT = LocalPhoneUI.textColor(this); MUTED = LocalPhoneUI.muted(this);
+            WARNING = LocalPhoneUI.dark(this) ? 0xffffd28a : 0xff795900;
+            DANGER = LocalPhoneUI.error(this);
+        }
         super.onCreate(state);
         appUpdates = new AppUpdatePresenter(this, () -> resumed && startupSetupCompleted
                 && !startupSetupPending && !startupSetupInFlight && CallRepository.firstId().isEmpty());
@@ -183,7 +194,12 @@ public final class MainActivity extends Activity {
         }, 1_000);
         configureWindow();
         setContentView(buildShell());
+        if (state != null) localDialDraft = state.getString("local_dial_draft", "");
         showPage(Page.STATUS);
+        if (state != null && RuntimeMode.isStandalone(this)) {
+            try { showPage(Page.valueOf(state.getString("local_page", "STATUS"))); }
+            catch (IllegalArgumentException ignored) { }
+        }
         Uri data = getIntent().getData();
         if (Intent.ACTION_DIAL.equals(getIntent().getAction()) && data != null) {
             showPage(Page.CALLS);
@@ -214,6 +230,7 @@ public final class MainActivity extends Activity {
 	@Override public void onRequestPermissionsResult(
 			int requestCode, String[] permissions, int[] grantResults) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == LocalPhonePanel.READ_PERMISSION && localPhonePanel != null) localPhonePanel.refresh();
 		if (requestCode == 101) requestOptionalSMSPermission();
 		if (requestCode == 101 && hasVoBLEPermissions()) {
 			com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
@@ -258,6 +275,7 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(0);
+        if (RuntimeMode.isStandalone(this)) LocalPhoneUI.window(this);
     }
 
     private View buildShell() {
@@ -272,13 +290,16 @@ public final class MainActivity extends Activity {
 
         bottomBar = buildBottomBar();
         root.addView(bottomBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(78)));
+                ViewGroup.LayoutParams.MATCH_PARENT, RuntimeMode.isStandalone(this) ? ViewGroup.LayoutParams.WRAP_CONTENT : dp(78)));
 
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                if (RuntimeMode.isStandalone(this)) {
+                    view.setPadding(bars.left, bars.top, bars.right, ime.bottom > bars.bottom ? ime.bottom : 0);
+                    bottomBar.setPadding(dp(4), dp(8), dp(4), dp(8) + (ime.bottom > bars.bottom ? 0 : bars.bottom));
+                } else view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
                 View focused = getCurrentFocus();
                 if (focused instanceof EditText && ime.bottom > 0) focused.post(() ->
                         focused.requestRectangleOnScreen(new android.graphics.Rect(0, 0,
@@ -287,7 +308,7 @@ public final class MainActivity extends Activity {
                 view.setPadding(0, insets.getSystemWindowInsetTop(), 0,
                         insets.getSystemWindowInsetBottom());
             }
-            return insets;
+            return RuntimeMode.isStandalone(this) ? (Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets()) : insets;
         });
         return root;
     }
@@ -297,10 +318,11 @@ public final class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER);
         bar.setPadding(dp(10), dp(6), dp(10), dp(8));
-        bar.setBackground(rounded(SURFACE, 28, BORDER, 1));
+        bar.setBackground(rounded(SURFACE, RuntimeMode.isStandalone(this) ? 0 : 28, BORDER, RuntimeMode.isStandalone(this) ? 0 : 1));
         navigationItems.clear();
         bar.addView(navigationItem("状态", android.R.drawable.presence_online, Page.STATUS), weighted());
         bar.addView(navigationItem("通话", android.R.drawable.sym_action_call, Page.CALLS), weighted());
+        if (RuntimeMode.isStandalone(this)) bar.addView(navigationItem("短信", android.R.drawable.ic_dialog_email, Page.MESSAGES), weighted());
         bar.addView(navigationItem("调试", android.R.drawable.ic_menu_info_details, Page.DEBUG), weighted());
         bar.addView(navigationItem("设置", android.R.drawable.ic_menu_preferences, Page.SETTINGS), weighted());
         return bar;
@@ -312,6 +334,11 @@ public final class MainActivity extends Activity {
         item.setCompoundDrawableTintList(ColorStateList.valueOf(MUTED));
         item.setCompoundDrawablePadding(dp(3));
         item.setPadding(dp(4), dp(4), dp(4), dp(4));
+        if (RuntimeMode.isStandalone(this)) {
+            item.setMinHeight(dp(64)); item.setFocusable(true);
+            item.setBackground(LocalPhoneUI.ripple(this, Color.TRANSPARENT, 20));
+            item.setContentDescription(title);
+        }
         item.setOnClickListener(ignored -> showPage(page));
         item.setTag(page);
         navigationItems.add(item);
@@ -319,6 +346,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showPage(Page page) {
+        if (RuntimeMode.isStandalone(this) && currentPage == Page.CALLS && number != null) localDialDraft = number.getText().toString();
+        if (localPhonePanel != null) { localPhonePanel.close(); localPhonePanel = null; }
         if (pcmStatusPoller != null) pcmStatusPoller.stop();
         voBLEAuthenticationVisible = false;
         handler.removeCallbacks(voBLEAuthenticationRefresh);
@@ -339,6 +368,9 @@ public final class MainActivity extends Activity {
         View content;
         switch (page) {
         case CALLS: content = callsPage(); break;
+        case MESSAGES:
+            localPhonePanel = new LocalPhonePanel(this, true);
+            content = localPhonePanel.messages(); break;
         case DEBUG: content = debugPage(); break;
         case SETTINGS: content = settingsPage(); break;
         case STATUS:
@@ -347,6 +379,7 @@ public final class MainActivity extends Activity {
         contentHost.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         updateNavigation();
+        if (localPhonePanel != null && resumed) localPhonePanel.resume();
         if (page == Page.DEBUG && realtimeLogging) handler.post(debugRefresh);
         if ((page == Page.STATUS || page == Page.SETTINGS) && resumed) pcmStatusPoller.start();
     }
@@ -358,12 +391,22 @@ public final class MainActivity extends Activity {
             item.setTextColor(color);
             item.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
             item.setCompoundDrawableTintList(ColorStateList.valueOf(color));
+            item.setSelected(selected);
+            if (RuntimeMode.isStandalone(this)) {
+                item.setCompoundDrawableTintList(null);
+                String symbol = switch ((Page)item.getTag()) {
+                    case STATUS -> "status"; case CALLS -> "call"; case MESSAGES -> "sms";
+                    case DEBUG -> "debug"; case SETTINGS -> "settings";
+                };
+                item.setCompoundDrawables(null, LocalPhoneUI.navigationIcon(this, symbol, selected), null, null);
+                item.setTextColor(selected ? TEXT : MUTED);
+            }
         }
     }
 
     private View statusPage() {
         LinearLayout root = pageRoot();
-        root.addView(pageTitle("AirSIM Bridge", "运行中"));
+        root.addView(pageTitle(RuntimeMode.isStandalone(this) ? "AirSIM" : "AirSIM Bridge", "运行中"));
 
         boolean paired = VoWLANPairingStore.configured(this);
         LinearLayout hero = card(SURFACE_HIGH, 24);
@@ -444,7 +487,7 @@ public final class MainActivity extends Activity {
 
         TextView pairing = primaryButton(paired ? "重新配对 iPhone" : "配对新 iPhone", BLUE);
         pairing.setCompoundDrawablesWithIntrinsicBounds(android.R.drawable.ic_input_add, 0, 0, 0);
-        pairing.setCompoundDrawableTintList(ColorStateList.valueOf(Color.WHITE));
+        pairing.setCompoundDrawableTintList(ColorStateList.valueOf(RuntimeMode.isStandalone(this) ? LocalPhoneUI.onAccent(this) : Color.WHITE));
         pairing.setCompoundDrawablePadding(dp(8));
         pairing.setOnClickListener(ignored -> openPairingPage());
         root.addView(pairing, matchWithTop(14));
@@ -471,6 +514,12 @@ public final class MainActivity extends Activity {
     }
 
     private View callsPage() {
+        if (RuntimeMode.isStandalone(this)) {
+            number = LocalPhoneUI.input(this, "输入电话号码", InputType.TYPE_CLASS_PHONE);
+            number.setId(17100); number.setText(localDialDraft); number.setSelection(number.length());
+            localPhonePanel = new LocalPhonePanel(this, false);
+            return localPhonePanel.calls(number, this::placeSystemCall, this::chooseDefaultCallAccount, this::requestDialerRole);
+        }
         LinearLayout root = pageRoot();
         root.addView(pageTitle("通话控制", null));
         root.addView(description("三星 Telecom 本机控制；iPhone 通话优先使用 VoWLAN，局域网不可用时由云端中继。"), matchWithTop(8));
@@ -1399,8 +1448,9 @@ public final class MainActivity extends Activity {
 
     private LinearLayout pageTitle(String title, String badge) {
         LinearLayout block = column(0);
-        TextView heading = label(title, 30, TEXT, Gravity.START);
-        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView heading = label(title, RuntimeMode.isStandalone(this) ? 32 : 30, TEXT, Gravity.START);
+        heading.setTypeface(RuntimeMode.isStandalone(this) ? Typeface.create("sans-serif", Typeface.NORMAL) : Typeface.DEFAULT_BOLD);
+        heading.setAccessibilityHeading(true);
         block.addView(heading);
         if (badge != null) {
             TextView chip = label(badge, 13, PRIMARY, Gravity.CENTER);
@@ -1447,7 +1497,7 @@ public final class MainActivity extends Activity {
                     if (which == 0) DefaultCallAccount.followSystem(this);
                     else DefaultCallAccount.select(this, snapshot.accounts().get(which - 1));
                     dialog.dismiss();
-                    showPage(Page.SETTINGS);
+                    showPage(currentPage == Page.CALLS ? Page.CALLS : Page.SETTINGS);
                     toast("已保存默认通话卡");
                 }).setNegativeButton("取消", null).show();
     }
@@ -2373,7 +2423,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout card(int color, int radius) {
         LinearLayout card = new LinearLayout(this);
-        card.setBackground(rounded(color, radius, BORDER, 1));
+        card.setBackground(rounded(color, RuntimeMode.isStandalone(this) ? 24 : radius, BORDER, RuntimeMode.isStandalone(this) ? 0 : 1));
         return card;
     }
 
@@ -2432,11 +2482,11 @@ public final class MainActivity extends Activity {
     }
 
     private TextView primaryButton(String title, int color) {
-        TextView button = label(title, 16, Color.WHITE, Gravity.CENTER);
+        TextView button = label(title, 16, RuntimeMode.isStandalone(this) ? LocalPhoneUI.onAccent(this) : Color.WHITE, Gravity.CENTER);
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setMinHeight(dp(54));
         button.setPadding(dp(16), dp(13), dp(16), dp(13));
-        button.setBackground(rounded(color, 20, color, 1));
+        button.setBackground(RuntimeMode.isStandalone(this) ? LocalPhoneUI.ripple(this, color, 28) : rounded(color, 20, color, 1));
         button.setClickable(true);
         button.setFocusable(true);
         return button;
@@ -2447,7 +2497,7 @@ public final class MainActivity extends Activity {
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setMinHeight(dp(50));
         button.setPadding(dp(12), dp(12), dp(12), dp(12));
-        button.setBackground(rounded(SURFACE_HIGH, 18, BORDER, 1));
+        button.setBackground(RuntimeMode.isStandalone(this) ? LocalPhoneUI.ripple(this, SURFACE_HIGH, 24) : rounded(SURFACE_HIGH, 18, BORDER, 1));
         button.setClickable(true);
         button.setFocusable(true);
         return button;
@@ -2465,6 +2515,10 @@ public final class MainActivity extends Activity {
 
     private GradientDrawable rounded(int color, int radius, int strokeColor, int strokeWidth) {
         GradientDrawable drawable = new GradientDrawable();
+        if (RuntimeMode.isStandalone(this) && !LocalPhoneUI.dark(this) &&
+                (color == Color.rgb(20,80,73) || color == Color.rgb(19,70,61) || color == Color.rgb(17,66,57)
+                || color == Color.rgb(15,66,56) || color == Color.rgb(76,58,25) || color == Color.rgb(57,31,36)
+                || color == Color.rgb(20,32,45))) color = LocalPhoneUI.container(this);
         drawable.setColor(color);
         drawable.setCornerRadius(dp(radius));
         if (strokeWidth > 0 && strokeColor != Color.TRANSPARENT) {
@@ -2542,6 +2596,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (localPhonePanel != null) localPhonePanel.resume();
         if (hasVoBLEPermissions()) {
             com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
         }
@@ -2558,6 +2613,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        if (localPhonePanel != null) localPhonePanel.pause();
         if (appUpdates != null) appUpdates.pause();
         if (pcmStatusPoller != null) pcmStatusPoller.stop();
         handler.removeCallbacks(voBLEAuthenticationRefresh);
@@ -2578,6 +2634,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (localPhonePanel != null) localPhonePanel.close();
         if (appUpdates != null) appUpdates.destroy();
         handler.removeCallbacks(startupSetup);
         if (shizukuStartupDialog != null) {
@@ -2592,6 +2649,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle outState) {
+        outState.putString("local_page", currentPage.name());
+        outState.putString("local_dial_draft", number == null ? localDialDraft : number.getText().toString());
         outState.putBoolean(SHIZUKU_STARTUP_CHECKED, shizukuStartupPolicy.checked());
         super.onSaveInstanceState(outState);
     }

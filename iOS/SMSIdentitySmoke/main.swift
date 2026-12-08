@@ -148,4 +148,21 @@ withStore { store, path in
     let afterShrink = LocalHistoryStore(directoryURL: path).ingestMessages([sms("A")], legacySourceAgentID: "A")!
     check(afterShrink.messages.count == 2, "ambiguous legacy remains separate after directory shrinks and app restarts")
 }
+// PR #56: Android may enrich a notification-origin identity after the inbox scan.
+withStore { store, path in
+    let notification = sms("A", "notification-origin")
+    let first = store.ingestMessages([notification])!
+    check(first.newMessages.count == 1, "notification-origin arrival notifies once")
+    check(store.markMessagesRead(first.messages), "read notification-origin SMS")
+    let reopened = LocalHistoryStore(directoryURL: path)
+    let native = sms("A", "notification-origin", sim: "SIM 2")
+    let enriched = reopened.ingestMessages([native])!
+    check(enriched.messages.count == 1 && enriched.messages.first?.simSlot == "SIM 2", "late native enriches the same row")
+    check(enriched.newMessages.isEmpty, "late SIM enrichment is not a new SMS")
+    check(reopened.unreadMessageIDs(in: enriched.messages).isEmpty, "SIM enrichment preserves read state")
+    check(reopened.deleteMessages(ids: [native.id], from: enriched.messages), "delete enriched SMS")
+    let afterDelete = LocalHistoryStore(directoryURL: path).ingestMessages([notification, native])!
+    check(afterDelete.messages.isEmpty && afterDelete.newMessages.isEmpty, "repost/enrichment cannot resurrect deleted SMS")
+    check(afterDelete.acceptedMessageIDs.contains(native.id), "deleted enrichment can still be acknowledged")
+}
 print("SMS identity checks passed: \(checks)")

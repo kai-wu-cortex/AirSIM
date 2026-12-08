@@ -95,6 +95,11 @@ mkdir -p "$OUT"
   "$ROOT"/src/com/airsim/phonecontrol/FeedbackUploadPolicy.java \
   "$ROOT"/test/com/airsim/phonecontrol/FeedbackUploadPolicyTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.FeedbackUploadPolicyTests
+"$JAVAC" --release 17 -d "$OUT" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
+  "$ROOT/test/com/airsim/phonecontrol/SMSNotificationFallbackTests.java"
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.SMSNotificationFallbackTests
+sh "$ROOT/test-sms-notification.sh"
 assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   '!FeedbackUploadPolicy.allows(trigger)' 'feedback upload must gate collection and network access'
 "$JAVAC" --release 17 -d "$OUT" \
@@ -401,7 +406,11 @@ sh "$ROOT/test-privileged-sms.sh"
 # Read-only SIM mapping: core Telecom fixtures plus the actual privileged service.
 "$JAVAC" --release 17 -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" -d "$OUT/privileged-sms" \
   "$ROOT/test/com/airsim/phonecontrol/PrivilegedSIMMappingTests.java"
-"$JAVA" -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
+# The core suite's no-op JSON stub cannot exercise a real Binder metadata reply.
+mkdir -p "$OUT/sim-mapping-json"
+"$JAVAC" --release 17 -d "$OUT/sim-mapping-json" \
+  "$ROOT/test/privileged-sms/org/json/JSONObject.java"
+"$JAVA" -cp "$OUT/sim-mapping-json:$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
 
 sh "$ROOT/test-e2e-sms.sh"
 
@@ -411,3 +420,4 @@ sh "$ROOT/test-e2e-sms.sh"
     "$ROOT/test/com/airsim/phonecontrol/ServiceStartupTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
 
+sh "$ROOT/test-local-discovery.sh"

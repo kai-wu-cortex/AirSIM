@@ -431,11 +431,12 @@ struct CloudSelfTestReport: Equatable, Sendable {
             fail(.simRoster, detail: "云端未确认 SIM 列表；请更新安卓与 Relay，并在安卓发送心跳后重试。Agent 在线不代表所选 SIM 可用。")
             return
         }
-        if let selectedID, !slots.contains(where: { $0.id == selectedID }) {
-            fail(.simRoster, detail: "云端尚未确认所选 SIM；请刷新卡槽并重新选择，不能自动改用其他卡。")
+        let selection = SIMAccountSelection.resolve(savedID: selectedID, slots: slots)
+        if selection == .requiresSelection {
+            fail(.simRoster, detail: "已取得最新云端卡槽，但之前选择的通话卡不在列表中或标识重复；请在拨号页重新选择通话卡。不会自动改用其他卡。")
             return
         }
-        update(.simRoster, state: .passed, detail: "云端已确认 \(slots.count) 张 SIM；\(selectedID == nil ? "未指定卡，使用默认策略" : "所选卡匹配")。此项不代表真实拨号或短信已成功。")
+        update(.simRoster, state: .passed, detail: "云端已确认 \(slots.count) 张 SIM；\(selectedID == nil ? "未保存指定卡，使用列表默认卡" : "所选卡匹配")。此项不代表真实拨号或短信已成功。")
     }
 
     var allPassed: Bool {
@@ -1362,6 +1363,7 @@ final class VoIPPushController: NSObject {
     /// 只验证控制面，不发起电话或短信：本机凭据 → Relay 身份 → 注册鉴权 → Agent 心跳。
     func runCloudSelfTest(
         selectedSIM: @MainActor (String) -> String? = { _ in nil },
+        onStatus: @MainActor (CloudAgentStatus) -> Void = { _ in },
         onUpdate: @MainActor @escaping (CloudSelfTestReport) -> Void = { _ in }
     ) async -> CloudSelfTestReport {
         var report = CloudSelfTestReport.initial
@@ -1445,6 +1447,8 @@ final class VoIPPushController: NSObject {
             onUpdate(report)
             return report
         }
+        guard !Task.isCancelled else { return report }
+        onStatus(status)
         guard !status.agents.isEmpty else {
             report.fail(.agentDirectory,
                 detail: "Relay 没有 Android Agent 记录：Android 未完成云端注册或从未发送心跳")
@@ -2026,17 +2030,9 @@ extension VoIPPushController: @preconcurrency PKPushRegistryDelegate {
             "app_state": String(UIApplication.shared.applicationState.rawValue)])
         guard let call, controller.currentSystemCallUUID == call.uuid else { return }
         WatchCallCoordinator.shared.publishIncoming(call)
-        if call.callerName == nil, let number = call.number {
-            Task {
-                let resolvedName = await Task.detached(priority: .userInitiated) {
-                    try? ContactFetcher().displayName(for: number)
-                }.value
-                // Contact lookup can complete after this call has already ended.
-                guard controller.currentSystemCallUUID == call.uuid else { return }
-                if let resolvedName, resolvedName != number {
-                    WatchCallCoordinator.shared.publishIncoming(call, callerName: resolvedName)
-                }
-            }
-        }
+        PushDiagnostics.record("已提交 Watch 来电镜像", fields: [
+            "call_uuid": call.uuid.uuidString, "phone_report_state": controller.incomingSystemReportState])
+        // CallKitController resolves names after its mandatory system report and
+        // enriches both iPhone and Watch using the same still-current identity.
     }
 }

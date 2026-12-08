@@ -563,7 +563,7 @@ private final class SMSConversationCell: UICollectionViewCell, UIEditMenuInterac
         dateLabel.text = date
         dateLabel.isHidden = !item.showsTimestamp
         var details: [String] = []
-        details.append(item.message.simDeliveryLabel)
+        details.append(SMSConversationPresentation.deliveryLabel(item.message, english: L10n.effectiveLanguage == .en))
         if outgoing && item.showsTail { details.append(L10n.t("已发送")) }
         detailLabel.text = details.joined(separator: " · ")
         detailLabel.isHidden = details.isEmpty

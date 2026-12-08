@@ -582,7 +582,7 @@ private struct DialPadCurrentAgentCard: View {
     let showAll: () -> Void
 
     private var selectedSlot: AndroidSIMSlot? {
-        simSlots.first { $0.id == selectedSIMSlotID } ?? simSlots.first
+        simSlots.first { $0.id == selectedSIMSlotID }
     }
 
     var body: some View {
@@ -632,8 +632,15 @@ private struct DialPadCurrentAgentCard: View {
                     .foregroundStyle(.secondary)
             }
 
-            if simSlots.count > 1 {
+            // Keep explicit reselection available after a SIM/account change,
+            // including a single-card device with a stale saved selection.
+            if !simSlots.isEmpty {
                 Divider().overlay(Color.primary.opacity(0.08))
+                if selectedSlot == nil {
+                    Text("原通话卡已变更，请重新选择下面的通话卡。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 CompactSIMPicker(slots: simSlots, selectedID: selectedSIMSlotID, select: selectSIMSlot) {
                     HStack(spacing: 6) {
                         Image(systemName: "simcard.2")
@@ -842,8 +849,8 @@ struct RecentsView: View {
         NavigationStack {
             List {
                 Picker("通话记录筛选", selection: $missedOnly) {
-                    Text("全部").tag(false)
-                    Text("未接来电").tag(true)
+                    Text(L10n.t("全部")).tag(false)
+                    Text(L10n.t("未接来电")).tag(true)
                 }
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
@@ -887,8 +894,8 @@ struct RecentsView: View {
                                     .compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 HStack(spacing: 6) {
-                                    Text([group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出",
-                                          "\(group.records.count) 次通话"].joined(separator: " · "))
+                                    Text([L10n.t(group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出"),
+                                          String(format: L10n.t("%d 次通话"), group.records.count)].joined(separator: " · "))
                                         .foregroundStyle(.secondary)
                                     if group.records.contains(where: { model.unseenMissedCallIDs.contains($0.id) }) {
                                         Text("未查看").foregroundStyle(.red)
@@ -921,7 +928,7 @@ struct RecentsView: View {
             .environment(\.defaultMinListRowHeight, PhoneListMetrics.rowHeight)
             .background(PhoneBackdrop())
             .navigationTitle(L10n.t("最近通话"))
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索号码")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.t("搜索号码"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { model.markMissedCallsSeen() } label: {
@@ -1323,7 +1330,7 @@ struct MessagesView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if let latest = previewMessage {
-                        Text(latest.simDeliveryLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Text(SMSConversationPresentation.deliveryLabel(latest, english: L10n.effectiveLanguage == .en)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

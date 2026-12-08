@@ -2,5 +2,14 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=$(mktemp -d /tmp/airsim-ios-update-tests.XXXXXX)
-xcrun swiftc "$ROOT/AirSIM/AppReleasePolicy.swift" "$ROOT/AirSIM/AppUpdateController.swift" "$ROOT/UpdatePolicySmoke/main.swift" -o "$OUT/tests"
+trap 'rm -rf "$OUT"' EXIT
+python3 - "$ROOT" "$OUT" <<'PY'
+from pathlib import Path
+import sys
+root, out = map(Path, sys.argv[1:])
+source = (root/'AirSIM/AppUpdateView.swift').read_text()
+channel = source[source.index('enum AppUpdateChannel {'):source.index('struct AppUpdateSheet:')]
+(out/'AppUpdateChannel.swift').write_text('import Foundation\n' + channel)
+PY
+xcrun swiftc "$ROOT/AirSIM/AppReleasePolicy.swift" "$OUT/AppUpdateChannel.swift" "$ROOT/AirSIM/AppUpdateController.swift" "$ROOT/UpdatePolicySmoke/main.swift" -o "$OUT/tests"
 "$OUT/tests"

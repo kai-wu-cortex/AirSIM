@@ -367,4 +367,20 @@ do {
     check(tracker.terminal(uuid: uuid) == nil, "Terminal clears accepted memory")
     check(!tracker.applying(to: payload(.connecting, id: secondUUID)).answeredOnPhone, "Next call remains independent")
 }
+// Rejection before answer must be remembered, including late delivery and ID reuse.
+do {
+    var tracker = WatchPhoneAnswerTracker()
+    let uuid = UUID(), next = UUID()
+    let call = WatchCallPayload(callID: "reuse", callUUID: uuid, phase: .incoming,
+        number: nil, callerName: nil, updatedAt: Date())
+    _ = tracker.applying(to: call)
+    check(tracker.terminal(uuid: uuid) == nil, "Generic reset does not end an unanswered/Watch-owned call")
+    let end = tracker.terminal(uuid: uuid, includingUnanswered: true)!
+    check(end.callUUID == uuid && end.phase == .ended, "Explicit phone hangup stops an unanswered Watch")
+    _ = tracker.applying(to: end)
+    check(tracker.applying(to: call).phase == .ended, "Delayed incoming cannot resurrect ended UUID")
+    let replacement = WatchCallPayload(callID: "reuse", callUUID: next, phase: .incoming,
+        number: nil, callerName: nil, updatedAt: Date())
+    check(tracker.applying(to: replacement).phase == .incoming, "Backend ID reuse is a new call")
+}
 print("Watch reliability checks passed: \(assertionCount) assertions")

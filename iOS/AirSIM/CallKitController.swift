@@ -43,6 +43,15 @@ private struct SystemCallHistorySession {
     var cloudGeneration: UInt64?
     var isVirtual = false
 
+    /// Capture the chosen device before preflight/network work can fail. This
+    /// records an attempted route, never infers one from a later UI selection.
+    mutating func bindOutgoingTarget(agentID source: String, slotIndex index: Int?) {
+        guard direction == "outgoing", !source.isEmpty,
+              agentID == nil || agentID == source else { return }
+        agentID = source
+        if let index, index >= 0 { slotIndex = index }
+    }
+
     mutating func observe(_ record: CallRecord, agentID source: String?) {
         if let agentID, let source, agentID != source { return }
         agentID = source ?? agentID
@@ -50,7 +59,7 @@ private struct SystemCallHistorySession {
         androidID = record.androidID ?? androidID
         number = record.number ?? number
         startedAt = min(startedAt, record.startedAt)
-        slotIndex = record.slotIndex ?? slotIndex
+        slotIndex = record.physicalSIMSlotIndex ?? slotIndex
         slotID = record.slotID ?? slotID
         // Accept confirmed state/evidence only, never the system's answer tap.
         if connectedAt == nil {
@@ -205,6 +214,11 @@ final class CallKitController: NSObject {
     private var incomingReportCompletions: [(Error?) -> Void] = []
     private var incomingSystemReporter: RequiredSystemReporter?
     private let incomingCallReporter: RequiredSystemReporter?
+    private let callerNameResolver: ((String) async -> String?)?
+    private let callerDetailsReporter: ((UUID, CXCallUpdate) -> Void)?
+    private var callerNameTask: Task<Void, Never>?
+    private var incomingCallerName: String?
+    private var reportedCallerName: String?
     private let historyStore: LocalHistoryStore?
     private var historySession: SystemCallHistorySession?
     private var incomingDeduplicator = IncomingCallDeduplicator()
@@ -217,8 +231,22 @@ final class CallKitController: NSObject {
     /// Synthetic report callbacks in unit tests must not race the simulator's
     /// unrelated provider reset. Production always observes the real provider.
     init(observesSystemCallbacks: Bool, incomingCallReporter: RequiredSystemReporter? = nil,
-         historyStore: LocalHistoryStore? = nil) {
+         historyStore: LocalHistoryStore? = nil,
+         callerNameResolver: ((String) async -> String?)? = nil,
+         callerDetailsReporter: ((UUID, CXCallUpdate) -> Void)? = nil) {
         self.incomingCallReporter = incomingCallReporter
+        self.callerDetailsReporter = callerDetailsReporter
+        if let callerNameResolver {
+            self.callerNameResolver = callerNameResolver
+        } else if observesSystemCallbacks {
+            self.callerNameResolver = { number in
+                await Task.detached(priority: .userInitiated) {
+                    try? ContactFetcher().displayName(for: number)
+                }.value
+            }
+        } else {
+            self.callerNameResolver = nil
+        }
         self.historyStore = historyStore ?? (observesSystemCallbacks ? LocalHistoryStore() : nil)
         let configuration = CXProviderConfiguration()
         configuration.maximumCallGroups = 1
@@ -262,6 +290,15 @@ final class CallKitController: NSObject {
 
     /// 只公开不可变身份，生命周期状态由 CallLifecycleStore 统一管理。
     var currentSystemCallUUID: UUID? { currentUUID }
+
+    /// Diagnostic evidence only: an allocated UUID is not a successful report.
+    var incomingSystemReportState: String {
+        if systemCallReported { return "reported" }
+        if let error = incomingReportError {
+            return CallKitIncomingReportPolicy.filterReason(for: error) == nil ? "failed" : "filtered"
+        }
+        return incomingReportRequested ? "pending" : "not_requested"
+    }
 
     var suppressesInAppIncomingRingtone: Bool {
         incomingReportRequested && !incomingReportFailed
@@ -307,6 +344,11 @@ final class CallKitController: NSObject {
         guard currentUUID == uuid else { return }
         currentAgentID = agentID
         synchronize(call: call, previous: nil, callerName: nil)
+    }
+
+    func bindOutgoingHistory(systemUUID: UUID, agentID: String, slotIndex: Int? = nil) {
+        guard currentUUID == systemUUID, historySession?.uuid == systemUUID else { return }
+        historySession?.bindOutgoingTarget(agentID: agentID, slotIndex: slotIndex)
     }
 
     /// A cloud call UUID can differ from the original CXStartCallAction UUID.
@@ -389,6 +431,7 @@ final class CallKitController: NSObject {
             currentNumber = call.number ?? currentNumber
             bindCloudHistory(call, systemUUID: currentUUID!)
             if systemCallReported {
+                updateIncomingCallerName(call.callerName, uuid: currentUUID!, number: currentNumber)
                 handler?.callKitDidReceiveIncoming(call)
                 completion(nil)
                 return
@@ -482,8 +525,11 @@ final class CallKitController: NSObject {
             // Never send an end for that identity, even if CallKit accepts the report.
             // A colliding UUID from another device must neither replace the
             // caller details nor end the existing system call.
+            if !conflictingAgent {
+                updateIncomingCallerName(call.callerName, uuid: currentUUID!, number: call.number)
+            }
             report(currentUUID!, update(number: conflictingAgent ? currentNumber : call.number,
-                callerName: conflictingAgent ? nil : call.callerName,
+                callerName: incomingCallerName ?? (conflictingAgent ? nil : call.callerName),
                 genericHandle: call.isVirtual), completion)
             return
         }
@@ -652,19 +698,31 @@ final class CallKitController: NSObject {
 
         if ["incoming", "waiting"].contains(call.state) {
             reportIncomingIfNeeded(number: call.number, callerName: callerName, source: "模块状态")
+        } else if let uuid = currentUUID {
+            updateIncomingCallerName(callerName, uuid: uuid, number: call.number)
         }
         currentState = call.state
     }
 
     private func reportIncomingIfNeeded(number: String?, callerName: String?, source: String,
                                         genericHandle: Bool = false) {
-        guard !incomingReportRequested, !systemCallReported, let uuid = currentUUID else { return }
+        guard let uuid = currentUUID else { return }
+        if !genericHandle {
+            // A warm launch can use the already loaded address book immediately.
+            // Never perform Contacts I/O before the mandatory PushKit report.
+            let cachedName = number.flatMap { (handler as? AppModel)?.contacts.contact(for: $0)?.name }
+            updateIncomingCallerName(cachedName ?? callerName, uuid: uuid, number: number)
+        }
+        guard !incomingReportRequested, !systemCallReported else { return }
         incomingReportRequested = true
         debugLog("请求系统来电界面；来源=\(source)")
+        PushDiagnostics.record("CallKit 请求系统来电", fields: ["call_uuid": uuid.uuidString, "source": source])
         let report: RequiredSystemReporter = incomingSystemReporter ?? incomingCallReporter ?? { [provider] uuid, update, done in
             provider.reportNewIncomingCall(with: uuid, update: update, completion: done)
         }
-        report(uuid, update(number: number, callerName: callerName, genericHandle: genericHandle)) { [weak self] error in
+        let initialName = genericHandle ? callerName : (incomingCallerName ?? callerName)
+        reportedCallerName = initialName
+        report(uuid, update(number: number, callerName: initialName, genericHandle: genericHandle)) { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.currentUUID == uuid, !self.systemCallReported,
@@ -672,7 +730,8 @@ final class CallKitController: NSObject {
                 if let error {
                     self.incomingReportError = error
                     if let reason = CallKitIncomingReportPolicy.filterReason(for: error) {
-                        PushDiagnostics.record("CallKit 来电已被系统静默过滤", fields: ["reason": reason])
+                        PushDiagnostics.record("CallKit 来电已被系统静默过滤", fields: [
+                            "reason": reason, "call_uuid": uuid.uuidString])
                         self.debugLog("系统已过滤来电；原因=\(reason)")
                         // Keep incomingReportRequested=true and failed=false:
                         // fallback notifications/tones must remain suppressed.
@@ -680,7 +739,8 @@ final class CallKitController: NSObject {
                         self.finishIncomingReport(error)
                         return
                     }
-                    PushDiagnostics.record("CallKit 系统来电上报失败", error: error)
+                    PushDiagnostics.record("CallKit 系统来电上报失败", error: error,
+                                           fields: ["call_uuid": uuid.uuidString])
                     let diagnosticError = error as NSError
                     self.debugLog(
                         "系统来电上报失败；domain=\(diagnosticError.domain) code=\(diagnosticError.code) "
@@ -696,12 +756,48 @@ final class CallKitController: NSObject {
                     self.handler?.callKitDidFail("系统来电界面启动失败：\(error.localizedDescription)")
                     self.finishIncomingReport(error)
                 } else {
-                    PushDiagnostics.record("CallKit 系统来电上报成功")
+                    PushDiagnostics.record("CallKit 系统来电上报成功", fields: ["call_uuid": uuid.uuidString])
                     self.debugLog("系统来电上报成功")
                     self.systemCallReported = true
+                    self.publishIncomingCallerNameIfNeeded()
                     self.finishIncomingReport(nil)
                 }
             }
+        }
+        guard !genericHandle, let number, !ContactStore.normalized(number).isEmpty,
+              let resolver = callerNameResolver else { return }
+        callerNameTask = Task { [weak self] in
+            let name = await resolver(number)
+            guard !Task.isCancelled else { return }
+            self?.updateIncomingCallerName(name, uuid: uuid, number: number)
+        }
+    }
+
+    /// A late name lookup only enriches the same incoming call; it cannot report
+    /// another call, change its route, or resurrect a filtered/ended call.
+    func updateIncomingCallerName(_ name: String?, uuid: UUID, number: String?) {
+        guard currentUUID == uuid, currentDirection == "incoming",
+              currentIncomingPush?.isVirtual != true,
+              ContactStore.normalized(number ?? "") == ContactStore.normalized(currentNumber ?? ""),
+              let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              let number, !ContactStore.normalized(number).isEmpty,
+              name != "未知号码", name != CallerNumber.display(number),
+              CallerNumber.display(name).contains(where: { $0.isLetter })
+                || ContactStore.normalized(name) != ContactStore.normalized(number) else { return }
+        incomingCallerName = name
+        publishIncomingCallerNameIfNeeded()
+    }
+
+    private func publishIncomingCallerNameIfNeeded() {
+        guard systemCallReported, incomingReportError == nil,
+              let uuid = currentUUID, let name = incomingCallerName,
+              name != reportedCallerName else { return }
+        let details = update(number: currentNumber, callerName: name, genericHandle: false)
+        if let callerDetailsReporter { callerDetailsReporter(uuid, details) }
+        else { provider.reportCall(with: uuid, updated: details) }
+        reportedCallerName = name
+        if let call = currentIncomingPush, ["incoming", "waiting"].contains(currentState ?? "") {
+            WatchCallCoordinator.shared.publishIncoming(call, callerName: name)
         }
     }
 
@@ -812,6 +908,10 @@ final class CallKitController: NSObject {
     }
 
     private func resetCurrentCall(endPhoneAnswer: Bool = true) {
+        callerNameTask?.cancel()
+        callerNameTask = nil
+        incomingCallerName = nil
+        reportedCallerName = nil
         if endPhoneAnswer, let uuid = currentUUID { WatchCallCoordinator.shared.endPhoneAnswer(uuid: uuid) }
         if !incomingReportCompletions.isEmpty {
             finishIncomingReport(CallKitBridgeError.staleSystemCall)
@@ -834,6 +934,24 @@ final class CallKitController: NSObject {
         outgoingStartInFlight = false
         appAnswerRequestUUID = nil
         acceptedAnswerUUID = nil
+    }
+
+    func handleProviderReset() async {
+        let resetUUID = currentUUID
+        PushDiagnostics.record("CallKit 系统服务重置", fields: [
+            "call_uuid": resetUUID?.uuidString ?? "none", "report_state": incomingSystemReportState])
+        audioSessionIsActive = false
+        persistCurrentHistory(reason: .failed)
+        await handler?.callKitProviderDidReset()
+        // The handler can suspend. A PushKit call arriving during that await
+        // must not lose its new UUID, pending report or caller-name lookup.
+        guard currentUUID == resetUUID else {
+            PushDiagnostics.record("CallKit 重置收尾保留新通话", fields: [
+                "reset_uuid": resetUUID?.uuidString ?? "none",
+                "call_uuid": currentUUID?.uuidString ?? "none"])
+            return
+        }
+        resetCurrentCall()
     }
 
     private func fail(_ action: CXAction, error: Error) {
@@ -930,6 +1048,20 @@ final class CallKitController: NSObject {
             // may have ended it and started another while the request was pending.
             guard currentUUID == action.callUUID else { return }
             if let backendError {
+                // Capture now: finishCurrentCall resets the current session.
+                let reason: String
+                if backendError is SIMAccountSelection.SelectionError { reason = "sim_selection_unconfirmed" }
+                else if let routing = backendError as? DeviceCallRoutingError { reason = "routing_\(routing)" }
+                else if let recent = backendError as? RecentCallDialError { reason = "recent_\(recent)" }
+                else { reason = "backend_error" }
+                let fields = ["call_uuid": action.callUUID.uuidString.lowercased(), "reason": reason,
+                    "error_type": String(reflecting: type(of: backendError)),
+                    "error_domain": (backendError as NSError).domain,
+                    "error_code": String((backendError as NSError).code),
+                    "source_recorded": String(historySession?.agentID != nil),
+                    "slot_recorded": String(historySession?.slotIndex != nil)]
+                Task { await AgentVerboseTraceRecorder.shared.recordEvent(source: "IOS",
+                    category: "callkit", phase: "outgoing_failed", title: "呼出失败", fields: fields) }
                 finishCurrentCall(previous: nil, reason: .failed)
                 handler.callKitDidFail(backendError.localizedDescription)
                 return
@@ -956,6 +1088,7 @@ final class CallKitController: NSObject {
         // is cleanup, not a new user hangup whose missing transport needs an alert.
         let systemCallWasCurrent = currentUUID == action.callUUID
         guard systemCallWasCurrent else { action.fulfill(); return }
+        WatchCallCoordinator.shared.endPhoneCall(uuid: action.callUUID)
         endActionFulfilled = true
         action.fulfill()
         var backendError: Error?
@@ -991,11 +1124,7 @@ final class CallKitController: NSObject {
 extension CallKitController: CXProviderDelegate {
     nonisolated func providerDidReset(_ provider: CXProvider) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.audioSessionIsActive = false
-            self.persistCurrentHistory(reason: .failed)
-            await self.handler?.callKitProviderDidReset()
-            self.resetCurrentCall()
+            await self?.handleProviderReset()
         }
     }
 

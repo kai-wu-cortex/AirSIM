@@ -456,9 +456,9 @@ struct AirSIMAPI: Sendable {
         }()
         let uploadBytes: Int = {
             guard let uploadFileURL,
-                  let attributes = try? FileManager.default.attributesOfItem(atPath: uploadFileURL.path),
-                  let size = attributes[.size] as? NSNumber else { return 0 }
-            return size.intValue
+                  let values = try? uploadFileURL.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize else { return 0 }
+            return size
         }()
         let trace = recordVerboseTrace
             ? await AgentVerboseTraceRecorder.shared.begin(

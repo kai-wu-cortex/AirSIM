@@ -17,8 +17,9 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
     private final Map<String, JmDNS> publishers = new HashMap<>();
     private final Map<String, Long> retries = new HashMap<>();
     private boolean closed;
+    private final DiscoveryMulticastLease multicast = new DiscoveryMulticastLease();
 
-    synchronized void sync(int port, PairingSession session, boolean e2e) {
+    synchronized void sync(android.content.Context context, int port, PairingSession session, boolean e2e) {
         if (closed || System.currentTimeMillis() >= session.expiresAtMillis()) return;
         List<String> hosts = new ArrayList<>();
         try {
@@ -38,6 +39,8 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
             BridgeLog.error("pairing_interface_discovery_failed", error);
             return;
         }
+        if (hosts.isEmpty()) multicast.close();
+        else multicast.acquire(context);
         for (String old : new ArrayList<>(publishers.keySet())) {
             if (!hosts.contains(old)) closeOne(publishers.remove(old));
         }
@@ -78,6 +81,6 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
         for (JmDNS value : publishers.values()) closeOne(value);
         publishers.clear();
         retries.clear();
+        multicast.close();
     }
 }
-

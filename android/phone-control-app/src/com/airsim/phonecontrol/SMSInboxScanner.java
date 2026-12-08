@@ -34,7 +34,14 @@ final class SMSInboxScanner {
                 != PackageManager.PERMISSION_GRANTED) return;
         long now = System.currentTimeMillis();
         if (now - lastScanTime < INTERVAL_MS) return;
-        lastScanTime = now;
+        scanAfterNotification(context);
+    }
+
+    /** Notification retries bypass the polling interval, but never bypass READ_SMS consent. */
+    static synchronized void scanAfterNotification(Context context) {
+        if (context.checkSelfPermission(Manifest.permission.READ_SMS)
+                != PackageManager.PERMISSION_GRANTED) return;
+        lastScanTime = System.currentTimeMillis();
         try {
             scan(context.getApplicationContext());
         } catch (Exception error) {
@@ -81,7 +88,7 @@ final class SMSInboxScanner {
                     long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
                     if (timestamp <= 0) timestamp = System.currentTimeMillis();
                     if (!content.isEmpty() && catchUp.shouldForward(receivedAt, sentAt)) {
-                        queueIncoming(context, sender, content, timestamp, row.optInt("sub_id", -1));
+                        queueIncoming(context, sender, content, timestamp, receivedAt, row.optInt("sub_id", -1));
                         recent++;
                     }
                     progress.processed(rowID);
@@ -120,7 +127,7 @@ final class SMSInboxScanner {
                         long sentAt = cursor.getLong(4);
                         long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
                         if (timestamp <= 0) timestamp = System.currentTimeMillis();
-                        queueIncoming(context, sender, content, timestamp, cursor.getInt(5));
+                        queueIncoming(context, sender, content, timestamp, receivedAt, cursor.getInt(5));
                         recent++;
                     }
                     progress.processed(rowID);
@@ -158,7 +165,7 @@ final class SMSInboxScanner {
                     long sentAt = cursor.getLong(4);
                     long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
                     if (timestamp <= 0) timestamp = System.currentTimeMillis();
-                    queueIncoming(context, sender, content, timestamp, cursor.getInt(5));
+                    queueIncoming(context, sender, content, timestamp, receivedAt, cursor.getInt(5));
                 }
                 progress.processed(rowID);
                 persist(preferences, progress);
@@ -171,12 +178,13 @@ final class SMSInboxScanner {
 
     private static void queueIncoming(
             Context context, String sender, String content, long timestamp,
-            int subscriptionID) throws Exception {
+            long receivedAt, int subscriptionID) throws Exception {
         String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context), sender, content, timestamp);
         JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
                 deliveryID, sender == null ? "" : sender, content,
                 Instant.ofEpochMilli(timestamp).toString(), simSlot(context, subscriptionID)));
         if (RuntimeMode.isStandalone(context)) {
+            event.put("sms_source", "native").put("sms_received_at", receivedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());
         } else {
             new StandaloneSMSStore(context).add(event, true);

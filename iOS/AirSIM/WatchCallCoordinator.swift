@@ -11,6 +11,7 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     private var session: WCSession?
     private(set) var lastPayload: WatchCallPayload?
     private var phoneAnswers = WatchPhoneAnswerTracker()
+    private var pendingTerminals: [UUID: WatchCallPayload] = [:]
     private var lastCloudMediaAllowed: Bool?
     private var pendingWatchDialID: UUID?
     private var cancelledWatchDialIDs = Set<UUID>()
@@ -192,22 +193,39 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
         if let terminal = phoneAnswers.terminal(uuid: uuid) { publish(terminal) }
     }
 
+    /// Stop only this call's Watch presentation immediately on a local end.
+    /// Backend confirmation remains owned by the existing call router.
+    @MainActor
+    func endPhoneCall(uuid: UUID) {
+        if let terminal = phoneAnswers.terminal(uuid: uuid, includingUnanswered: true) { publish(terminal) }
+    }
+
     @MainActor
     private func send(_ payload: WatchCallPayload) {
+        if payload.phase == .ended, let uuid = payload.callUUID {
+            pendingTerminals[uuid] = payload
+            if pendingTerminals.count > 32, let oldest = pendingTerminals.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
+                pendingTerminals.removeValue(forKey: oldest)
+            }
+        }
         guard let session, session.activationState == .activated else { return }
         var dictionary = payload.dictionary
         dictionary["cloud_media_allowed"] = CloudModePreference.isEnabled()
-        try? session.updateApplicationContext(dictionary)
+        var context = (lastPayload ?? payload).dictionary
+        context["cloud_media_allowed"] = CloudModePreference.isEnabled()
+        try? session.updateApplicationContext(context)
         if session.isReachable {
             session.sendMessage(dictionary, replyHandler: nil, errorHandler: nil)
         }
         // 状态转移用后台队列保证手表 App 暂未运行时仍能在下次唤醒后收敛；
         // 实时接听/拒接不使用队列，避免延迟动作误操作下一通电话。
         session.transferUserInfo(dictionary)
+        if let uuid = payload.callUUID { pendingTerminals.removeValue(forKey: uuid) }
     }
 
     @MainActor
     private func resendLastPayload() {
+        for payload in Array(pendingTerminals.values) { send(payload) }
         guard let lastPayload else { return }
         send(lastPayload)
     }

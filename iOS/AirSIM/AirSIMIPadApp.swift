@@ -1,4 +1,6 @@
 import SwiftUI
+import AppIntents
+import ActivityKit
 
 /// AirSIM iPhone/iPad 入口：三星 VoWLAN 与独立云端 Relay。
 @main
@@ -35,6 +37,15 @@ struct AirSIMIPadApp: App {
         }
     }
 
+    @MainActor
+    static func setIslandVisible(_ enabled: Bool) async throws {
+        if enabled && !ActivityAuthorizationInfo().areActivitiesEnabled {
+            throw IslandShortcutError.activitiesDisabled
+        }
+        let model = Self.productionModel
+        await model.setLiveActivityFromShortcut(enabled)
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -66,5 +77,43 @@ struct AirSIMIPadApp: App {
                 break
             }
         }
+    }
+}
+
+private enum IslandShortcutError: LocalizedError {
+    case activitiesDisabled
+    var errorDescription: String? {
+        "系统未允许 AirSIM 的实时活动，请在系统设置中开启实时活动后重试。"
+    }
+}
+
+struct EnableAirSIMIslandIntent: AppIntent {
+    static var title: LocalizedStringResource = "开启灵动岛"
+    static var description = IntentDescription("打开 AirSIM 并开启灵动岛与锁屏实时活动，与设置中的显示灵动岛开关同步。")
+    static var openAppWhenRun: Bool = true
+    @MainActor func perform() async throws -> some IntentResult {
+        try await AirSIMIPadApp.setIslandVisible(true)
+        return .result()
+    }
+}
+
+struct DisableAirSIMIslandIntent: AppIntent {
+    static var title: LocalizedStringResource = "关闭灵动岛"
+    static var description = IntentDescription("打开 AirSIM 并关闭灵动岛与锁屏实时活动，不断开设备或结束通话。")
+    static var openAppWhenRun: Bool = true
+    @MainActor func perform() async throws -> some IntentResult {
+        try await AirSIMIPadApp.setIslandVisible(false)
+        return .result()
+    }
+}
+
+struct AirSIMAppShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: EnableAirSIMIslandIntent(),
+            phrases: ["开启 \(.applicationName) 灵动岛"],
+            shortTitle: "开启灵动岛", systemImageName: "platter.filled.top.iphone")
+        AppShortcut(intent: DisableAirSIMIslandIntent(),
+            phrases: ["关闭 \(.applicationName) 灵动岛"],
+            shortTitle: "关闭灵动岛", systemImageName: "xmark.circle")
     }
 }

@@ -176,6 +176,14 @@ final class StandaloneCloudMediaManager implements Closeable {
         if (descriptor != null) {
             String phase = phase(state);
             if (!phase.isEmpty()) {
+                // Carrier state must not wait behind slow HTTP or the PCM handshake.
+                // Recheck the live owned Telecom call; a queued event alone is not proof.
+                if ("active".equals(phase)) {
+                    CloudSession session;
+                    synchronized (lock) { session = active; }
+                    if (session != null && session.descriptor == descriptor)
+                        session.publishCarrierActive(session.webSocket, false);
+                }
                 JSONObject lifecycle = identity(registration).put("event", "call_state")
                         .put("call_id", descriptor.callID).put("call_uuid", descriptor.callUUID)
                         .put("generation", descriptor.generation).put("phase", phase)
@@ -307,6 +315,7 @@ final class StandaloneCloudMediaManager implements Closeable {
         volatile String mediaProtocol = "";
         volatile boolean mediaStarted;
         volatile boolean earlyMediaAccepted;
+        private StandaloneWebSocket carrierActiveOwner;
         private volatile CloudPCMAudioQueue.Policy audioBufferPolicy = CloudPCMAudioQueue.Policy.automatic();
         private boolean audioBufferPolicyReceived;
         final long earlyMediaDeadline = System.nanoTime() + 120_000_000_000L;
@@ -439,10 +448,11 @@ final class StandaloneCloudMediaManager implements Closeable {
                             || state < 0 || state == android.telecom.Call.STATE_DISCONNECTING
                             || state == android.telecom.Call.STATE_DISCONNECTED) continue;
                     owner.writeText(status("answer_ok", ""));
-                    if (!mediaStarted) {
-                        mediaStarted = true;
-                        sessions.execute(() -> runPCM(owner));
-                    }
+                    boolean startMedia = !mediaStarted;
+                    mediaStarted = true;
+                    // Replays restore the carrier fact even when PCM is still blocked.
+                    publishCarrierActive(owner, true);
+                    if (startMedia) sessions.execute(() -> runPCM(owner));
                 } else {
                     owner.writeText(status("reject".equals(action) ? "rejected" : "ended", ""));
                     running = false;
@@ -462,6 +472,21 @@ final class StandaloneCloudMediaManager implements Closeable {
             return state == android.telecom.Call.STATE_ACTIVE || state == android.telecom.Call.STATE_HOLDING;
         }
 
+        private synchronized void publishCarrierActive(StandaloneWebSocket owner, boolean replay) {
+            if (owner == null || !running || webSocket != owner || !mediaStarted
+                    || !relayGeneration.isCurrent() || !duplexEligible()
+                    || (!replay && carrierActiveOwner == owner)) return;
+            try {
+                owner.writeText(status("active", ""));
+                carrierActiveOwner = owner;
+                BridgeLog.info("standalone_cloud_carrier_active call_uuid="
+                        + DebugRedactor.safeIdentifier(descriptor.callUUID) + " replay=" + replay);
+            } catch (Exception error) {
+                // The HTTP lifecycle path still runs. A new socket/answer retries the fact.
+                BridgeLog.error("standalone_cloud_carrier_state_failed", error);
+            }
+        }
+
         private void runPCM(StandaloneWebSocket owner) {
             long startupDeadline = 0; // Retry budget begins when duplex is actually needed.
             Socket connection = null;
@@ -471,6 +496,9 @@ final class StandaloneCloudMediaManager implements Closeable {
                 while (running && webSocket == owner && mediaStarted && relayGeneration.isCurrent()) {
                     bindOutgoing(descriptor);
                     boolean duplex = duplexEligible();
+                    // Also recover if a Telecom event was dropped; do this before any
+                    // potentially blocking audio connection/read operation.
+                    publishCarrierActive(owner, false);
                     boolean early = !duplex && !earlyFailed && earlyEligible();
                     // Revoke the old media before opening a new direction. This
                     // loop also observes Telecom independently of slow Relay POSTs.
@@ -507,9 +535,10 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     closeSocket(next); continue;
                                 }
                                 pcm = next;
-                                // Capability ACK precedes the first binary frame.
-                                // No ACTIVE is inferred from a successful audio handshake.
-                                owner.writeText(status(rxOnly ? "early_media_ready_v1" : "active", ""));
+                                // Early-media capability still requires READY. Carrier ACTIVE
+                                // is reported separately from the audio handshake above.
+                                if (rxOnly) owner.writeText(status("early_media_ready_v1", ""));
+                                else publishCarrierActive(owner, false);
                                 boolean[] first = {true};
                                 mediaPump = new CloudPCMMediaPump(next.getInputStream(), output, frame -> {
                                     if (!running || pcm != next || webSocket != owner

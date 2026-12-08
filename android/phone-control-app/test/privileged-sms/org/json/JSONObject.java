@@ -9,6 +9,7 @@ public class JSONObject {
     public JSONObject put(String key, Object value) { values.put(key, value); return this; }
     public JSONObject put(String key, long value) { values.put(key, value); return this; }
     public JSONObject put(String key, int value) { values.put(key, value); return this; }
+    public JSONObject put(String key, boolean value) { values.put(key, value); return this; }
 
     @Override public String toString() {
         StringBuilder text = new StringBuilder("{");

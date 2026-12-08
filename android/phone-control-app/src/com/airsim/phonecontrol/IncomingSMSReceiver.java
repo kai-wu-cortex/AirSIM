@@ -33,6 +33,7 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
 
     @Override public void onReceive(Context context, Intent intent) {
         if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
+        long receivedAt = System.currentTimeMillis();
         PendingResult pending = goAsync();
         Context application = context.getApplicationContext();
         WORKER.execute(() -> {
@@ -55,6 +56,7 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
                         Instant.ofEpochMilli(eventTimestamp).toString(),
                         simSlot(application, intent)));
                 if (RuntimeMode.isStandalone(application)) {
+                    event.put("sms_source", "native").put("sms_received_at", receivedAt);
                     StandaloneAgentGateway.get(application).sendSMSEvent(event.toString());
                 } else {
                     new StandaloneSMSStore(application).add(event, true);

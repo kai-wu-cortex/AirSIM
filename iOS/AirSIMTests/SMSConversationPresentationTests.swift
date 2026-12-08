@@ -47,6 +47,18 @@ final class SMSConversationPresentationTests: XCTestCase {
         return formatter.string(from: date)
     }
 
+    func testDeliveryLabelFollowsPresentationLanguage() {
+        var incoming = message("incoming", at: date())
+        incoming.simSlot = "SIM 2"
+        XCTAssertEqual(SMSConversationPresentation.deliveryLabel(incoming, english: true), "Received on SIM 2")
+        XCTAssertEqual(SMSConversationPresentation.deliveryLabel(incoming, english: false), "接收于 SIM 2")
+        var outgoing = message("outgoing", at: date(), direction: .outgoing)
+        outgoing.simSlot = "SIM 1"
+        XCTAssertEqual(SMSConversationPresentation.deliveryLabel(outgoing, english: true), "Via SIM 1")
+        outgoing.simSlot = nil
+        XCTAssertEqual(SMSConversationPresentation.deliveryLabel(outgoing, english: true), "Via Unknown SIM")
+    }
+
     func testEmptyAndSingleMessageTimeline() {
         XCTAssertEqual(SMSConversationPresentation.timeline([]), [])
         let sms = message("single", at: date())

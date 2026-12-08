@@ -155,6 +155,7 @@ final class ShizukuBridgeManager {
         Shizuku.addRequestPermissionResultListener(permissionResult);
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
+        DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
     }
 
     static ShizukuBridgeManager initialize(Context context) {
@@ -429,6 +430,15 @@ final class ShizukuBridgeManager {
         if (client == null) return -1;
         try { return client.resolveSmsSubscription(key); }
         catch (android.os.RemoteException | RuntimeException error) { return -1; }
+    }
+
+    private DefaultCallAccount.SIMMetadata resolveSIMMetadata(String key) {
+        // Reading card metadata never starts or changes privilege channels.
+        if (rootTransport != null || channel == PrivilegeChannelPreference.Channel.ROOT) return null;
+        PrivilegedBridgeClient client = privilegedClient;
+        if (client == null) return null;
+        try { return client.resolveSIMMetadata(key); }
+        catch (android.os.RemoteException | RuntimeException error) { return null; }
     }
 
     /** Read recent inbox rows as shell (Shizuku); null when unavailable. */

@@ -1,7 +1,7 @@
 import Foundation
 
-struct AppRelease: Decodable {
-    struct Asset: Decodable {
+struct AppRelease: Codable {
+    struct Asset: Codable {
         let name: String
         let browser_download_url: String
         let state: String?
@@ -72,5 +72,36 @@ enum AppReleasePolicy {
     private static func compare(_ a: [Int], _ b: [Int]) -> Int {
         for (left, right) in zip(a, b) where left != right { return left < right ? -1 : 1 }
         return 0
+    }
+}
+
+
+struct AndroidStandaloneRelease: Equatable {
+    let version: String
+    let tag: String
+    let download: URL
+    let page: URL
+    var identity: String { tag }
+}
+
+enum AndroidStandaloneReleasePolicy {
+    static let latestPage = URL(string: "https://github.com/kai-wu-cortex/AirSIM/releases/latest")!
+
+    /// Only accept the APK attached to GitHub's latest stable release. Never
+    /// fall back to AVF, an iOS artifact, or an older release with a similar name.
+    static func select(_ release: AppRelease) -> AndroidStandaloneRelease? {
+        guard !release.draft, !release.prerelease else { return nil }
+        let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+        guard version.range(of: "^[0-9]{1,9}(?:\\.[0-9]{1,9}){2,3}$", options: .regularExpression) != nil else { return nil }
+        let name = "AirSIM-Android-Standalone-\(version).apk"
+        let assets = release.assets.filter { $0.name == name && $0.state == "uploaded" }
+        guard assets.count == 1, let asset = assets.first,
+              let url = URLComponents(string: asset.browser_download_url),
+              url.scheme == "https", url.host == "github.com", url.port == nil,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.percentEncodedPath == "/kai-wu-cortex/AirSIM/releases/download/\(release.tag_name)/\(name)",
+              let download = url.url,
+              let page = URL(string: "https://github.com/kai-wu-cortex/AirSIM/releases/tag/\(release.tag_name)") else { return nil }
+        return .init(version: version, tag: release.tag_name, download: download, page: page)
     }
 }

@@ -154,11 +154,11 @@ final class WiredHTTPTransport: @unchecked Sendable {
 
         let body: WiredHTTPBody
         if let uploadFileURL {
-            let attributes = try FileManager.default.attributesOfItem(atPath: uploadFileURL.path)
-            guard let size = attributes[.size] as? NSNumber else {
+            let values = try uploadFileURL.resourceValues(forKeys: [.fileSizeKey])
+            guard let size = values.fileSize, size >= 0 else {
                 throw WiredHTTPError.unreadableUpload
             }
-            body = .file(uploadFileURL, size.uint64Value)
+            body = .file(uploadFileURL, UInt64(size))
         } else if let data = request.httpBody, !data.isEmpty {
             body = .data(data)
         } else {

@@ -55,4 +55,3 @@ public final class VoWLANListenerPlanTests {
         if (!condition) throw new AssertionError(message);
     }
 }
-

@@ -52,6 +52,7 @@ public final class VoWLANGatewayService extends Service {
     static final DirectGatewayRoutes DIRECT_ROUTES = new DirectGatewayRoutes();
     private volatile NsdManager.RegistrationListener advertisement;
     private final HotspotDiscoveryPublisher hotspotDiscovery = new HotspotDiscoveryPublisher();
+    private final DiscoveryMulticastLease discoveryMulticast = new DiscoveryMulticastLease();
     private final VoWLANAdvertisementEpoch advertisementEpoch = new VoWLANAdvertisementEpoch();
     private volatile long advertisementRetryAt;
     private String activeHotspot = "";
@@ -179,13 +180,12 @@ public final class VoWLANGatewayService extends Service {
                     }
                     if (hotspot != null) ensureStarted(hotspot, avf);
                     else stopPrimaryGateway();
-                    String publishedHost = advertisedLocalHost();
-                    DirectGatewayRoutes.Ports publishedPorts = DIRECT_ROUTES.forHost(publishedHost);
-                    if (publishedPorts != null && !publishedHost.isEmpty()) {
-                        hotspotDiscovery.sync(publishedHost, publishedPorts, AndroidAgentIdentity.agentID(this),
-                                AndroidAgentIdentity.deviceName(), android.os.Build.MANUFACTURER,
-                                android.os.Build.MODEL, RuntimeMode.isStandalone(this) ? "standalone" : "avf");
-                    } else hotspotDiscovery.close();
+                    Map<String, DirectGatewayRoutes.Ports> discoveryRoutes = localDiscoveryRoutes();
+                    if (discoveryRoutes.isEmpty()) discoveryMulticast.close();
+                    else discoveryMulticast.acquire(this);
+                    hotspotDiscovery.sync(discoveryRoutes, AndroidAgentIdentity.agentID(this),
+                            AndroidAgentIdentity.deviceName(), android.os.Build.MANUFACTURER,
+                            android.os.Build.MODEL, RuntimeMode.isStandalone(this) ? "standalone" : "avf");
                     update(hotspot != null ? "VoWLAN 就绪 · " + hotspot.getHostAddress()
                             : "手动直连网关就绪 · 可通过 Tailscale 连接");
                 } else {
@@ -334,11 +334,29 @@ public final class VoWLANGatewayService extends Service {
                     }
                 }
             }
-            return VoWLANListenerPlan.advertised(activeHotspot, hosts, names, wifiClients);
+            return VoWLANListenerPlan.systemAdvertised(activeHotspot, hosts, names, wifiClients);
         } catch (Exception error) {
             BridgeLog.info("vowlan_advertisement_interface_fallback error=" + error.getClass().getSimpleName());
             return activeHotspot;
         }
+    }
+
+    private Map<String, DirectGatewayRoutes.Ports> localDiscoveryRoutes() throws Exception {
+        Map<String, DirectGatewayRoutes.Ports> routes = new HashMap<>();
+        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+        while (interfaces.hasMoreElements()) {
+            NetworkInterface item = interfaces.nextElement();
+            if (!item.isUp() || item.isLoopback()) continue;
+            Enumeration<InetAddress> addresses = item.getInetAddresses();
+            while (addresses.hasMoreElements()) {
+                InetAddress address = addresses.nextElement();
+                String host = address.getHostAddress();
+                DirectGatewayRoutes.Ports ports = DIRECT_ROUTES.forHost(host);
+                if (address instanceof Inet4Address && ports != null
+                        && VoWLANListenerPlan.isLocalInterface(item.getName(), host)) routes.put(host, ports);
+            }
+        }
+        return routes;
     }
 
     private void advertise() {
@@ -464,6 +482,7 @@ public final class VoWLANGatewayService extends Service {
 
     private synchronized void stopGateways() {
         hotspotDiscovery.close();
+        discoveryMulticast.close();
         stopPrimaryGateway();
         for (String host : new ArrayList<>(extraGateways.keySet())) {
             ExtraGateway removed = extraGateways.remove(host);
@@ -572,4 +591,3 @@ public final class VoWLANGatewayService extends Service {
         super.onDestroy();
     }
 }
-

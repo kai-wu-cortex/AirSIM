@@ -33,5 +33,14 @@ final class VoWLANListenerPlan {
         }
         return current;
     }
+    // System NSD normally publishes on the upstream Wi-Fi. APs get their own
+    // interface-bound record, each with its corresponding reachable host.
+    static String systemAdvertised(String current, List<String> hosts, List<String> names,
+                                   List<String> wifiClients) {
+        for (int i = 0; i < hosts.size(); i++) {
+            if (isLocalInterface(names.get(i), hosts.get(i)) && wifiClients.contains(names.get(i)))
+                return hosts.get(i);
+        }
+        return current;
+    }
 }
-

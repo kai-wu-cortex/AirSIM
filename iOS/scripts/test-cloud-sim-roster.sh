@@ -46,5 +46,8 @@ for (slots, selected, passed) in [
 print("Cloud SIM wire and diagnostics passed: roundtrip, empty/missing roster, exact selection, mismatch, default, identifier privacy")
 ''')
 PY
-swiftc "$OUT/Models.swift" "$OUT/Diagnostics.swift" "$OUT/main.swift" -o "$OUT/check"
+swiftc "$OUT/Models.swift" "$OUT/Diagnostics.swift" \
+    "$ROOT/AirSIM/E2ESMS.swift" "$ROOT/AirSIM/E2ESMSPush.swift" \
+    "$ROOT/AirSIM/E2EKeyStore.swift" "$ROOT/Shared/CallerNumber.swift" \
+    "$OUT/main.swift" -o "$OUT/check"
 "$OUT/check"

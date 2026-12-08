@@ -68,7 +68,7 @@ public final class PairingServer implements Closeable {
                     closeQuietly();
                 }, PairingSession.LIFETIME_MILLIS, TimeUnit.MILLISECONDS);
                 timer.scheduleWithFixedDelay(() -> {
-                    if (!server.isClosed()) interfaceDiscovery.sync(server.getLocalPort(), created,
+                    if (!server.isClosed()) interfaceDiscovery.sync(context, server.getLocalPort(), created,
                             RuntimeMode.isStandalone(context));
                 }, 0, 2, TimeUnit.SECONDS);
                 while (!server.isClosed() && System.currentTimeMillis() <= created.expiresAtMillis()) {
@@ -393,4 +393,3 @@ public final class PairingServer implements Closeable {
         executor.shutdown();
     }
 }
-

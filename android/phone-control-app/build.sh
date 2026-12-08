@@ -114,4 +114,3 @@ else
 fi
 "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT_APK"
 echo "$OUTPUT_APK"
-

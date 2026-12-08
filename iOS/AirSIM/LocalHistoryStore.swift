@@ -101,7 +101,7 @@ final class LocalHistoryStore {
             var chosen = preferOld ? old : record
             let evidence = preferOld ? record : old
             chosen.connectedAt = chosen.connectedAt ?? evidence.connectedAt
-            chosen.slotIndex = chosen.slotIndex ?? evidence.slotIndex
+            if chosen.physicalSIMSlotIndex == nil { chosen.slotIndex = evidence.physicalSIMSlotIndex }
             chosen.slotID = chosen.slotID ?? evidence.slotID
             if chosen.direction == "incoming", chosen.connectedAt != nil { chosen.missed = false }
             if attention?.seenCalls.contains(Self.attentionCallKey(old)) == true {
