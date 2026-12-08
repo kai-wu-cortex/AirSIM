@@ -243,6 +243,8 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANPortBinder.java \
 	"$ROOT"/src/com/airsim/phonecontrol/PrivateNetworkPolicy.java \
 	"$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkPolicy.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoWLANListenerPlan.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VoWLANListenerPlanTests.java \
     "$ROOT"/src/com/airsim/phonecontrol/DirectGatewayRoutes.java \
     "$ROOT"/src/com/airsim/phonecontrol/DirectCallOwnership.java \
     "$ROOT"/test/com/airsim/phonecontrol/RemoteCallHangupGuard.java \
@@ -282,6 +284,7 @@ sh "$ROOT/test-voble-reconnect.sh"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.SIMSlotObserverTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PairingPeerPolicyTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PrivateNetworkPolicyTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANListenerPlanTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.HealthIdentityProofTests
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.PairingCryptoCompatibilityTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PCMHealthEvidenceTests
@@ -416,3 +419,5 @@ sh "$ROOT/test-e2e-sms.sh"
     "$ROOT/src/com/airsim/phonecontrol/voble/VoBLERecoveryRequest.java" \
     "$ROOT/test/com/airsim/phonecontrol/ServiceStartupTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
+
+JAVA_HOME="$JAVA_HOME" sh "$ROOT/test-local-discovery.sh"
