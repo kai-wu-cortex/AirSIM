@@ -108,3 +108,21 @@ enum E2ESMSPush {
         return text
     }
 }
+
+/// Shared by the app and Notification Service Extension. Do not deduplicate by
+/// sender/body: two real messages can contain identical text or verification codes.
+enum SMSNotificationIdentity {
+    static func matches(_ info: [AnyHashable: Any], other: [AnyHashable: Any], identifier: String) -> Bool {
+        guard info["event"] as? String == "incoming_sms",
+              let delivery = info["delivery_id"] as? String, !delivery.isEmpty else { return false }
+        let agent = info["agent_id"] as? String ?? ""
+        let raw = "\(agent)\u{0}\(delivery)"
+        let hash = SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+        // Also recognizes local notifications already delivered by older builds.
+        if identifier == "airsim.sms.\(hash.prefix(40))" { return true }
+        guard other["event"] as? String == "incoming_sms",
+              other["delivery_id"] as? String == delivery else { return false }
+        let otherAgent = other["agent_id"] as? String ?? ""
+        return agent == otherAgent || agent.isEmpty || otherAgent.isEmpty
+    }
+}

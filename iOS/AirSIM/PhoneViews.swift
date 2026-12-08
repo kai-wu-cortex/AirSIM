@@ -3157,19 +3157,15 @@ struct CompactSIMSelectionPanel: View {
             .padding(.bottom, title == nil ? 0 : 4)
             .frame(width: dynamicTypeSize.isAccessibilitySize ? 300 : 232)
     }
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            rows.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
-        } else {
-            rows.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-        }
-    }
+    // The system popover owns its material, shape and arrow. Adding glass to
+    // the rows draws a second inset panel inside the native Liquid Glass shell.
+    var body: some View { rows }
 }
 
 extension View {
     @ViewBuilder func compactSIMPopoverPresentation() -> some View {
         if #available(iOS 16.4, *) {
-            self.presentationCompactAdaptation(.popover).presentationBackground(.clear)
+            self.presentationCompactAdaptation(.popover)
         } else { self }
     }
 }

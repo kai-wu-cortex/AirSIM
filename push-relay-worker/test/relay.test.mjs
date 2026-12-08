@@ -971,7 +971,7 @@ test("dashboard virtual call requires auth, validates fields, and rate limits a 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("relay sends iPhone VoIP, Watch VoIP, mirror alert, and SMS on distinct APNs topics", async () => {
+test("relay sends VoIP and SMS on distinct APNs topics without a second iPhone ringing alert", async () => {
   const env = testEnvironment();
   await worker.fetch(post("/v1/devices/register", registration), env);
   const captured = [];
@@ -1000,7 +1000,7 @@ test("relay sends iPhone VoIP, Watch VoIP, mirror alert, and SMS on distinct APN
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(captured.length, 5);
+  assert.equal(captured.length, 4);
   assert.equal(captured[0].options.headers["apns-push-type"], "voip");
   assert.equal(captured[0].options.headers["apns-topic"], "com.example.airsim.voip");
   assert.equal(captured[0].options.headers["apns-collapse-id"], "d9b59660-05bb-4ea8-9aeb-4505b35c93f9");
@@ -1011,23 +1011,19 @@ test("relay sends iPhone VoIP, Watch VoIP, mirror alert, and SMS on distinct APN
   assert.equal(captured[1].options.headers["apns-collapse-id"], "d9b59660-05bb-4ea8-9aeb-4505b35c93f9");
   assert.equal(captured[1].payload.event, "incoming_call");
   assert.equal(captured[1].payload.call_secret, "watch-call-secret-0123456789abcdef");
-  assert.equal(captured[2].options.headers["apns-push-type"], "alert");
-  assert.equal(captured[2].options.headers["apns-topic"], "com.example.airsim");
-  assert.equal(captured[2].payload.event, "incoming_call_mirror");
-  assert.equal(captured[2].payload.aps.alert.title, "AirSIM 来电");
-  assert.equal(captured[2].payload.aps.alert.body, "10010");
-  assert.equal(captured[3].options.headers["apns-push-type"], "liveactivity");
-  assert.equal(captured[3].options.headers["apns-topic"], "com.example.airsim.push-type.liveactivity");
-  assert.equal(captured[3].payload.aps.event, "start");
-  assert.equal(captured[3].payload.aps["input-push-token"], 1);
-  assert.equal(captured[3].payload.aps["attributes-type"], "AirSIMCallActivityAttributes");
-  assert.equal(captured[3].payload.aps["content-state"].callID, "call-1");
-  assert.equal(captured[4].options.headers["apns-push-type"], "alert");
-  assert.equal(captured[4].options.headers["apns-topic"], "com.example.airsim");
-  assert.equal(captured[4].payload.aps.alert.body, "余额提醒");
-  assert.equal(captured[4].payload.aps.alert.subtitle, "接收于 SIM 2");
-  assert.equal(captured[4].payload.sim_slot, "SIM 2");
-  assert.equal(captured[4].payload.agent_id, "android-test");
+  assert.equal(captured[2].options.headers["apns-push-type"], "liveactivity");
+  assert.equal(captured[2].options.headers["apns-topic"], "com.example.airsim.push-type.liveactivity");
+  assert.equal(captured[2].payload.aps.event, "start");
+  assert.equal(captured[2].payload.aps["input-push-token"], 1);
+  assert.equal(captured[2].payload.aps["attributes-type"], "AirSIMCallActivityAttributes");
+  assert.equal(captured[2].payload.aps["content-state"].callID, "call-1");
+  assert.equal(captured[3].options.headers["apns-push-type"], "alert");
+  assert.equal(captured[3].options.headers["apns-topic"], "com.example.airsim");
+  assert.equal(captured[3].payload.aps.alert.body, "余额提醒");
+  assert.equal(captured[3].payload.aps["mutable-content"], 1, "plaintext SMS also runs duplicate reconciliation in the extension");
+  assert.equal(captured[3].payload.aps.alert.subtitle, "接收于 SIM 2");
+  assert.equal(captured[3].payload.sim_slot, "SIM 2");
+  assert.equal(captured[3].payload.agent_id, "android-test");
 
   const storedCall = JSON.parse(await env.DEVICES.get("call:d9b59660-05bb-4ea8-9aeb-4505b35c93f9"));
   assert.equal(storedCall.device_id, registration.device_id);
@@ -1110,7 +1106,7 @@ test("incoming call retries deduplicate VoIP and Watch alert by call UUID", asyn
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(captured.length, 4);
+  assert.equal(captured.length, 3);
 });
 
 test("registered ActivityKit update token is preferred over push-to-start and owner updates it", async () => {
@@ -1270,10 +1266,9 @@ test("legacy Agent call remains available on iPhone while Watch media is skipped
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(captured.length, 3);
+  assert.equal(captured.length, 2);
   assert.equal(captured[0].options.headers["apns-topic"], "com.example.airsim.voip");
-  assert.equal(captured[1].options.headers["apns-push-type"], "alert");
-  assert.equal(captured[2].options.headers["apns-push-type"], "liveactivity");
+  assert.equal(captured[1].options.headers["apns-push-type"], "liveactivity");
 });
 
 test("call websocket authenticates the per-call secret before reaching its durable object", async () => {
@@ -2094,4 +2089,63 @@ test("cloud module signal preserves observation time per Agent without renewing 
   assert.equal((await status()).find(a=>a.agent_id==="module-A").signal_dbm, undefined);
   await send(heartbeat);
   assert.equal((await status()).find(a=>a.agent_id==="module-A").signal_observed_at_ms, undefined);
+});
+
+for (const mode of ["accepted", "missing", "rejected"]) {
+  test(`iPhone call notification has one owner when VoIP is ${mode}, including retries`, async () => {
+    const env = testEnvironment();
+    const device = { ...registration, ...(mode === "missing" ? { voip_token: "" } : {}) };
+    assert.equal((await worker.fetch(post("/v1/devices/register", device), env)).status, 200);
+    const captured = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, options) => {
+      const payload = JSON.parse(options.body);
+      captured.push({ headers: options.headers, payload });
+      if (mode === "rejected" && options.headers["apns-topic"] === `${device.bundle_id}.voip`) {
+        return new Response(JSON.stringify({ reason: "BadDeviceToken" }), { status: 400 });
+      }
+      return new Response("", { status: 200 });
+    };
+    try {
+      const now = Date.now();
+      const call = {
+        event: "incoming_call", device_id: device.device_id, device_secret: device.device_secret,
+        agent_id: "android-test", call_id: "notification-owner", generation: 1,
+        call_uuid: "d9b59660-05bb-4ea8-9aeb-4505b35c93f9",
+        call_secret: "watch-call-secret-0123456789abcdef", number: "10010",
+        issued_at: new Date(now).toISOString(), expires_at: new Date(now + 45_000).toISOString(),
+      };
+      const first = await worker.fetch(post("/v1/events/call", call), env);
+      assert.equal(first.status, 202);
+      assert.equal((await first.json()).alert_pushed, mode !== "accepted");
+      const retry = await worker.fetch(post("/v1/events/call", call), env);
+      // The failed VoIP channel remains retryable; its delivered fallback must not repeat.
+      assert.equal(retry.status, mode === "rejected" ? 502 : 202);
+      const mirrors = captured.filter(x => x.payload.event === "incoming_call_mirror");
+      assert.equal(mirrors.length, mode === "accepted" ? 0 : 1);
+      assert.equal(captured.filter(x => x.headers["apns-topic"] === `${device.bundle_id}.watchkitapp.voip`).length, 1,
+        "Watch delivery is independent and never cancels iPhone fallback");
+    } finally { globalThis.fetch = originalFetch; }
+  });
+}
+
+test("duplicate SMS from alternate endpoints alerts once but distinct deliveries remain visible", async () => {
+  const env = testEnvironment();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const captured = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => {
+    captured.push(JSON.parse(options.body));
+    return new Response("", { status: 200 });
+  };
+  try {
+    const message = { event: "incoming_sms", device_id: registration.device_id,
+      device_secret: registration.device_secret, agent_id: "same-phone", delivery_id: "same-sms",
+      sender: "10010", content: "fixture", timestamp: new Date().toISOString() };
+    for (const event of [message, message, { ...message, agent_id: "another-phone" },
+                         { ...message, delivery_id: "another-sms" }]) {
+      assert.equal((await worker.fetch(post("/v1/events/sms", event), env)).status, 202);
+    }
+    assert.equal(captured.length, 3);
+  } finally { globalThis.fetch = originalFetch; }
 });

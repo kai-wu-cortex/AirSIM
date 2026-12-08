@@ -1255,7 +1255,7 @@ async function receiveCall(request, env) {
     Boolean(await bestEffortReadRelayState(env, voipDedupeKey));
   const watchDuplicate = !mediaReady || !authenticated.device.watch_voip_token ||
     Boolean(await bestEffortReadRelayState(env, watchDedupeKey));
-  const alertDuplicate = !authenticated.device.alert_token ||
+  let alertDuplicate = !authenticated.device.alert_token ||
     Boolean(await bestEffortReadRelayState(env, alertDedupeKey));
   const currentActivity = await bestEffortReadRelayRecord(
     env,
@@ -1335,6 +1335,11 @@ async function receiveCall(request, env) {
     console.error("APNs watch VoIP delivery failed", safeError(error));
   }
 
+  // One iPhone ringing surface: CallKit via VoIP, or an ordinary fallback.
+  // A successful prior VoIP delivery also owns retries. Watch delivery does not
+  // suppress the iPhone fallback when its own token is missing/rejected.
+  const iphoneVoIPDelivered = voipPushed || (Boolean(authenticated.device.voip_token) && voipDuplicate);
+  alertDuplicate ||= iphoneVoIPDelivered;
   let alertPushed = false;
   try {
     if (!alertDuplicate) {
@@ -1494,6 +1499,7 @@ async function receiveSMS(request, env) {
       sound: "default",
       "thread-id": `airsim-sms-${sender}`.slice(0, 64),
       "content-available": 1,
+      "mutable-content": 1,
     },
     event: "incoming_sms",
     delivery_id: message.delivery_id,

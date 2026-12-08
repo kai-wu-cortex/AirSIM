@@ -5,12 +5,29 @@ import UserNotifications
 /// pushes pass through unchanged, except scoped missed-call alerts which replace
 /// stale ringing/local notifications. Decryption remains synchronous.
 final class NotificationService: UNNotificationServiceExtension {
+    private let completionLock = NSLock()
+    private var handler: ((UNNotificationContent) -> Void)?
+    private var bestContent: UNMutableNotificationContent?
+
+    private func finish(_ content: UNNotificationContent) {
+        completionLock.lock()
+        let completion = handler
+        handler = nil
+        completionLock.unlock()
+        completion?(content)
+    }
+
+    override func serviceExtensionTimeWillExpire() {
+        if let bestContent { finish(bestContent) }
+    }
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else {
             contentHandler(request.content)
             return
         }
+        handler = contentHandler
+        bestContent = content
         if content.userInfo["event"] as? String == "call_owner",
            content.userInfo["notification_status"] as? String == "missed",
            let agent = content.userInfo["agent_id"] as? String, !agent.isEmpty,
@@ -29,7 +46,7 @@ final class NotificationService: UNNotificationServiceExtension {
                     return true
                 }.map { $0.request.identifier }
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
-                contentHandler(content)
+                self.finish(content)
             }
             return
         }
@@ -40,6 +57,23 @@ final class NotificationService: UNNotificationServiceExtension {
             content.body = notification.body
             if let thread = notification.threadIdentifier { content.threadIdentifier = thread }
         }
-        contentHandler(content)
+        guard content.userInfo["event"] as? String == "incoming_sms" else {
+            finish(content)
+            return
+        }
+        UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+            let stale = delivered.filter {
+                SMSNotificationIdentity.matches(content.userInfo, other: $0.request.content.userInfo,
+                    identifier: $0.request.identifier)
+            }.map { $0.request.identifier }
+            if !stale.isEmpty {
+                // A delayed APNs replaces the local fallback (or an APNs retry)
+                // without a second sound/banner, even while the host is suspended.
+                content.sound = nil
+                content.interruptionLevel = .passive
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
+            }
+            self.finish(content)
+        }
     }
 }
