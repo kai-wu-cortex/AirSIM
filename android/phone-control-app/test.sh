@@ -420,4 +420,4 @@ sh "$ROOT/test-e2e-sms.sh"
     "$ROOT/test/com/airsim/phonecontrol/ServiceStartupTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
 
-sh "$ROOT/test-local-discovery.sh"
+JAVA_HOME="$JAVA_HOME" sh "$ROOT/test-local-discovery.sh"
