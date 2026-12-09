@@ -42,6 +42,17 @@ public final class DirectCallOwnership {
         RemoteCallAudioScope.SHARED.bind(lease, lease.callID);
         RemoteCallHangupGuard.ownerBound(lease.callID);
     }
+    /** A failed first handshake has no established media owner to lose. Keep
+     * the control lease so a retry/late dial receipt binds the same carrier call. */
+    public static void pcmClosed(Lease lease, boolean disconnect) {
+        synchronized (DirectCallOwnership.class) {
+            if (lease == null || lease.closed || sessions.get(lease.host) != lease) return;
+            lease.pcmAttached = false;
+            if (!lease.pcmReady) return;
+        }
+        end(lease, disconnect);
+    }
+
     private static synchronized Lease existing(String host) { return sessions.get(host); }
     public static void end(Lease lease, boolean disconnect) {
         if (lease == null) return;

@@ -6,6 +6,7 @@ public final class CallRepositoryTests {
     public static void main(String[] args) {
         earlyMediaSurvivesSetupCallbacksButNeverResurrectsAfterConnection();
         watchdogRequiresPCMAndConfirmedControlIdentity();
+        firstPCMFailurePreservesControlAndNeverArmsHangup();
         oldHangupCompletionCannotCloseReplacementLease();
         newDialOwnershipIgnoresIncomingAndDifferentOutgoingCalls();
         lateDialCompletionAfterProxyLossEndsOnlyThatCall();
@@ -60,6 +61,29 @@ public final class CallRepositoryTests {
             DirectCallOwnership.end(lease, false);
             if (RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("closed lease still owns audio");
         } finally { DirectCallOwnership.end(lease, false); CallRepository.remove(target); }
+    }
+
+    private static void firstPCMFailurePreservesControlAndNeverArmsHangup() {
+        Call target = new Call(Call.STATE_ACTIVE);
+        String id = CallRepository.add(target);
+        for (boolean proxy : new boolean[]{false, true}) {
+            String host = proxy ? "127.0.0.1" : "192.168.88.193";
+            var lease = DirectCallOwnership.capture(host);
+            try {
+                // Failure can race the asynchronous result of /calls/dial.
+                DirectCallOwnership.begin(host);
+                DirectCallOwnership.pcmClosed(lease, proxy);
+                DirectCallOwnership.record(host, id, lease);
+                if (target.getState() != Call.STATE_ACTIVE) throw new AssertionError("first PCM failure ended late-created carrier call");
+                if (RemoteCallHangupGuard.lostCalls.contains(id)) throw new AssertionError("first PCM failure armed 12-second hangup");
+                if (DirectCallOwnership.begin(host) != lease) throw new AssertionError("first PCM retry replaced control owner");
+                DirectCallOwnership.pcmReady(lease);
+                if (!RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("retry cannot recover audio ownership");
+                DirectCallOwnership.pcmClosed(lease, false);
+                if (!RemoteCallHangupGuard.lostCalls.contains(id)) throw new AssertionError("established media loss must retain hangup guard");
+            } finally { DirectCallOwnership.end(lease, false); RemoteCallHangupGuard.ownerBound(id); }
+        }
+        CallRepository.remove(target);
     }
 
     private static void oldHangupCompletionCannotCloseReplacementLease() {

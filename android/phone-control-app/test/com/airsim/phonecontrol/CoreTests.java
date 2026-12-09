@@ -2,6 +2,8 @@ package com.airsim.phonecontrol;
 
 public final class CoreTests {
     public static void main(String[] args) throws Exception {
+        assertFailedPCMStartupCanRetryWithoutLosingPermissionChannel();
+        assertGatewayListenerCannotMaskFailedStandalonePCM();
         byte[] routeSecret = new byte[32];
         for (int index = 0; index < routeSecret.length; index++) routeSecret[index] = (byte) index;
         assertEquals("hQLACWxrSaTjg3tib03xCffgi2LQfdBAV_HLMPmj3hI",
@@ -1490,6 +1492,51 @@ public final class CoreTests {
 		reconnecting.connect(transport);
 		assertTrue(reconnecting.bridgeRunning());
 	}
+
+    private static void assertFailedPCMStartupCanRetryWithoutLosingPermissionChannel() throws Exception {
+        var coordinator = new PrivilegedBridgeCoordinator();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var statusFails = new java.util.concurrent.atomic.AtomicBoolean();
+        var transport = new PrivilegedBridgeCoordinator.Transport() {
+            public String startBridge() throws Exception {
+                if (attempts.incrementAndGet() == 1) throw new java.io.IOException("PCM startup failed");
+                return "uid=2000 pcm=running";
+            }
+            public String status() throws Exception {
+                if (statusFails.get()) throw new java.io.IOException("status unavailable");
+                return "uid=2000 pcm=stopped";
+            }
+            public String setLocalOutputMuted(boolean muted) { return "restored"; }
+        };
+        try { coordinator.connect(transport); throw new AssertionError("startup unexpectedly succeeded"); }
+        catch (java.io.IOException expected) {}
+        assertTrue(coordinator.connected());
+        assertTrue(!coordinator.bridgeRunning());
+        long generation = coordinator.connectionGeneration();
+        coordinator.startBridge();
+        assertTrue(coordinator.connected() && coordinator.bridgeRunning());
+        assertTrue(generation == coordinator.connectionGeneration());
+        statusFails.set(true);
+        try { coordinator.refreshStatus(); throw new AssertionError("status query unexpectedly succeeded"); }
+        catch (java.io.IOException expected) {}
+        assertTrue(coordinator.connected() && !coordinator.bridgeRunning());
+        statusFails.set(false);
+        coordinator.refreshStatus();
+        assertTrue(!coordinator.bridgeRunning());
+        coordinator.disconnect();
+        try { coordinator.startBridge(); throw new AssertionError("disconnected retry unexpectedly succeeded"); }
+        catch (java.io.IOException expected) {}
+        assertEquals(2, attempts.get());
+    }
+
+    private static void assertGatewayListenerCannotMaskFailedStandalonePCM() {
+        assertTrue(!VoWLANNetworkPolicy.pcmBackendReady(true, false, true, true));
+        assertTrue(!VoWLANNetworkPolicy.pcmBackendReady(true, false, false, true));
+        assertTrue(VoWLANNetworkPolicy.pcmBackendReady(true, true, false, false));
+        assertTrue(VoWLANNetworkPolicy.pcmBackendReady(false, false, true, false));
+        assertTrue(VoWLANNetworkPolicy.pcmBackendReady(false, false, false, true));
+        assertTrue(!VoWLANNetworkPolicy.pcmBackendReady(false, false, false, false));
+    }
 
 	private static void assertVoWLANFailedRejectPreservesCallOwnership() {
 		assertTrue(VoWLANControlPolicy.ownsCallAfterResponse(

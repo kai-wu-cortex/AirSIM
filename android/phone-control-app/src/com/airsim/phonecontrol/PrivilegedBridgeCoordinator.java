@@ -34,9 +34,17 @@ final class PrivilegedBridgeCoordinator {
     synchronized void connect(Transport value) throws Exception {
         connectionGeneration++;
         transport = value;
-        lastBridgeStatus = value.startBridge();
+        startBridge();
+    }
+
+    /** A live permission channel survives a PCM startup failure and can retry in place. */
+    synchronized String startBridge() throws Exception {
+        if (transport == null) throw new java.io.IOException("privileged transport disconnected");
+        lastBridgeStatus = "starting";
+        lastBridgeStatus = transport.startBridge();
         lastResult = lastBridgeStatus;
-        if (hasMuteIntent) lastResult = value.setLocalOutputMuted(desiredMuted, desiredTransport, outputPolicy);
+        if (hasMuteIntent) lastResult = transport.setLocalOutputMuted(desiredMuted, desiredTransport, outputPolicy);
+        return lastBridgeStatus;
     }
 
     synchronized void disconnect() {
@@ -98,7 +106,11 @@ final class PrivilegedBridgeCoordinator {
 
     synchronized String refreshStatus() throws Exception {
         if (transport != null) {
-            lastBridgeStatus = transport.status();
+            try { lastBridgeStatus = transport.status(); }
+            catch (Exception error) {
+                lastBridgeStatus = "unavailable";
+                throw error;
+            }
             lastResult = lastBridgeStatus;
         }
         return lastResult;

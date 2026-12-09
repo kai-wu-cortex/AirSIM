@@ -10,6 +10,7 @@ import java.util.concurrent.*;
 /** Real TCP relay; replace only Android credential storage and audio-policy OS boundary. */
 public final class DirectPCMIntegrationTests {
     public static void main(String[] args) throws Exception {
+        failedFirstHandshakeKeepsCallForRetry();
         Inet4Address loopback = (Inet4Address) InetAddress.getByName("127.0.0.1");
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (ServerSocket shell = new ServerSocket(7580, 4, loopback)) {
@@ -67,6 +68,51 @@ public final class DirectPCMIntegrationTests {
             backend.get(3, TimeUnit.SECONDS);
         } finally { worker.shutdownNow(); }
         System.out.println("Direct PCM integration passed: stalled handshake cleanup, global gate recovery, scoped proxy-loss hangup");
+    }
+
+    private static void failedFirstHandshakeKeepsCallForRetry() throws Exception {
+        Inet4Address host = (Inet4Address) InetAddress.getByName("127.0.0.1");
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        Call call = new Call(Call.STATE_ACTIVE);
+        String id = CallRepository.add(call);
+        var control = DirectCallOwnership.capture("127.0.0.1");
+        DirectCallOwnership.record("127.0.0.1", id, control);
+        try (ServerSocket shell = new ServerSocket(7580, 4, host)) {
+            Future<?> backend = worker.submit(() -> {
+                try (Socket bad = shell.accept()) {
+                    bad.getOutputStream().write("NOT_PCM_RDY".getBytes(StandardCharsets.US_ASCII));
+                } catch (Exception error) { throw new RuntimeException(error); }
+                try (Socket good = shell.accept()) {
+                    good.getOutputStream().write(VoWLANPCMProtocol.READY.getBytes(StandardCharsets.US_ASCII));
+                    while (good.getInputStream().read() >= 0) {}
+                } catch (Exception error) { throw new RuntimeException(error); }
+            });
+            VoWLANPCMRelay relay = new VoWLANPCMRelay(new Context());
+            int port = relay.start(host, 0, new InetSocketAddress(host, shell.getLocalPort()));
+            try {
+                try (Socket peer = authenticatedPeer(host, port)) {
+                    peer.setSoTimeout(1000);
+                    if (VoWLANPCMProtocol.acceptReady(peer.getInputStream())) throw new AssertionError("bad backend claimed READY");
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (relay.hasActiveSession() && System.nanoTime() < deadline) Thread.sleep(10);
+                if (call.getState() != Call.STATE_ACTIVE || RemoteCallHangupGuard.lostCalls.contains(id))
+                    throw new AssertionError("first failed PCM handshake disconnected call or armed hangup");
+                if (DirectCallOwnership.capture("127.0.0.1") != control) throw new AssertionError("control lease lost on first handshake failure");
+                try (Socket peer = authenticatedPeer(host, port)) {
+                    peer.setSoTimeout(1000);
+                    if (!VoWLANPCMProtocol.acceptReady(peer.getInputStream())) throw new AssertionError("PCM retry did not recover");
+                    if (call.getState() != Call.STATE_ACTIVE) throw new AssertionError("retry changed carrier state");
+                }
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (call.getState() != Call.STATE_DISCONNECTED && System.nanoTime() < deadline) Thread.sleep(10);
+                if (call.getState() != Call.STATE_DISCONNECTED) throw new AssertionError("established proxy loss no longer disconnects exact call");
+            } finally { relay.close(); }
+            backend.get(3, TimeUnit.SECONDS);
+        } finally {
+            DirectCallOwnership.end(control, false); RemoteCallHangupGuard.ownerBound(id);
+            CallRepository.remove(call); worker.shutdownNow();
+        }
     }
 
     private static Socket authenticatedPeer(Inet4Address host, int port) throws Exception {

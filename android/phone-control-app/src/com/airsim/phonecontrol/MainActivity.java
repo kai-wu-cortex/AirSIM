@@ -2359,7 +2359,8 @@ public final class MainActivity extends Activity {
 
     private boolean vowlanReady() {
         String state = VoWLANGatewayService.currentDiagnosticState();
-        return dialerRoleHeld() && VoWLANPairingStore.configured(this) && !localVoWLANAddress().isEmpty()
+        return (!RuntimeMode.isStandalone(this) || pcmBridgeRunning())
+                && dialerRoleHeld() && VoWLANPairingStore.configured(this) && !localVoWLANAddress().isEmpty()
                 && state.contains("paired=true") && state.contains("agent_ready=true")
                 && state.contains("pcm_ready=true") && state.contains("dialer_role=true")
                 && !state.contains("avf=missing");

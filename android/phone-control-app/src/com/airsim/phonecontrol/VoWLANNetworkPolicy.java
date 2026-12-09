@@ -7,6 +7,11 @@ import java.util.List;
 public final class VoWLANNetworkPolicy {
     private VoWLANNetworkPolicy() {}
 
+    static boolean pcmBackendReady(boolean standalone, boolean privilegedPCMRunning,
+                                   boolean gatewayListening, boolean backendPortOpen) {
+        return standalone ? privilegedPCMRunning : gatewayListening || backendPortOpen;
+    }
+
     /** User-configured extra private ranges; empty by default. */
     static volatile List<PrivateNetworkPolicy.Prefix> customPrefixes = List.of();
 

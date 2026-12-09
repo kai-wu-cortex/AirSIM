@@ -126,7 +126,7 @@ public final class VoWLANPCMRelay implements Closeable {
             try {
                 if (acquired) RemoteAudioSessionRegistry.setVoWLAN(false);
             } finally {
-                try { DirectCallOwnership.end(callLease, proxied); }
+                try { DirectCallOwnership.pcmClosed(callLease, proxied); }
                 finally { if (acquired) gate.release(owner); }
             }
             BridgeLog.info("vowlan_pcm_closed uplink_bytes=" + uplink.bytes.get()

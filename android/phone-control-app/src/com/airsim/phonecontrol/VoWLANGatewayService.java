@@ -144,7 +144,8 @@ public final class VoWLANGatewayService extends Service {
                         // 不用空 TCP 探针打扰正在使用的单会话 PCM bridge。已启动的 relay
                         // 会在真实客户端连接时完成内部握手并报告精确错误。
                         agentReady = true;
-                        pcmReady = true;
+                        pcmReady = VoWLANNetworkPolicy.pcmBackendReady(RuntimeMode.isStandalone(this),
+                                RuntimeMode.isStandalone(this) && ShizukuBridgeManager.get(this).bridgeRunning(), true, false);
                     } else {
                         try {
                             String status = new AgentClient(this).status();
@@ -152,7 +153,10 @@ public final class VoWLANGatewayService extends Service {
                         } catch (Exception error) {
                             BridgeLog.error("vowlan_agent_probe_failed", error);
                         }
-                        pcmReady = portOpen(avf, 7580);
+                        boolean standalone = RuntimeMode.isStandalone(this);
+                        pcmReady = VoWLANNetworkPolicy.pcmBackendReady(standalone,
+                                standalone && ShizukuBridgeManager.get(this).bridgeRunning(), false,
+                                !standalone && portOpen(avf, 7580));
                     }
                 }
                 diagnosticState(hotspot, avf, paired, agentReady, pcmReady, dialerRoleHeld);
@@ -167,6 +171,8 @@ public final class VoWLANGatewayService extends Service {
                     else stopPrimaryGateway();
                     update(hotspot != null ? "VoWLAN 就绪 · " + hotspot.getHostAddress()
                             : "手动直连网关就绪 · 可通过 Tailscale 连接");
+                } else if (paired && agentReady && dialerRoleHeld && hasVoWLANCall()) {
+                    update("通话控制保持连接 · PCM 音频桥待恢复");
                 } else {
                     stopGateways();
                     update(!dialerRoleHeld ? "请将 AirSIM 设为默认电话应用"

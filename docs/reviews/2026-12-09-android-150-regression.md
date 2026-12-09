@@ -43,3 +43,28 @@ The later pasted log was cleared after the crash, contains dialing and carrier A
 On an affected device, retain logs from before starting the bridge through the failure. Needed: privilege channel and bridge startup/status evidence, `standalone_pcm_start_failed phase=...` with exception, PCM health evidence / capture stage, and whether the old APK works with the same SIM, privilege, transport and configuration. Do not clear logs before exporting. Compare old/new only in a controlled test, without uninstalling or wiping pairing data.
 
 Official sharing guidance: https://developer.android.com/training/secure-file-sharing/share-file
+
+## Follow-up — 2026-12-10: authorized Shizuku, failed PCM, approximately 12-second hangup
+
+The supplied screenshots show Shizuku's application grant enabled while AirSIM reports `Shizuku 服务启动失败`, permission channel disconnected and PCM pending. The header simultaneously claims VoWLAN/PCM ready. Authorization, a connected user-service Binder, a running PCM child, successful audio handshake and actual bidirectional audio are separate facts.
+
+The two newly supplied files could not be opened: their shared-pasteboard temporary paths no longer exist. Searches of attachments, downloads and the shared pasteboard found no matching copies. An older October diagnostics file is unrelated and was not treated as evidence for this incident. The specific customer's underlying PCM-start exception and exact hangup event remain unverified.
+
+Confirmed code defects addressed in this follow-up:
+
+- A running frontend gateway unconditionally set `pcm_ready=true`, masking a stopped Standalone backend. Standalone now requires the privileged bridge process status, including the immediate MainActivity readiness check. An already-owned, still-authorized call keeps its control sockets while PCM is unavailable; readiness becomes false rather than tearing down that call as a side effect of a health observation. AVF retains its prior backend readiness behavior.
+- `onServiceConnected` discarded a validated permission channel when PCM startup or reapplying the audio policy threw. The channel now stays connected, those failures have distinct diagnostics, and a startup retry reuses the same Binder/coordinator generation. Actual Binder-connect failures still report a disconnected user service.
+- `VoWLANPCMRelay` closed the control ownership lease even when the first internal PCM handshake failed. On direct Wi-Fi, that called `RemoteCallHangupGuard.ownerLost`, which schedules an exact-call hangup after **12 seconds**. On loopback/VPN it could immediately disconnect the call. A late dial receipt could also find a closed lease and disconnect the newly created call. Failed first media setup now preserves the control lease for retry and never arms a media-owner-loss hangup. Once PCM has successfully established, the existing exact-call loss behavior remains.
+
+The 12-second path existed in the previous published source as well; increased PCM startup failures can expose it. The code-path match is not proof that the unavailable customer logs contain `remote_owner_lost_hangup`.
+
+Regression evidence:
+
+- Actual TCP relay test: malformed first backend handshake, native call preserved, same control lease retained, successful subsequent handshake, then established proxy loss still ends only its own call.
+- Running that test with the prior relay cleanup call fails with `first failed PCM handshake disconnected call or armed hangup`; the fixed relay passes.
+- Both Wi-Fi and loopback ownership tests cover failure before a late dial receipt, no hangup scheduled, retry recovery, and established media loss retaining the guard.
+- Coordinator test covers startup exception with retained permission channel, successful retry without changing its generation, status following process exit, clearing stale running status after a failed query, and refusal after channel disconnect.
+- Readiness tests cover a listening frontend masking a stopped Standalone backend and unchanged AVF behavior.
+- Full JVM suite, cloud manager tests and both shared-source APK variants passed. These are controlled tests; no customer device call or PCM capture was verified.
+
+Outstanding: obtain the original logs again and inspect `shizuku_user_service_connect_failed`, `shizuku_pcm_start_failed`, bridge startup/exit and health evidence, `vowlan_pcm_session_failed`, and the hangup timeline. Do not label the affected ROM's PCM startup cause resolved based only on these changes.

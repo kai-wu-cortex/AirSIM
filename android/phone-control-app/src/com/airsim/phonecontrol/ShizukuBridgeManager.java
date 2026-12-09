@@ -33,6 +33,7 @@ final class ShizukuBridgeManager {
     private final java.util.concurrent.atomic.AtomicLong privilegeGeneration = new java.util.concurrent.atomic.AtomicLong();
     private final PrivilegedBridgeCoordinator coordinator = new PrivilegedBridgeCoordinator();
     private final MuteRequestRetrier muteRetrier;
+    private final AtomicBoolean pcmStartInFlight = new AtomicBoolean();
     private final AtomicBoolean statusRefreshInFlight = new AtomicBoolean();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object roleLock = new Object();
@@ -78,10 +79,17 @@ final class ShizukuBridgeManager {
                 if (!PrivilegeChannelGate.accepts(generation, privilegeGeneration.get()) || !shizukuAllowed()) return;
                 try {
                     PrivilegedBridgeClient client = new PrivilegedBridgeClient(binder);
+                    // Validate the Binder independently of starting the PCM child. An
+                    // authorized service must remain usable after an audio startup error.
+                    client.status();
                     privilegedClient = client;
-                    coordinator.connect(client);
-                    status = "Shizuku 已连接 · " + client.status();
-                    BridgeLog.info("shizuku_user_service_connected " + status);
+                    try {
+                        coordinator.connect(client);
+                        status = "Shizuku 已连接 · " + coordinator.lastResult();
+                        BridgeLog.info("shizuku_user_service_connected " + status);
+                    } catch (Exception error) {
+                        reportPCMStartFailure(error);
+                    }
                     runPendingDialerRoleRequest(client);
                 } catch (Exception error) {
                     status = "Shizuku 服务启动失败";
@@ -699,9 +707,42 @@ final class ShizukuBridgeManager {
         }
     }
 
+    private void reportPCMStartFailure(Exception error) {
+        String phase = coordinator.bridgeRunning() ? "output_policy" : "pcm_start";
+        status = coordinator.bridgeRunning()
+                ? "Shizuku 已连接 · PCM 进程运行，通话音量策略应用失败"
+                : "Shizuku 已连接 · PCM 启动失败，请点击授权并启动重试";
+        BridgeLog.error("shizuku_pcm_start_failed phase=" + phase, error);
+    }
+
+    private void retryConnectedPCM(PrivilegedBridgeClient expected) {
+        if (!pcmStartInFlight.compareAndSet(false, true)) return;
+        long generation = privilegeGeneration.get();
+        worker.execute(() -> {
+            try {
+                if (privilegedClient != expected || generation != privilegeGeneration.get() || !shizukuAllowed()) return;
+                coordinator.startBridge();
+                status = "Shizuku 已连接 · " + coordinator.lastResult();
+                BridgeLog.info("shizuku_pcm_retry_completed " + status);
+                runPendingDialerRoleRequest(expected);
+            } catch (android.os.DeadObjectException error) {
+                privilegedClient = null;
+                coordinator.disconnect();
+                status = "Shizuku 用户服务已断开，请点击授权并启动重试";
+                BridgeLog.error("shizuku_pcm_retry_binder_dead", error);
+            } catch (Exception error) { reportPCMStartFailure(error); }
+            finally { pcmStartInFlight.set(false); }
+        });
+    }
+
     private void bindPrivilegedService() {
         if (!shizukuAllowed()) return;
-        if (binding || (privilegedClient != null && coordinator.bridgeRunning())) return;
+        if (binding || pcmStartInFlight.get()) return;
+        PrivilegedBridgeClient current = privilegedClient;
+        if (current != null && coordinator.connected()) {
+            if (!coordinator.bridgeRunning()) retryConnectedPCM(current);
+            return;
+        }
         long attempt = bindAttempt.begin(android.os.SystemClock.elapsedRealtime());
         if (attempt < 0) return;
         long generation = privilegeGeneration.get();
