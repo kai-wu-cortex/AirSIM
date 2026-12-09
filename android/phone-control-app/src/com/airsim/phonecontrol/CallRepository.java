@@ -105,6 +105,8 @@ public final class CallRepository {
         if (id != null) CALLS.remove(id);
     }
 
+    static Call localCall(String callID) { return CALLS.get(callID); }
+
     public static String firstId() {
         return idForAction("end");
     }

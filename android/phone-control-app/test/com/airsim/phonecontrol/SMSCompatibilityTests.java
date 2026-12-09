@@ -58,15 +58,22 @@ public final class SMSCompatibilityTests {
         }, 1));
         SMSCommandExecutor.setPrivilegedSender((n,b,s) -> { privilegedCalls[0]++; return "ok:1"; });
         var command = new AgentCommand("fixture", "send_sms", "", "10086", "synthetic", "");
+        int[] history={0};
+        SMSCommandExecutor.setSuccessObserver((sentCommand,sub,started)->{history[0]++;if(sub<0||started<=0)throw new AssertionError("lost actual SIM/history time");});
         if (!SMSCommandExecutor.execute(sendContext, command).success())
             throw new AssertionError("VoWLAN/cloud shared executor blocked before dispatch");
         if (!SMSCommandExecutor.sendFromVoBLE(sendContext,"fixture2","10086","synthetic","").equals("ok:1"))
             throw new AssertionError("VoBLE adapter blocked before dispatch");
         if (privilegedCalls[0] != 2) throw new AssertionError("fallback was not exactly once per intent");
+        if(history[0]!=2)throw new AssertionError("confirmed remote sends missing native history hook");
+        SMSCommandExecutor.setSuccessObserver((sentCommand,sub,started)->{throw new IllegalStateException("provider unavailable");});
+        if(!SMSCommandExecutor.execute(sendContext,command).success())throw new AssertionError("history failure changed sent receipt");
+        if(privilegedCalls[0]!=3)throw new AssertionError("history failure caused a resend");
         SMSCommandExecutor.setRootSender((n,b,s) -> "error:send_unknown:IOException");
         if (SMSCommandExecutor.execute(sendContext, command).success()) throw new AssertionError("unknown falsely accepted");
         SMSCommandExecutor.sendFromVoBLE(sendContext,"fixture3","10086","synthetic","");
-        if (privilegedCalls[0] != 2) throw new AssertionError("ambiguous send retried on another sender");
+        if (privilegedCalls[0] != 3) throw new AssertionError("ambiguous send retried on another sender");
+        SMSCommandExecutor.setSuccessObserver(null);
         SMSCommandExecutor.setRootSender(null);
         SMSCommandExecutor.setPrivilegedSender(null);
         System.out.println("SMSCompatibilityTests passed (API 29–35, shared executor and VoBLE fallback, no SMS sent)");

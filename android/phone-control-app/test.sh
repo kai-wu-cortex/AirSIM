@@ -418,3 +418,9 @@ sh "$ROOT/test-e2e-sms.sh"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
 
 sh "$ROOT/test-diagnostic-dial.sh"
+
+# Native UI controls reuse the actual Telecom repository without extending the remote protocol.
+"$JAVAC" --release 17 -cp "$OUT" -d "$OUT" "$ROOT/src/com/airsim/phonecontrol/LocalCallController.java" "$ROOT/test/com/airsim/phonecontrol/LocalCallControllerTests.java"
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.LocalCallControllerTests
+sh "$ROOT/test-local-phone.sh"
+sh "$ROOT/test-native-messaging.sh"

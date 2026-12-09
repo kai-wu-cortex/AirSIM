@@ -29,6 +29,15 @@ public final class SMSCommandExecutor {
         String send(String destination, String body, int subscriptionId);
     }
 
+    interface SuccessObserver { void confirmed(AgentCommand command,int subscription,long startedAt); }
+    private static volatile SuccessObserver successObserver;
+    static void setSuccessObserver(SuccessObserver observer){successObserver=observer;}
+    private static AgentCommandDispatcher.Result confirmed(AgentCommand command,int subscription,long startedAt,int segments){
+        SuccessObserver observer=successObserver;
+        if(observer!=null)try{observer.confirmed(command,subscription,startedAt);}catch(RuntimeException e){BridgeLog.error("local_remote_sms_history_failed",e);}
+        return AgentCommandDispatcher.Result.success(segments);
+    }
+
     private static volatile PrivilegedSender privilegedSender;
     private static volatile RootSender rootSender;
 
@@ -51,6 +60,7 @@ public final class SMSCommandExecutor {
     }
 
     static AgentCommandDispatcher.Result execute(Context context, AgentCommand command) {
+        long startedAt=System.currentTimeMillis();
         String destination = SMSPayloadPolicy.normalizeDestination(command.number);
         if (destination.isEmpty() || !SMSPayloadPolicy.validBody(command.message)) {
             return AgentCommandDispatcher.Result.failure("号码或短信内容无效");
@@ -87,7 +97,7 @@ public final class SMSCommandExecutor {
                     SmsSendConfirmationGate.disarm();
                     int segments = segments(result);
                     BridgeLog.info("sms_send_root accepted segments=" + segments);
-                    return AgentCommandDispatcher.Result.success(segments);
+                    return confirmed(command,subscriptionID,startedAt,segments);
                 }
                 if (!SMSPrivilegedResult.mayFallback(result)) {
                     SmsSendConfirmationGate.disarm();
@@ -104,7 +114,7 @@ public final class SMSCommandExecutor {
                     SmsSendConfirmationGate.disarm();
                     int segments = segments(result);
                     BridgeLog.info("sms_send_shizuku accepted segments=" + segments);
-                    return AgentCommandDispatcher.Result.success(segments);
+                    return confirmed(command,subscriptionID,startedAt,segments);
                 }
                 if (!SMSPrivilegedResult.mayFallback(result)) {
                     SmsSendConfirmationGate.disarm();
@@ -187,7 +197,7 @@ public final class SMSCommandExecutor {
                 }
                 SmsSendConfirmationGate.disarm();
                 BridgeLog.info("sms_send_confirmed trace=" + trace + " segments=" + parts.size());
-                return AgentCommandDispatcher.Result.success(parts.size());
+                return confirmed(command,subscriptionID,startedAt,parts.size());
             } finally {
                 SmsSendConfirmationGate.disarm();
                 for (PendingIntent intent : sentIntents) intent.cancel();

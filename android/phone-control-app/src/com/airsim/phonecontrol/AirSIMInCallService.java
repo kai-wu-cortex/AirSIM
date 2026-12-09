@@ -158,6 +158,8 @@ public final class AirSIMInCallService extends InCallService {
                 liveCalls.toString() + transports, transports);
 	}
 
+    @Override public void onBringToForeground(boolean showDialpad){super.onBringToForeground(showDialpad);String id=CallRepository.firstId();if(!id.isEmpty())showFullScreenIncoming(id);}
+
     private void showFullScreenIncoming(String callId) {
         try {
             Intent intent = new Intent(this, CallScreenActivity.class)
@@ -170,6 +172,23 @@ public final class AirSIMInCallService extends InCallService {
         } catch (RuntimeException error) {
             BridgeLog.error("incoming_full_screen_failed", error);
         }
+    }
+
+    static android.telecom.CallAudioState localAudioState() {
+        AirSIMInCallService active = instance;
+        return active == null ? null : active.getCallAudioState();
+    }
+    static void localMicrophoneMuted(boolean muted) {
+        AirSIMInCallService active = instance;
+        if (active == null) throw new IllegalStateException("通话音频服务尚未连接");
+        active.setMuted(muted);
+    }
+    static void localAudioRoute(int route) {
+        AirSIMInCallService active = instance;
+        android.telecom.CallAudioState state = localAudioState();
+        if (active == null || state == null || (state.getSupportedRouteMask() & route) == 0)
+            throw new IllegalStateException("该音频设备当前不可用");
+        active.setAudioRoute(route);
     }
 
     public static void refreshAudioPolicy() {

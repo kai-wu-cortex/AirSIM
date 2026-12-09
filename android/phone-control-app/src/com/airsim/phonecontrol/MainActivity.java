@@ -200,11 +200,7 @@ public final class MainActivity extends Activity {
             try { showPage(Page.valueOf(state.getString("local_page", "STATUS"))); }
             catch (IllegalArgumentException ignored) { }
         }
-        Uri data = getIntent().getData();
-        if (Intent.ACTION_DIAL.equals(getIntent().getAction()) && data != null) {
-            showPage(Page.CALLS);
-            if (number != null) number.setText(data.getSchemeSpecificPart());
-        }
+        handleLocalIntent(getIntent());
         refreshStatus();
         refreshAgent();
 		String[] missingPermissions = RuntimePermissionPolicy.missingPermissions(
@@ -220,18 +216,18 @@ public final class MainActivity extends Activity {
 						== PackageManager.PERMISSION_GRANTED,
 				Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
 						== PackageManager.PERMISSION_GRANTED);
-		if (missingPermissions.length > 0) {
+		if (missingPermissions.length > 0 && !localPhonePage()) {
             requestPermissions(missingPermissions, 101);
-		} else {
+		} else if(!localPhonePage()) {
 			requestOptionalSMSPermission();
-		}
+		} else {startupSetupPending=true;}
     }
 
 	@Override public void onRequestPermissionsResult(
 			int requestCode, String[] permissions, int[] grantResults) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == LocalPhonePanel.READ_PERMISSION && localPhonePanel != null) localPhonePanel.refresh();
-		if (requestCode == 101) requestOptionalSMSPermission();
+		if (requestCode == 101 && !localPhonePage()) requestOptionalSMSPermission();
 		if (requestCode == 101 && hasVoBLEPermissions()) {
 			com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
 		}
@@ -381,7 +377,7 @@ public final class MainActivity extends Activity {
         updateNavigation();
         if (localPhonePanel != null && resumed) localPhonePanel.resume();
         if (page == Page.DEBUG && realtimeLogging) handler.post(debugRefresh);
-        if ((page == Page.STATUS || page == Page.SETTINGS) && resumed) pcmStatusPoller.start();
+        if ((page == Page.STATUS || page == Page.SETTINGS) && resumed) {pcmStatusPoller.start();if(startupSetupPending) scheduleStartupSetup();}
     }
 
     private void updateNavigation() {
@@ -656,6 +652,13 @@ public final class MainActivity extends Activity {
         root.addView(pageTitle("设置", null));
 
         boolean standaloneRuntime = RuntimeMode.isStandalone(this);
+        if(standaloneRuntime){
+            root.addView(sectionTitle("本机电话与短信"),matchWithTop(18));
+            LinearLayout nativeCard=card(SURFACE,22);nativeCard.setOrientation(LinearLayout.VERTICAL);nativeCard.setPadding(dp(16),dp(16),dp(16),dp(16));
+            TextView dialRole=secondaryButton(dialerRoleHeld()?"已是默认电话应用":"设为默认电话应用");dialRole.setOnClickListener(v->requestDialerRole());nativeCard.addView(dialRole);
+            TextView smsRole=secondaryButton(DefaultSMSRole.held(this)?"已是默认短信应用":"设为默认短信应用");smsRole.setOnClickListener(v->DefaultSMSRole.request(this));nativeCard.addView(smsRole,matchWithTop(8));
+            nativeCard.addView(description("由系统确认后接管本机电话或短信；可随时在系统默认应用设置中更改。彩信下载与发送可能产生运营商费用。"),matchWithTop(8));TextView licenses=secondaryButton("彩信组件开源许可");licenses.setOnClickListener(v->{int res=getResources().getIdentifier("aosp_mms_license","raw",getPackageName());try(java.io.InputStream in=getResources().openRawResource(res)){java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);new AlertDialog.Builder(this).setTitle("Apache License 2.0").setMessage(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).setPositiveButton("关闭",null).show();}catch(java.io.IOException error){toast("许可文本暂时无法打开");}});nativeCard.addView(licenses,matchWithTop(8));root.addView(nativeCard,matchWithTop(10));
+        }
         root.addView(sectionTitle(RuntimeMode.agentLabel(this)), matchWithTop(18));
         LinearLayout agentCard = card(SURFACE, 22);
         agentCard.setOrientation(LinearLayout.VERTICAL);
@@ -1465,6 +1468,21 @@ public final class MainActivity extends Activity {
         return block;
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent); setIntent(intent); handleLocalIntent(intent);
+    }
+    private void handleLocalIntent(Intent intent) {
+        if (intent == null || !RuntimeMode.isStandalone(this)) return;
+        String page = intent.getStringExtra("local_open_page");
+        if ("MESSAGES".equals(page)) showPage(Page.MESSAGES);
+        else if ("CALLS".equals(page)) showPage(Page.CALLS);
+        Uri data = intent.getData();
+        if ((Intent.ACTION_DIAL.equals(intent.getAction()) || Intent.ACTION_VIEW.equals(intent.getAction()))
+                && data != null && "tel".equals(data.getScheme())) {
+            showPage(Page.CALLS); if (number != null) number.setText(data.getSchemeSpecificPart());
+        }
+    }
+
     private boolean placeSystemCall() {
         String value = number == null ? "" : number.getText().toString().trim();
         if (value.isEmpty()) { toast("请输入号码"); return false; }
@@ -1504,10 +1522,12 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("取消", null).show();
     }
 
+    private boolean localPhonePage(){return RuntimeMode.isStandalone(this)&&(currentPage==Page.CALLS||currentPage==Page.MESSAGES);}
+
     private void continueStartupSetup() {
         if (isFinishing() || isDestroyed() || startupSetupInFlight) return;
         startupSetupPending = true;
-        if (!resumed) return;
+        if (!resumed || localPhonePage()) return;
         if (appUpdates.showStartupNotes(this::continueStartupSetup)) return;
         ShizukuBridgeManager shizuku = ShizukuBridgeManager.get(this);
         ShizukuBridgeManager.StartupSnapshot snapshot = shizuku.startupSnapshot();
@@ -1631,6 +1651,7 @@ public final class MainActivity extends Activity {
     }
 
     private void continueAfterSystemRoleRequest() {
+        if(localPhonePage()){startupSetupInFlight=false;if(!dialerRoleHeld())toast("未更改默认电话应用，可稍后重新选择");return;}
         ShizukuBridgeManager shizuku = ShizukuBridgeManager.get(this);
         switch (DialerRoleSetupPolicy.afterSystemRequest(
                 dialerRoleHeld(), shizuku.dialerRoleAutomationAvailable())) {

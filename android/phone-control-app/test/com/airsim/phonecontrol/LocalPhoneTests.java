@@ -42,6 +42,30 @@ public final class LocalPhoneTests {
         check(context.getSharedPreferences("standalone_sms",0).getString("records","absent").equals("absent"),"UI store cannot consume host queue");
         store.reserve("10000","expired","",-1,now-121000);
         check(store.outgoing().get(2).state().equals("unconfirmed"),"abandoned pending never displays success");
+        store.draft("+8613800138000","draft survives reopen");
+        check(new LocalPhoneStore(context.reopen()).draft("13800138000").equals("draft survives reopen"),"durable normalized draft");
+        store.link(id,"sms-991");check(new LocalPhoneStore(context.reopen()).links().get(id).equals("sms-991"),"exact provider link survives restart");
+        store.hide(id);check(new LocalPhoneStore(context.reopen()).hidden().contains(id),"deletion tombstone survives restart");
+        String pending=store.reserve("10002","keep reservation","",-1,now);store.hide(pending);
+        try{store.reserve("10002","keep reservation","",-1,now+1);throw new AssertionError("deleting pending bypasses reservation");}catch(IllegalStateException expected){checks++;}
+        store.state(pending,"failed");store.reserve("10002","keep reservation","",-1,now+2);checks++;
+        check(LocalMessagingPolicy.recipients("2025550101;2025550102;2025550101").size()==2,"group recipient dedup");
+        try{LocalMessagingPolicy.recipients("not-a-number");throw new AssertionError("invalid recipient");}catch(IllegalArgumentException expected){checks++;}
+        try{LocalMessagingPolicy.providerID("sms-1/../2");throw new AssertionError("provider ID traversal");}catch(IllegalArgumentException expected){checks++;}
+        check(LocalMessagingPolicy.providerID("sms-42")==42,"exact provider ID");
+        check(LocalSMSReceiptState.reduce(new int[]{-1,-1},new int[]{-1,-1}).equals("sending"),"no guessed success");
+        check(LocalSMSReceiptState.reduce(new int[]{1,-1},new int[]{-1,-1}).equals("sending"),"wait for every segment");
+        check(LocalSMSReceiptState.reduce(new int[]{1,1},new int[]{-1,-1}).equals("sent"),"sent does not imply delivered");
+        check(LocalSMSReceiptState.reduce(new int[]{1,1},new int[]{1,-1}).equals("sent"),"partial delivery is not full delivery");
+        check(LocalSMSReceiptState.reduce(new int[]{-1,-1},new int[]{1,1}).equals("delivered"),"delivery may arrive before sent callback");
+        check(LocalSMSReceiptState.reduce(new int[]{1,1},new int[]{1,1}).equals("delivered"),"late sent receipt cannot downgrade delivery");
+        check(LocalSMSReceiptState.reduce(new int[]{1,1},new int[]{0,1}).equals("undelivered"),"delivery failure not labelled send failure");
+        check(LocalSMSReceiptState.reduce(new int[]{1,0},new int[]{-1,-1}).equals("failed"),"partial send failure remains failure");
+        check(LocalSMSReceiptState.delivery(-1,-1)==-1,"missing PDU cannot prove delivery");
+        check(LocalSMSReceiptState.delivery(-1,32)==-1,"carrier temporary delivery report remains pending");
+        check(LocalSMSReceiptState.delivery(-1,64)==0,"carrier permanent error");
+        check(LocalSMSReceiptState.delivery(-1,0)==1,"successful TP status");
+        check(LocalSMSReceiptState.delivery(4,0)==0,"unsuccessful callback is not delivery");
         context.getSharedPreferences("local_phone_ui",0).failCommit=true;
         try{store.reserve("10001","write fails","",-1,now);throw new AssertionError("send allowed without reservation");}catch(IllegalStateException expected){checks++;}
         context.getSharedPreferences("local_phone_ui",0).failCommit=false;
