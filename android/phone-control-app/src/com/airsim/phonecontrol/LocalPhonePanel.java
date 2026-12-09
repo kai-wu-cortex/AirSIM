@@ -30,9 +30,15 @@ final class LocalPhonePanel {
     private String query="";
     private final Runnable tick=new Runnable(){public void run(){if(!closed&&observing){refreshCallState();handler.postDelayed(this,1000);}}};
     private EditText number;
-    private Runnable dial;
+    private java.util.function.BooleanSupplier dial;
+    private final LocalDialFeedback dialFeedback = new LocalDialFeedback();
+    private CallRepository.OutgoingCallObservation dialObservation;
+    private String dialCallID = "";
+    private TextView dialButton, dialStatus;
+    private ProgressBar dialProgress;
+    private Runnable showKeypad;
     LocalPhonePanel(Activity activity,boolean sms){this.activity=activity;this.sms=sms;root=LocalPhoneUI.column(activity);root.setPadding(dp(18),dp(18),dp(18),dp(24));root.setBackgroundColor(LocalPhoneUI.bg(activity));list=LocalPhoneUI.column(activity);view=LocalPhoneUI.scroll(activity,root);list.addView(LocalPhoneUI.text(activity,sms?"正在读取短信…":"正在读取通话记录…",14,LocalPhoneUI.muted(activity)),LocalPhoneUI.top(activity,16));}
-    View calls(EditText input,Runnable dial,Runnable chooseSIM,Runnable role){
+    View calls(EditText input,java.util.function.BooleanSupplier dial,Runnable chooseSIM,Runnable role){
         this.number=input;this.dial=dial;
         LinearLayout heading=LocalPhoneUI.row(activity);
         heading.addView(LocalPhoneUI.title(activity,"电话"),new LinearLayout.LayoutParams(0,-2,1));
@@ -58,11 +64,20 @@ final class LocalPhonePanel {
                 LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);p.setMargins(dp(4),0,dp(4),0);line.addView(cell,p);
             }pad.addView(line,LocalPhoneUI.top(activity,8));
         }
-        LinearLayout actions=LocalPhoneUI.row(activity);TextView call=LocalPhoneUI.button(activity,"拨打",true);LocalPhoneUI.leadingIcon(call,"call",LocalPhoneUI.onAccent(activity));call.setMinHeight(dp(64));call.setTextSize(18);call.setOnClickListener(v->dial.run());actions.addView(call,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout actions=LocalPhoneUI.row(activity);TextView call=LocalPhoneUI.button(activity,"拨打",true);LocalPhoneUI.leadingIcon(call,"call",LocalPhoneUI.onAccent(activity));call.setMinHeight(dp(64));call.setTextSize(18);dialButton=call;call.setOnClickListener(v->submitDial());actions.addView(call,new LinearLayout.LayoutParams(0,-2,1));
         TextView delete=LocalPhoneUI.iconButton(activity,"delete","删除号码，长按清空",false);delete.setPadding(dp(20),dp(20),dp(20),dp(20));delete.setOnClickListener(v->{int end=Math.max(0,input.getSelectionStart());if(end>0)input.getText().delete(end-1,end);});delete.setOnLongClickListener(v->{input.setText("");return true;});LinearLayout.LayoutParams del=new LinearLayout.LayoutParams(dp(64),dp(64));del.setMarginStart(dp(12));actions.addView(delete,del);pad.addView(actions,LocalPhoneUI.top(activity,20));
+        LinearLayout feedback=LocalPhoneUI.row(activity);
+        dialProgress=new ProgressBar(activity);dialProgress.setIndeterminate(true);
+        dialProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(LocalPhoneUI.accent(activity)));
+        feedback.addView(dialProgress,new LinearLayout.LayoutParams(dp(24),dp(24)));
+        dialStatus=LocalPhoneUI.text(activity,"",14,LocalPhoneUI.muted(activity));
+        dialStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams statusLayout=new LinearLayout.LayoutParams(0,-2,1);statusLayout.setMarginStart(dp(12));
+        feedback.addView(dialStatus,statusLayout);pad.addView(feedback,LocalPhoneUI.top(activity,12));
         callState=LocalPhoneUI.button(activity,"返回当前通话",false);callState.setOnClickListener(v->{String id=CallRepository.firstId();if(!id.isEmpty())activity.startActivity(new Intent(activity,CallScreenActivity.class).putExtra(CallScreenActivity.EXTRA_CALL_ID,id));});pad.addView(callState,LocalPhoneUI.top(activity,12));refreshCallState();
         root.addView(pad);root.addView(list,LocalPhoneUI.top(activity,16));list.setVisibility(View.GONE);
         Runnable selectPad=()->{pad.setVisibility(View.VISIBLE);list.setVisibility(View.GONE);segment(keypad,true);segment(recent,false);};
+        showKeypad=selectPad;
         keypad.setOnClickListener(v->selectPad.run());recent.setOnClickListener(v->{pad.setVisibility(View.GONE);list.setVisibility(View.VISIBLE);segment(keypad,false);segment(recent,true);});selectPad.run();refresh();return view;
     }
     private void segment(TextView item,boolean selected){item.setSelected(selected);item.setTextColor(selected?LocalPhoneUI.onContainer(activity):LocalPhoneUI.muted(activity));item.setBackground(LocalPhoneUI.ripple(activity,selected?LocalPhoneUI.container(activity):android.graphics.Color.TRANSPARENT,24));}
@@ -76,9 +91,37 @@ final class LocalPhonePanel {
     }
     private void insert(String s){int start=Math.max(0,number.getSelectionStart()),end=Math.max(start,number.getSelectionEnd());number.getText().replace(start,end,s);}
     void resume(){if(closed)return;if(!observing){try{activity.getContentResolver().registerContentObserver(sms?Telephony.Sms.CONTENT_URI:CallLog.Calls.CONTENT_URI,true,observer);}catch(RuntimeException ignored){}observing=true;}handler.removeCallbacks(tick);handler.post(tick);refresh();}
-    void pause(){if(observing){activity.getContentResolver().unregisterContentObserver(observer);observing=false;}handler.removeCallbacks(tick);generation++;}
-    void close(){pause();closed=true;}
-    private void refreshCallState(){if(callState!=null)callState.setVisibility(CallRepository.firstId().isEmpty()?View.GONE:View.VISIBLE);}
+    void pause(){if(observing){activity.getContentResolver().unregisterContentObserver(observer);observing=false;}handler.removeCallbacks(tick);if(dialProgress!=null)dialProgress.setVisibility(View.GONE);generation++;}
+    void close(){pause();closed=true;if(dialObservation!=null){dialObservation.close();dialObservation=null;}}
+    private void submitDial() {
+        if (!dialFeedback.begin(SystemClock.elapsedRealtime())) return;
+        if (dialObservation != null) dialObservation.close();
+        dialCallID = "";
+        dialObservation = CallRepository.observeOutgoing(number.getText().toString().trim());
+        if (showKeypad != null) showKeypad.run();
+        renderDialFeedback();
+        if (!dial.getAsBoolean()) {
+            dialFeedback.rejected();
+            dialObservation.close(); dialObservation = null;
+        }
+        refreshCallState();
+    }
+    private void refreshCallState(){
+        if(callState!=null)callState.setVisibility(CallRepository.firstId().isEmpty()?View.GONE:View.VISIBLE);
+        if(dialObservation!=null && dialCallID.isEmpty()) dialCallID=dialObservation.matchingCallID();
+        int state=dialCallID.isEmpty()?-1:CallRepository.state(dialCallID);
+        dialFeedback.update(SystemClock.elapsedRealtime(),state!=-1,TelecomStateMapper.toWireState(state));
+        if(!dialFeedback.busy() && dialObservation!=null){dialObservation.close();dialObservation=null;}
+        renderDialFeedback();
+    }
+    private void renderDialFeedback(){
+        if(dialButton==null)return;
+        dialButton.setEnabled(!dialFeedback.busy());
+        dialButton.setText(dialFeedback.animating()?"正在拨号…":dialFeedback.busy()?"通话中":"拨打");
+        dialButton.setAlpha(dialFeedback.busy()?0.7f:1f);
+        if(dialStatus!=null && !dialFeedback.label().contentEquals(dialStatus.getText())) dialStatus.setText(dialFeedback.label());
+        if(dialProgress!=null)dialProgress.setVisibility(dialFeedback.animating() && observing?View.VISIBLE:View.GONE);
+    }
     void refresh(){if(closed)return;int token=++generation;String permission=sms?Manifest.permission.READ_SMS:Manifest.permission.READ_CALL_LOG;
         if(activity.checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED){list.removeAllViews();TextView grant=LocalPhoneUI.button(activity,sms?"授权读取本机短信":"授权读取通话记录",false);grant.setOnClickListener(v->activity.requestPermissions(new String[]{permission},READ_PERMISSION));list.addView(grant);if(sms)list.addView(LocalPhoneUI.text(activity,"可先写短信；读取授权不会改变默认短信应用。",14,LocalPhoneUI.muted(activity)),LocalPhoneUI.top(activity,8));return;}
         READS.execute(()->{try{Object rows=sms?LocalPhonePresentation.threads(LocalPhoneData.messages(activity)):LocalPhoneData.recents(activity);activity.runOnUiThread(()->{if(closed||token!=generation||activity.isDestroyed())return;render(rows);});}catch(RuntimeException e){activity.runOnUiThread(()->{if(closed||token!=generation)return;list.removeAllViews();list.addView(LocalPhoneUI.text(activity,"暂时无法读取，请检查系统权限后重试。",15,LocalPhoneUI.muted(activity)));TextView retry=LocalPhoneUI.button(activity,"重试",false);retry.setOnClickListener(v->refresh());list.addView(retry);});}});
@@ -98,7 +141,7 @@ final class LocalPhonePanel {
         }}else{for(var row:(List<LocalPhoneData.Recent>)data){
             LinearLayout cell=LocalPhoneUI.card(activity);String label=row.name()==null||row.name().isEmpty()?row.number():row.name();TextView title=LocalPhoneUI.text(activity,label==null||label.isEmpty()?"未知号码":label,18,row.type()==3?LocalPhoneUI.error(activity):LocalPhoneUI.textColor(activity));LocalPhoneUI.leadingIcon(title,"call",row.type()==3?LocalPhoneUI.error(activity):LocalPhoneUI.muted(activity));cell.addView(title);
             String direction=switch(row.type()){case 1->"呼入";case 2->"呼出";case 3->"未接来电";case 5->"已拒接";default->"通话";};cell.addView(LocalPhoneUI.text(activity,direction+" · "+LocalPhonePresentation.time(row.date())+" · "+row.duration()+" 秒",14,LocalPhoneUI.muted(activity)),LocalPhoneUI.top(activity,6));cell.setFocusable(true);
-            cell.setOnClickListener(v->{String value=row.number();if(value==null||SMSPayloadPolicy.normalizeDestination(value).isEmpty())return;new AlertDialog.Builder(activity).setTitle(value).setItems(new String[]{"拨打","发送短信","复制号码"},(d,i)->{if(i==0){number.setText(value);number.setSelection(value.length());dial.run();}else if(i==1)openSMS(value);else activity.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("号码",value));}).show();});list.addView(cell,LocalPhoneUI.top(activity,8));
+            cell.setOnClickListener(v->{String value=row.number();if(value==null||SMSPayloadPolicy.normalizeDestination(value).isEmpty())return;new AlertDialog.Builder(activity).setTitle(value).setItems(new String[]{"拨打","发送短信","复制号码"},(d,i)->{if(i==0){number.setText(value);number.setSelection(value.length());submitDial();}else if(i==1)openSMS(value);else activity.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("号码",value));}).show();});list.addView(cell,LocalPhoneUI.top(activity,8));
         }}
         if(list.getChildCount()==0){LinearLayout empty=LocalPhoneUI.card(activity);empty.setGravity(Gravity.CENTER);empty.setPadding(dp(24),dp(40),dp(24),dp(40));TextView title=LocalPhoneUI.text(activity,sms?(query.isEmpty()?"暂无短信":"没有找到短信"):"暂无通话记录",20,LocalPhoneUI.textColor(activity));empty.addView(title);TextView help=LocalPhoneUI.text(activity,sms?(query.isEmpty()?"收到的短信会显示在这里":"试试其他号码或关键词"):"拨出或接听后，可在这里查看",14,LocalPhoneUI.muted(activity));help.setGravity(Gravity.CENTER);empty.addView(help,LocalPhoneUI.top(activity,8));list.addView(empty,LocalPhoneUI.top(activity,16));}
         view.post(()->view.scrollTo(0,y));

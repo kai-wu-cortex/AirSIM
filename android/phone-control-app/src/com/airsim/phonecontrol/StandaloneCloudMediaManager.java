@@ -492,6 +492,8 @@ final class StandaloneCloudMediaManager implements Closeable {
             Socket connection = null;
             Boolean receiveOnly = null;
             boolean earlyFailed = false;
+            int pcmAttempt = 0;
+            long lastDiagnostic = 0;
             try {
                 while (running && webSocket == owner && mediaStarted && relayGeneration.isCurrent()) {
                     bindOutgoing(descriptor);
@@ -518,17 +520,22 @@ final class StandaloneCloudMediaManager implements Closeable {
                         final boolean rxOnly = early;
                         if (!rxOnly && startupDeadline == 0) startupDeadline = System.nanoTime() + 45_000_000_000L;
                         final Socket next = new Socket();
+                        String pcmPhase = "connect";
+                        pcmAttempt++;
                         try {
                             next.connect(pcmEndpoint, 2_000);
                             next.setTcpNoDelay(true); next.setSoTimeout(5_000);
                             OutputStream output = next.getOutputStream();
                             output.write((rxOnly ? "AIRSIMRX01\n" : "AIRSIMPCM1\n").getBytes(StandardCharsets.US_ASCII));
                             output.flush();
+                            pcmPhase = "handshake";
                             byte[] ready = new byte[11];
                             new DataInputStream(next.getInputStream()).readFully(ready);
                             if (!"AIRSIMREADY".equals(new String(ready, StandardCharsets.US_ASCII)))
                                 throw new java.io.IOException("PCM handshake failed");
                             next.setSoTimeout(0);
+                            pcmPhase = "stream_setup";
+                            BridgeLog.info("standalone_pcm_ready attempt=" + pcmAttempt + " receive_only=" + rxOnly);
                             synchronized (this) {
                                 if (!running || webSocket != owner || !mediaStarted
                                         || (rxOnly ? !earlyEligible() : !duplexEligible())) {
@@ -544,10 +551,14 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     if (!running || pcm != next || webSocket != owner
                                             || (rxOnly ? !earlyEligible() : !duplexEligible())) return;
                                     owner.writeBinary(encodePCM(frame));
-                                    if (first[0]) { first[0] = false; owner.writeText(status("pcm_first_frame", "")); }
+                                    if (first[0]) {
+                                        first[0] = false;
+                                        BridgeLog.info("standalone_pcm_first_frame receive_only=" + rxOnly);
+                                        owner.writeText(status("pcm_first_frame", ""));
+                                    }
                                 }, error -> {
                                     if (running && pcm == next && webSocket == owner) {
-                                        BridgeLog.error("standalone_pcm_bridge_failed", error);
+                                        BridgeLog.error("standalone_pcm_bridge_failed phase=stream", error);
                                         // Keep signaling alive even when optional early media fails.
                                         closeSocket(next);
                                     }
@@ -558,6 +569,13 @@ final class StandaloneCloudMediaManager implements Closeable {
                             connection = next; receiveOnly = rxOnly;
                         } catch (Exception error) {
                             closeSocket(next);
+                            long now = System.nanoTime();
+                            if (pcmAttempt == 1 || now - lastDiagnostic >= 5_000_000_000L || rxOnly
+                                    || now > startupDeadline) {
+                                lastDiagnostic = now;
+                                BridgeLog.error("standalone_pcm_start_failed phase=" + pcmPhase
+                                        + " attempt=" + pcmAttempt + " receive_only=" + rxOnly, error);
+                            }
                             if (rxOnly) {
                                 earlyFailed = true;
                                 owner.writeText(status("early_media_unavailable", "此设备未提供可用的运营商下行音频"));

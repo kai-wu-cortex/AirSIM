@@ -63,6 +63,12 @@
             android:exported="true"
             android:grantUriPermissions="false" />
 
+        <provider
+            android:name="com.airsim.phonecontrol.DiagnosticExportProvider"
+            android:authorities="com.airsim.phonecontrol.diagnostic-exports"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true">

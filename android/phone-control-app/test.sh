@@ -416,3 +416,5 @@ sh "$ROOT/test-e2e-sms.sh"
     "$ROOT/src/com/airsim/phonecontrol/voble/VoBLERecoveryRequest.java" \
     "$ROOT/test/com/airsim/phonecontrol/ServiceStartupTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
+
+sh "$ROOT/test-diagnostic-dial.sh"

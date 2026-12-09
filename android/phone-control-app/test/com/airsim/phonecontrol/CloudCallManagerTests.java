@@ -35,6 +35,8 @@ public final class CloudCallManagerTests {
         carrierActiveDoesNotWaitForPCMAndReplays();
         carrierEventBypassesBlockedPCMAndHTTP();
         carrierPollingRecoversDroppedEventWithoutPCM();
+        pcmFailureReportsPhase(false);
+        pcmFailureReportsPhase(true);
         cloudEarlyMediaTransitionsOnlyOnTelecomActive();
         System.out.println("CloudCallManagerTests passed");
     }
@@ -416,6 +418,40 @@ public final class CloudCallManagerTests {
             }
             pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
         } finally { CallRepository.remove(call); RuntimeMode.standalone = false; threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
+    }
+
+    private static void pcmFailureReportsPhase(boolean handshake) throws Exception {
+        BridgeLog.messages.clear();
+        var call = new android.telecom.Call(android.telecom.Call.STATE_ACTIVE, 1, "5550100");
+        String id = CallRepository.add(call);
+        var threads = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var f = new Fixture(id);
+             var server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            set(f.manager, "pcmEndpoint", new java.net.InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
+            if (!handshake) server.close();
+            Object session = f.active();
+            var owner = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", owner);
+            set(session, "mediaStarted", true);
+            var run = session.getClass().getDeclaredMethod("runPCM", StandaloneWebSocket.class); run.setAccessible(true);
+            var pump = threads.submit(() -> { try { run.invoke(session, owner); } catch (Exception e) { throw new RuntimeException(e); } });
+            try {
+                if (handshake) {
+                    server.setSoTimeout(3000);
+                    try (var socket = server.accept()) {
+                        socket.setSoTimeout(3000);
+                        check(socket.getInputStream().readNBytes(11).length == 11, "PCM handshake requested");
+                        socket.getOutputStream().write("NOT_PCM_RDY".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    }
+                }
+                String phase = handshake ? "handshake" : "connect";
+                await(() -> BridgeLog.messages.stream().anyMatch(m -> m.contains("standalone_pcm_start_failed phase=" + phase)),
+                        "failure diagnosis must distinguish " + phase);
+                check(activeCount(owner) == 1, "diagnostic failure must preserve independent carrier state");
+                check(owner.frames.get() == 0, "failed PCM cannot fabricate audio");
+            } finally { ((java.io.Closeable)session).close(); }
+            pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } finally { CallRepository.remove(call); threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
     }
 
     private static void carrierPollingRecoversDroppedEventWithoutPCM() throws Exception {

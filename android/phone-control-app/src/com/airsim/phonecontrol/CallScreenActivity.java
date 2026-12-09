@@ -29,6 +29,7 @@ public final class CallScreenActivity extends Activity {
     private Button answer;
     private Button reject;
     private Button end;
+    private android.widget.ProgressBar dialing;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -56,6 +57,12 @@ public final class CallScreenActivity extends Activity {
         LinearLayout.LayoutParams detailLayout = new LinearLayout.LayoutParams(-1, -2);
         detailLayout.topMargin = dp(16);
         root.addView(detail, detailLayout);
+
+        dialing = new android.widget.ProgressBar(this);
+        dialing.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.rgb(170, 190, 215)));
+        LinearLayout.LayoutParams progressLayout = new LinearLayout.LayoutParams(dp(32), dp(32));
+        progressLayout.topMargin = dp(20);
+        root.addView(dialing, progressLayout);
 
         answer = button("接听", Color.rgb(38, 202, 93), "answer");
         reject = button("拒接", Color.rgb(225, 63, 66), "reject");
@@ -93,14 +100,17 @@ public final class CallScreenActivity extends Activity {
             return;
         }
         boolean ringing = "incoming".equals(TelecomStateMapper.toWireState(state));
+        boolean connecting = "dialing".equals(TelecomStateMapper.toWireState(state));
+        dialing.setVisibility(connecting ? View.VISIBLE : View.GONE);
         String number = CallRepository.number(callId);
         title.setText(ringing
                 ? (number.isEmpty() ? "AirSIM 来电" : number)
-                : "AirSIM 通话中");
+                : connecting ? "正在呼叫" : "AirSIM 通话中");
         String modeLabel = AppConfig.MODE_REMOTE_SILENT.equals(AppConfig.mode(this))
                 ? "远端静默" : "本机显示";
         detail.setText(ringing
                 ? modeLabel + " · 可直接在 Android 接听或拒接；iPhone 也在响时可在任一端处理"
+                : connecting ? (number.isEmpty() ? "等待对方接听…" : number + " · 等待接听…")
                 : modeLabel + " · 点按下方按钮挂断");
         answer.setVisibility(ringing ? View.VISIBLE : View.GONE);
         reject.setVisibility(ringing ? View.VISIBLE : View.GONE);

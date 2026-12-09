@@ -1465,19 +1465,21 @@ public final class MainActivity extends Activity {
         return block;
     }
 
-    private void placeSystemCall() {
+    private boolean placeSystemCall() {
         String value = number == null ? "" : number.getText().toString().trim();
-        if (value.isEmpty()) { toast("请输入号码"); return; }
+        if (value.isEmpty()) { toast("请输入号码"); return false; }
         if (!dialerRoleHeld()) {
             toast("请先将 AirSIM 设为默认电话应用");
             requestDialerRole();
-            return;
+            return false;
         }
         try {
             getSystemService(TelecomManager.class).placeCall(Uri.parse("tel:" + value),
                     DefaultCallAccount.dialExtras(this));
+            return true;
         } catch (RuntimeException error) {
             toast(error.getMessage() == null ? "系统拨号失败" : error.getMessage());
+            return false;
         }
     }
 
@@ -2276,33 +2278,36 @@ public final class MainActivity extends Activity {
     }
 
     private void copyDebugLog() {
-        String value = BridgeLog.read();
-        getSystemService(ClipboardManager.class).setPrimaryClip(
-                ClipData.newPlainText("AirSIM Debug Log", value));
-        toast("日志已复制");
+        try {
+            String value = BridgeLog.read();
+            getSystemService(ClipboardManager.class).setPrimaryClip(
+                    ClipData.newPlainText("AirSIM Debug Log", DiagnosticExportFiles.clipboardText(value)));
+            toast(value.length() > 32 * 1024 ? "已复制最近日志；完整日志请使用导出诊断" : "日志已复制");
+        } catch (RuntimeException error) {
+            BridgeLog.error("debug_copy_failed", error);
+            toast("复制失败，请使用导出诊断分享日志文件");
+        }
     }
 
     private void exportDebugLog() {
-        Intent share = new Intent(Intent.ACTION_SEND);
-        share.setType("text/plain");
-        share.putExtra(Intent.EXTRA_SUBJECT, "AirSIM Android 诊断");
-        share.putExtra(Intent.EXTRA_TEXT, BridgeLog.read());
-        startActivity(Intent.createChooser(share, "导出诊断"));
+        shareDiagnosticFile("AirSIM Android 诊断", "导出诊断", BridgeLog.read());
     }
 
-	private void shareCrashReport() {
-		String payload = CrashReportSharePayload.compose(
-				CrashReportStore.read(getFilesDir()), BridgeLog.read());
-		if (payload.isBlank()) {
-			toast("暂无闪退报告");
-			return;
-		}
-		Intent share = new Intent(Intent.ACTION_SEND);
-		share.setType("text/plain");
-		share.putExtra(Intent.EXTRA_SUBJECT, "AirSIM Android 闪退报告");
-		share.putExtra(Intent.EXTRA_TEXT, payload);
-		startActivity(Intent.createChooser(share, "发送闪退报告"));
-	}
+    private void shareCrashReport() {
+        String payload = CrashReportSharePayload.compose(
+                CrashReportStore.read(getFilesDir()), BridgeLog.read());
+        if (payload.isBlank()) { toast("暂无闪退报告"); return; }
+        shareDiagnosticFile("AirSIM Android 闪退报告", "发送闪退报告", payload);
+    }
+
+    private void shareDiagnosticFile(String subject, String chooser, String payload) {
+        try {
+            DiagnosticExportProvider.share(this, subject, chooser, payload);
+        } catch (Exception error) {
+            BridgeLog.error("diagnostic_export_failed", error);
+            toast("无法打开系统分享，请稍后重试；诊断日志仍保存在本机");
+        }
+    }
 
 	private void maybeShowCrashReportPrompt() {
 		if (!resumed || startupSetupInFlight || isFinishing() || isDestroyed()) return;
