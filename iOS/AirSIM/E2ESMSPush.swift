@@ -45,18 +45,19 @@ enum E2ESMSPush {
         // No key can open these, locked keychain or not.
         guard let agentID, let deliveryID = nonEmpty(userInfo["delivery_id"]),
               let envelope = E2ESMS.Envelope(userInfo["e2e"]) else { return .undecryptable }
-        let record: E2EKeyRecord?
+        let records: [E2EKeyRecord]
         do {
-            record = try store.record(agentID: agentID)
+            records = try store.decryptionRecords(agentID: agentID)
         } catch E2EKeyStoreError.locked {
             return .locked(encrypted: true)
         } catch {
             return .undecryptable
         }
-        guard let record,
-              let sms = try? E2ESMS.open(envelope, key: SymmetricKey(data: record.key), deviceID: record.deviceID,
-                                         agentID: agentID, deliveryID: deliveryID) else { return .undecryptable }
-        return .decrypted(sms)
+        for record in records {
+            if let sms = try? E2ESMS.open(envelope, key: SymmetricKey(data: record.key), deviceID: record.deviceID,
+                                         agentID: agentID, deliveryID: deliveryID) { return .decrypted(sms) }
+        }
+        return .undecryptable
     }
 
     static func notification(for outcome: Outcome) -> Notification? {
@@ -66,7 +67,7 @@ enum E2ESMSPush {
             return Notification(title: sender, subtitle: simSlot(sms.simSlot).map { "接收于 \($0)" } ?? "SIM 未知",
                                 body: sms.content, threadIdentifier: thread(for: sender))
         case .undecryptable:
-            return Notification(title: "AirSIM", body: "收到一条加密短信，但无法解密，请在同一 Wi-Fi 下重新配对",
+            return Notification(title: "AirSIM", body: "这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。",
                                 threadIdentifier: nil)
         case .locked(encrypted: true):
             return Notification(title: "AirSIM", body: "解锁 iPhone 后，在 AirSIM 中查看这条短信", threadIdentifier: nil)

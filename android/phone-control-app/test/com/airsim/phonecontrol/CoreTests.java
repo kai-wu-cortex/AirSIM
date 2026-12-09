@@ -2,6 +2,9 @@ package com.airsim.phonecontrol;
 
 public final class CoreTests {
     public static void main(String[] args) throws Exception {
+        assertEquals("jDibwkIUVIvvdoIXT0eaJn0l4zNz-U-HJxitic-U6xo", DirectGatewayRoutes.pairingAcknowledgement(
+                new byte[]{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31}, "session-one", "client-key", "android-A",
+                "{\"device_id\":\"iphone-air\",\"e2e_key\":\"synthetic-test-key\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         assertFailedPCMStartupCanRetryWithoutLosingPermissionChannel();
         assertGatewayListenerCannotMaskFailedStandalonePCM();
         byte[] routeSecret = new byte[32];

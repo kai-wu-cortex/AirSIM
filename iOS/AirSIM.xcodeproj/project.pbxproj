@@ -110,6 +110,7 @@
 		A30000000000000000000001 /* AirSIMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30000000000000000000001 /* AirSIMTests.swift */; };
 		A1E2E0000000000000000002 /* E2ESMSTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000002 /* E2ESMSTests.swift */; };
 		A1E2E0000000000000000005 /* E2ESMSAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000005 /* E2ESMSAppTests.swift */; };
+				A1E2E000000000000000000B /* E2ESMSKeyContinuityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E000000000000000000B /* E2ESMSKeyContinuityTests.swift */; };
 		A30000000000000000000002 /* VoBLEMediaSchedulingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30000000000000000000003 /* VoBLEMediaSchedulingTests.swift */; };
 		A71100000000000000000000 /* AirSIMWidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = B71100000000000000000000 /* AirSIMWidgetSnapshot.swift */; };
 		A71100000000000000000001 /* AirSIMWidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = B71100000000000000000000 /* AirSIMWidgetSnapshot.swift */; };
@@ -275,6 +276,7 @@
 		B30000000000000000000001 /* AirSIMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMTests.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000002 /* E2ESMSTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2ESMSTests.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000005 /* E2ESMSAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2ESMSAppTests.swift; sourceTree = "<group>"; };
+				B1E2E000000000000000000B /* E2ESMSKeyContinuityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2ESMSKeyContinuityTests.swift; sourceTree = "<group>"; };
 		B30000000000000000000003 /* VoBLEMediaSchedulingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoBLEMediaSchedulingTests.swift; sourceTree = "<group>"; };
 		B30000000000000000000002 /* AirSIMTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AirSIMTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B71100000000000000000000 /* AirSIMWidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMWidgetSnapshot.swift; sourceTree = "<group>"; };
@@ -460,6 +462,7 @@
 				B30000000000000000000003 /* VoBLEMediaSchedulingTests.swift */,
 				B1E2E0000000000000000002 /* E2ESMSTests.swift */,
 				B1E2E0000000000000000005 /* E2ESMSAppTests.swift */,
+				B1E2E000000000000000000B /* E2ESMSKeyContinuityTests.swift */,
 			);
 			path = "AirSIMTests";
 			sourceTree = "<group>";
@@ -757,6 +760,7 @@
 				A30000000000000000000002 /* VoBLEMediaSchedulingTests.swift in Sources */,
 				A1E2E0000000000000000002 /* E2ESMSTests.swift in Sources */,
 				A1E2E0000000000000000005 /* E2ESMSAppTests.swift in Sources */,
+				A1E2E000000000000000000B /* E2ESMSKeyContinuityTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

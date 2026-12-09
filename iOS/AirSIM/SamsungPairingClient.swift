@@ -292,11 +292,13 @@ enum SamsungPairingClient {
         let controlPort: UInt16?
         let pcmPort: UInt16?
         let routeProof: String?
+        let registrationProof: String?
         enum CodingKeys: String, CodingKey {
             case configured
             case deviceIDHint = "device_id_hint"
             case agentID = "agent_id"
             case controlPort = "control_port", pcmPort = "pcm_port", routeProof = "route_proof"
+            case registrationProof = "registration_proof"
         }
     }
 
@@ -305,6 +307,7 @@ enum SamsungPairingClient {
         let message: String
         /// The E2E SMS key sealed into the claim, if both sides negotiated one.
         let e2eKey: SymmetricKey?
+        let smsKeyCommitted: Bool
     }
     static func pairDevice(service: SamsungPairingService, code: String,
                            registration: AgentPushRegistration, offerE2E: Bool = false) async throws -> PairedDeviceResult {
@@ -314,7 +317,8 @@ enum SamsungPairingClient {
         guard let agentID = response.agentID, !agentID.isEmpty else { throw SamsungPairingClientError.directGatewayUnavailable }
         PairedAndroidDeviceStore.allowPairing(agentID)
         return PairedDeviceResult(agentID: agentID,
-            message: response.deviceIDHint.map { "配对成功（设备 …\($0)）" } ?? "配对成功", e2eKey: e2eKey)
+            message: response.deviceIDHint.map { "配对成功（设备 …\($0)）" } ?? "配对成功", e2eKey: e2eKey,
+            smsKeyCommitted: response.registrationProof != nil)
     }
     static func pair(service: SamsungPairingService, code: String, registration: AgentPushRegistration) async throws -> String {
         try await pairDevice(service: service, code: code, registration: registration).message
@@ -384,6 +388,16 @@ enum SamsungPairingClient {
         let responseData = try await transport(service.endpoint, body, "POST", "/pair/v1/claim", 25)
         let response = try JSONDecoder().decode(Response.self, from: responseData)
         guard response.configured else { throw SamsungPairingClientError.rejected }
+        if let proof = response.registrationProof {
+            guard let agentID = response.agentID, let encodedSecret = registration.vowlanSecret,
+                  let secret = Data(base64URL: encodedSecret),
+                  try E2EPairingAcknowledgement.confirm(proof, secret: secret, sessionID: service.sessionID,
+                    clientKey: sealed.clientPublicKey.base64URL, agentID: agentID, registration: registrationData,
+                    change: E2EPairingKeyChange.after(localOnly: registration.localMode,
+                        sentKey: e2eKey, deviceID: registration.deviceID)) else {
+                throw SamsungPairingClientError.rejected
+            }
+        }
         return (response, sealed.clientPublicKey.base64URL)
     }
 

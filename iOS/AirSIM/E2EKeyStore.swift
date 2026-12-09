@@ -24,6 +24,7 @@ enum E2EKeyStoreError: Error, Equatable {
 
 protocol E2EKeyStoring: Sendable {
     func record(agentID: String) throws -> E2EKeyRecord?
+    func decryptionRecords(agentID: String) throws -> [E2EKeyRecord]
     func save(_ record: E2EKeyRecord, agentID: String) throws
     func remove(agentID: String)
     func removeAll()
@@ -31,11 +32,36 @@ protocol E2EKeyStoring: Sendable {
     func canStore() -> Bool
 }
 
+extension E2EKeyStoring {
+    func decryptionRecords(agentID: String) throws -> [E2EKeyRecord] {
+        try record(agentID: agentID).map { [$0] } ?? []
+    }
+}
+
+/// Only previously authenticated pairing keys, for delayed encrypted pushes.
+struct E2EKeyHistory: Codable {
+    struct Entry: Codable {
+        let record: E2EKeyRecord
+        let retiredAt: Date
+    }
+    var entries: [Entry] = []
+    static let lifetime: TimeInterval = 7 * 24 * 60 * 60
+    mutating func retire(_ record: E2EKeyRecord, now: Date = Date()) {
+        entries.removeAll { $0.record == record || now.timeIntervalSince($0.retiredAt) > Self.lifetime }
+        entries.insert(Entry(record: record, retiredAt: now), at: 0)
+        entries = Array(entries.prefix(3))
+    }
+    func records(now: Date = Date()) -> [E2EKeyRecord] {
+        entries.filter { now.timeIntervalSince($0.retiredAt) <= Self.lifetime }.map(\.record)
+    }
+}
+
 /// Keeps keys in the keychain group shared with the Notification Service Extension: readable
 /// after the first unlock, never synced and never restored to another device.
 struct KeychainE2EKeyStore: E2EKeyStoring {
     static let shared = KeychainE2EKeyStore()
     private static let service = "airsim.e2e-sms"
+    private static let historyService = "airsim.e2e-sms.history"
 
     /// Expands from `$(AppIdentifierPrefix)airsim.e2e-sms` in Info.plist.
     let accessGroup: String?
@@ -60,12 +86,49 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
     }
 
     func save(_ record: E2EKeyRecord, agentID: String) throws {
+        let previous: E2EKeyRecord?
+        do { previous = try self.record(agentID: agentID) }
+        catch E2EKeyStoreError.unavailable {
+            // A newly authenticated pairing can replace a corrupt old record.
+            // Locked/unentitled keychains still fail, never masquerade as empty.
+            previous = nil
+        }
+        if let previous, previous != record {
+            var history = (try? readHistory(agentID: agentID)) ?? E2EKeyHistory()
+            history.retire(previous)
+            var query = try baseQuery(account: agentID)
+            query[kSecAttrService as String] = Self.historyService
+            try write(JSONEncoder().encode(history), query: query)
+        }
         try write(JSONEncoder().encode(record), query: baseQuery(account: agentID))
+    }
+
+    func decryptionRecords(agentID: String) throws -> [E2EKeyRecord] {
+        let current = try record(agentID: agentID)
+        // An unreadable optional history never blocks the valid current key.
+        let older = (try? readHistory(agentID: agentID).records()) ?? []
+        return (current.map { [$0] } ?? []) + older.filter { $0 != current }
+    }
+
+    private func readHistory(agentID: String) throws -> E2EKeyHistory {
+        var query = try baseQuery(account: agentID)
+        query[kSecAttrService as String] = Self.historyService
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return E2EKeyHistory() }
+        try Self.check(status)
+        guard let data = item as? Data else { throw E2EKeyStoreError.unavailable }
+        return try JSONDecoder().decode(E2EKeyHistory.self, from: data)
     }
 
     func remove(agentID: String) {
         guard let query = try? baseQuery(account: agentID) else { return }
         SecItemDelete(query as CFDictionary)
+        var history = query
+        history[kSecAttrService as String] = Self.historyService
+        SecItemDelete(history as CFDictionary)
     }
 
     func removeAll() {
@@ -76,6 +139,9 @@ struct KeychainE2EKeyStore: E2EKeyStoring {
             kSecAttrAccessGroup as String: accessGroup,
         ]
         SecItemDelete(query as CFDictionary)
+        var history = query
+        history[kSecAttrService as String] = Self.historyService
+        SecItemDelete(history as CFDictionary)
     }
 
     func canStore() -> Bool {

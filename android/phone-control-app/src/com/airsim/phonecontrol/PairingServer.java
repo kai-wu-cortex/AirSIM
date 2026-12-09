@@ -177,6 +177,12 @@ public final class PairingServer implements Closeable {
                     BridgeLog.info("e2e_sms_key_cleared");
                 }
             }
+            byte[] acknowledgementSecret = PairingCrypto.decodeBase64URL(vowlanSecret);
+            try {
+                response.put("registration_proof", DirectGatewayRoutes.pairingAcknowledgement(
+                        acknowledgementSecret, created.id(), claim.getString("client_public_key"),
+                        AndroidAgentIdentity.agentID(context), plaintext));
+            } finally { java.util.Arrays.fill(acknowledgementSecret, (byte) 0); }
             BridgeLog.info("vowlan_pairing_client_saved clients="
                     + VoWLANPairingStore.records(context).size());
             VoWLANGatewayService.start(context);

@@ -6,7 +6,7 @@ import XCTest
 /// sources the Notification Service Extension compiles too. App-side behavior is in E2ESMSAppTests.
 final class E2ESMSTests: XCTestCase {
     private let failureCopy = E2ESMSPush.Notification(
-        title: "AirSIM", body: "收到一条加密短信，但无法解密，请在同一 Wi-Fi 下重新配对", threadIdentifier: nil)
+        title: "AirSIM", body: "这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。", threadIdentifier: nil)
 
     func testSubkeyAndKidMatchNode() {
         let smsIn = E2ESMS.subkey(E2ESMSFixture.key, purpose: "sms-in").withUnsafeBytes { Data($0) }
@@ -329,6 +329,7 @@ enum E2ESMSFixture {
 final class MemoryE2EKeyStore: E2EKeyStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var records: [String: E2EKeyRecord]
+    private var history: [String: E2EKeyHistory] = [:]
     private let failure: E2EKeyStoreError?
 
     init(_ records: [String: E2EKeyRecord] = [:], failure: E2EKeyStoreError? = nil) {
@@ -345,15 +346,23 @@ final class MemoryE2EKeyStore: E2EKeyStoring, @unchecked Sendable {
 
     func save(_ record: E2EKeyRecord, agentID: String) throws {
         if let failure { throw failure }
-        lock.withLock { records[agentID] = record }
+        lock.withLock {
+            if let old = records[agentID], old != record { history[agentID, default: E2EKeyHistory()].retire(old) }
+            records[agentID] = record
+        }
+    }
+
+    func decryptionRecords(agentID: String) throws -> [E2EKeyRecord] {
+        if let failure { throw failure }
+        return lock.withLock { (records[agentID].map { [$0] } ?? []) + (history[agentID]?.records() ?? []) }
     }
 
     func remove(agentID: String) {
-        lock.withLock { records[agentID] = nil }
+        lock.withLock { records[agentID] = nil; history[agentID] = nil }
     }
 
     func removeAll() {
-        lock.withLock { records.removeAll() }
+        lock.withLock { records.removeAll(); history.removeAll() }
     }
 
     func canStore() -> Bool { failure == nil }
