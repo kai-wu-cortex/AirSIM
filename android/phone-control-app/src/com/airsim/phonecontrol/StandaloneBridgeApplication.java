@@ -6,6 +6,7 @@ import android.app.Application;
 public final class StandaloneBridgeApplication extends Application {
     @Override public void onCreate() {
         super.onCreate();
+        SMSCommandExecutor.setSuccessObserver((command,sub,date)->LocalSMSProvider.agentSent(this,command,sub,date));
         BridgeLog.initialize(this);
         // Restore the persisted policy before any service can attempt Relay I/O.
         AndroidPureLocalModeStore.initializeEgress(this);
