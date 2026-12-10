@@ -64,6 +64,31 @@ public final class PhoneAudioBridge {
         return 3;
     }
 
+    static AudioRecord createAudioRecord(int bufferSize) {
+        int uid = Process.myUid();
+        if (Build.VERSION.SDK_INT >= 31 && ShellAttributionContext.packageNameForUid(uid) != null) {
+            // Inspect the loaded outer class. Class.forName("AudioRecord$Builder")
+            // would incorrectly find android.jar's Stub Builder beside a Builder-free fixture.
+            for (Class<?> nested : AudioRecord.class.getDeclaredClasses()) {
+                if (nested.getName().equals(AudioRecord.class.getName() + "$Builder")) {
+                    // Keep native permission/construction failures visible; do not retry them
+                    // through the un-attributed constructor that caused the original rejection.
+                    return new AudioRecord.Builder()
+                        .setContext(new ShellAttributionContext())
+                        .setAudioSource(captureSource())
+                        .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(ENCODING)
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(CHANNEL_IN)
+                            .build())
+                        .setBufferSizeInBytes(bufferSize)
+                        .build();
+                }
+            }
+        }
+        return new AudioRecord(captureSource(), SAMPLE_RATE, CHANNEL_IN, ENCODING, bufferSize);
+    }
+
     static int playbackUsage() {
         return AudioAttributes.USAGE_VOICE_COMMUNICATION;
     }
@@ -273,7 +298,7 @@ public final class PhoneAudioBridge {
             phase="create_capture";
             int buffer=AudioRecord.getMinBufferSize(SAMPLE_RATE,CHANNEL_IN,ENCODING);
             if(buffer<=0) throw new IllegalStateException("invalid capture buffer");
-            AudioRecord recorder=new AudioRecord(captureSource(),SAMPLE_RATE,CHANNEL_IN,ENCODING,Math.max(buffer,BridgeProtocol.FRAME_BYTES*10));
+            AudioRecord recorder=createAudioRecord(Math.max(buffer,BridgeProtocol.FRAME_BYTES*10));
             Object lifecycle=new Object();
             AtomicBoolean running=new AtomicBoolean(true);
             Runnable stop=() -> {
@@ -334,8 +359,7 @@ public final class PhoneAudioBridge {
             }
 
             phase[0] = "create_capture";
-            AudioRecord recorder = new AudioRecord(
-                captureSource(), SAMPLE_RATE, CHANNEL_IN, ENCODING,
+            AudioRecord recorder = createAudioRecord(
                 Math.max(recordBufferSize, BridgeProtocol.FRAME_BYTES * 10));
             try (AudioEndpointLease capture = new AudioEndpointLease(() -> {
                     if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop();

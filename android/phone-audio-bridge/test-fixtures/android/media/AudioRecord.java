@@ -5,14 +5,14 @@ public class AudioRecord {
     public static int live, released;
     public static boolean rejectPreferred;
     public static AudioDeviceInfo preferred;
-    public static int requestedSource, requestedRate;
+    public static int requestedSource, requestedRate, requestedBuffer;
     private volatile int state = 1;
     private int mRecordSource;
     public static boolean auditFailure, unrelatedFailure, retryFailure;
     public static int starts, sourceAtStart;
     public int getAudioSource() { return mRecordSource; }
     public static final int RECORDSTATE_RECORDING = 3;
-    public AudioRecord(int source, int rate, int channels, int encoding, int bytes) { live++; mRecordSource = source; requestedSource = source; requestedRate = rate; }
+    public AudioRecord(int source, int rate, int channels, int encoding, int bytes) { live++; mRecordSource = source; requestedSource = source; requestedRate = rate; requestedBuffer = bytes; }
     public boolean setPreferredDevice(AudioDeviceInfo device) { preferred = device; return !rejectPreferred; }
     public static int getMinBufferSize(int rate, int channels, int encoding) { return 320; }
     public int getState() { return 1; }

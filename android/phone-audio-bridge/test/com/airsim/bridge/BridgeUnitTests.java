@@ -21,6 +21,7 @@ public final class BridgeUnitTests {
         testNewSessionCannotReuseOldAudioEvidence();
         testSessionGate();
         testSamsungAudioContract();
+        testCaptureAttributionPackages();
         testListenerRecoveryPolicy();
         testVoiceTxRouteTimeoutPolicy();
         testCapabilityFormats();
@@ -225,6 +226,24 @@ public final class BridgeUnitTests {
         check(PhoneAudioBridge.playbackRoute(false, false)
                 == PhoneAudioBridge.PlaybackRoute.UNSUPPORTED,
             "missing Samsung tag and Telephony Tx is rejected");
+    }
+
+    private static void testCaptureAttributionPackages() throws Exception {
+        // A shell UID must use an installed, UID-owned package; ordinary app UIDs must not.
+        java.lang.reflect.Method packageForUID;
+        try {
+            packageForUID = Class.forName("com.airsim.bridge.ShellAttributionContext")
+                    .getDeclaredMethod("packageNameForUid", int.class);
+        } catch (ReflectiveOperationException missing) {
+            throw new AssertionError("PCM capture is missing the root/shell attribution policy", missing);
+        }
+        check("root".equals(packageForUID.invoke(null, 0)), "root owns the root package");
+        check("com.android.shell".equals(packageForUID.invoke(null, 2000)), "Shizuku shell attribution");
+        check("com.android.shell".equals(packageForUID.invoke(null, 102000)), "secondary-user shell attribution");
+        check("com.android.shell".equals(packageForUID.invoke(null, 1002000)), "profile shell attribution");
+        for (int uid : new int[] {-1, -98000, Integer.MIN_VALUE, 1, 1000, 2001, 10000, 100000, 102001, Integer.MAX_VALUE}) {
+            check(packageForUID.invoke(null, uid) == null, "non-shell UID must not claim privileged package: " + uid);
+        }
     }
 
     private static void testListenerRecoveryPolicy() {

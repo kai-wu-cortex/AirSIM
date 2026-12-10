@@ -12,6 +12,7 @@ JAR=$JAVA_HOME/bin/jar
 BUILD_DIR=$SCRIPT_DIR/build
 TEST_CLASSES=$BUILD_DIR/test-classes
 FAILURE_TEST_CLASSES=$BUILD_DIR/failure-test-classes
+ATTRIBUTION_TEST_CLASSES=$BUILD_DIR/attribution-test-classes
 PROD_CLASSES=$BUILD_DIR/classes
 DEX_DIR=$BUILD_DIR/dex
 OUTPUT_JAR=$BUILD_DIR/airsim-phone-audio-bridge.jar
@@ -23,8 +24,8 @@ for required in "$JAVAC" "$JAVA" "$JAR" "$D8" "$ANDROID_JAR"; do
     fi
 done
 
-rm -rf "$TEST_CLASSES" "$FAILURE_TEST_CLASSES" "$PROD_CLASSES" "$DEX_DIR" "$OUTPUT_JAR"
-mkdir -p "$TEST_CLASSES" "$FAILURE_TEST_CLASSES" "$PROD_CLASSES" "$DEX_DIR"
+rm -rf "$TEST_CLASSES" "$FAILURE_TEST_CLASSES" "$ATTRIBUTION_TEST_CLASSES" "$PROD_CLASSES" "$DEX_DIR" "$OUTPUT_JAR"
+mkdir -p "$TEST_CLASSES" "$FAILURE_TEST_CLASSES" "$ATTRIBUTION_TEST_CLASSES" "$PROD_CLASSES" "$DEX_DIR"
 
 find "$SCRIPT_DIR/src" -name '*.java' -type f -print | sort | sed 's/.*/"&"/' > "$BUILD_DIR/sources.args"
 find "$SCRIPT_DIR/test" -name '*.java' -type f -print | sort | sed 's/.*/"&"/' > "$BUILD_DIR/tests.args"
@@ -38,6 +39,14 @@ find "$SCRIPT_DIR/test-fixtures" -name '*.java' -type f -print | sort | sed 's/.
     @"$BUILD_DIR/failure-fixtures.args"
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.BridgeStartupFailureTests
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAuditCompatTests
+
+# Keep the original AudioRecord fixture Builder-free. Run the real factory again
+# against a separate Android 12+ allocation boundary with an actual nested Builder.
+find "$SCRIPT_DIR/attribution-test-fixtures" -name '*.java' -type f -print | sort | sed 's/.*/"&"/' > "$BUILD_DIR/attribution-fixtures.args"
+"$JAVAC" --release 17 -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" -d "$ATTRIBUTION_TEST_CLASSES" \
+    @"$BUILD_DIR/attribution-fixtures.args"
+"$JAVA" -cp "$ATTRIBUTION_TEST_CLASSES:$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAttributionBuilderTests
+"$JAVA" -cp "$ATTRIBUTION_TEST_CLASSES:$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.BridgeStartupFailureTests --builder
 
 "$JAVAC" --release 17 -cp "$ANDROID_JAR" -d "$PROD_CLASSES" \
     @"$BUILD_DIR/sources.args"
