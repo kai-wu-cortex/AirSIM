@@ -608,6 +608,7 @@ final class VoWLANController: ObservableObject {
     }
 
     var onAvailabilityChange: ((VoWLANAvailability) -> Void)?
+    var onNetworkPathChange: (() -> Void)?
     private var verifiedIdentity: (endpoint: VoWLANEndpoint, agentID: String)?
     func authenticatedAgentID(for endpoint: VoWLANEndpoint) -> String? {
         guard availability.isReady() else { return nil }
@@ -1041,6 +1042,7 @@ final class VoWLANController: ObservableObject {
             if wifiAvailable { verifyUnchangedPathIfNeeded() }
             return
         }
+        onNetworkPathChange?()
         let token = networkRecoveryPlan.changed(wifiAvailable: wifiAvailable)
         networkRecoveryTask?.cancel()
         samePathProbeTask?.cancel()

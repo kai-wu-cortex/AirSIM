@@ -1041,32 +1041,116 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         XCTAssertEqual(events, 0)
     }
 
-    func testOwnedWLANLossEndsOnlyItsSourceAfterRecoveryGrace() async throws {
-        let a = try AuthenticatedHealthPeer(agentID: "A", secret: aSecret)
+    func testOwnedWLANKeepsSameCallAcrossControlLossAndRetiresItWhenPeerReportsEnd() async throws {
+        let a = try AuthenticatedHealthPeer(agentID: "A", secret: aSecret, callID: "telecom-A", backendCallID: "backend-A")
         let b = try AuthenticatedHealthPeer(agentID: "B", secret: bSecret)
         defer { a.stop(); b.stop() }
         let ae = try await a.start(), be = try await b.start()
-        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(), healthTransport: AuthenticatedHealthPeer.transport)
-        try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: VoWLANCredential(secret: aSecret))
+        let offline = RecoveryHealthGate()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            apiFactory: { AirSIMAPI(route: $0, transport: PeerHTTPTransport()) },
+            healthTransport: { request in
+                try await offline.check()
+                return try await AuthenticatedHealthPeer.transport(request)
+            })
+        let credential = try VoWLANCredential(secret: aSecret)
+        try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: credential)
         try await directory.verifyPairing(agentID: "B", endpoint: be, credential: VoWLANCredential(secret: bSecret))
-        // Keep this fixture deterministic: no subscriptions/recovery can mask failed health.
+        let oldMode = ConnectionModePreference.selected()
+        ConnectionModePreference.set(.bluetooth) // Recovery observes the locked source without standby subscriptions.
+        defer { ConnectionModePreference.set(oldMode) }
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), localDirectory: directory)
+        defer { model.stop() }
+        let route = try await model.deviceCallRouter.dial(agentID: "A", number: "fixture", mode: .vowlan)
+        a.setCallState("active")
+        model.receiveOwnedCallEvent(.init(agentID: "A", callID: "telecom-A", state: .active,
+            transport: .vowlan, transportEpoch: directory.transportEpoch(for: "A"),
+            direction: "outgoing", backendCallID: "backend-A"))
+        let original = model.callLifecycleSnapshot
+        XCTAssertEqual(original.state, .active)
+        XCTAssertFalse(model.isVoWLANCallReconnecting)
+
+        await offline.setOffline(true)
+        do { try await directory.verifyPairing(agentID: "B", endpoint: be, credential: credential) }
+        catch {}
+        XCTAssertNotNil(directory.api(for: "A"))
+        do { try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: credential) }
+        catch {}
+        XCTAssertNil(directory.api(for: "A"))
+        try await Task.sleep(for: .seconds(16))
+        XCTAssertEqual(model.deviceCalls.active, route.key)
+        XCTAssertEqual(model.callLifecycleSnapshot, original)
+        XCTAssertTrue(model.isVoWLANCallReconnecting)
+
+        let requestsBeforeRecovery = a.requests
+        await offline.setOffline(false)
+        for _ in 0..<100 where model.isVoWLANCallReconnecting {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertGreaterThanOrEqual(a.requests, requestsBeforeRecovery + 2)
+        XCTAssertEqual(model.callLifecycleSnapshot, original)
+        XCTAssertFalse(model.isVoWLANCallReconnecting)
+
+        // A later outage must verify again. An authenticated terminal response
+        // must retire the original session, even without the long poll.
+        try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: credential)
+        a.setCallState("ended")
+        do { try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: VoWLANCredential(secret: bSecret)) }
+        catch {}
+        for _ in 0..<40 where model.deviceCalls.active != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNil(model.deviceCalls.active)
+        XCTAssertEqual(model.callLifecycleSnapshot.state, .ended)
+        XCTAssertEqual(model.callLifecycleSnapshot.callUUID, route.systemUUID)
+        XCTAssertFalse(a.commands.contains { $0.path == "/api/calls/hangup" })
+        XCTAssertTrue(b.commands.isEmpty)
+    }
+
+    func testExplicitVoWLANHangupWhileOfflineStopsRecovery() async throws {
+        let peer = try AuthenticatedHealthPeer(agentID: "A", secret: aSecret, callID: "telecom-A", backendCallID: "backend-A")
+        defer { peer.stop() }
+        let endpoint = try await peer.start()
+        let offline = RecoveryHealthGate()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            apiFactory: { AirSIMAPI(route: $0, transport: PeerHTTPTransport()) },
+            healthTransport: { request in
+                try await offline.check()
+                return try await AuthenticatedHealthPeer.transport(request)
+            })
+        let credential = try VoWLANCredential(secret: aSecret)
+        try await directory.verifyPairing(agentID: "A", endpoint: endpoint, credential: credential)
         let oldMode = ConnectionModePreference.selected()
         ConnectionModePreference.set(.bluetooth)
         defer { ConnectionModePreference.set(oldMode) }
-        let backend = LossBackend()
-        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), deviceBackend: { _, _ in backend }, localDirectory: directory)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), localDirectory: directory)
+        defer { model.stop() }
+
         let route = try await model.deviceCallRouter.dial(agentID: "A", number: "fixture", mode: .vowlan)
-        do { try await directory.verifyPairing(agentID: "B", endpoint: be, credential: VoWLANCredential(secret: aSecret)) }
+        model.receiveOwnedCallEvent(.init(agentID: "A", callID: "telecom-A", state: .active,
+            transport: .vowlan, transportEpoch: directory.transportEpoch(for: "A"),
+            direction: "outgoing", backendCallID: "backend-A"))
+
+        await offline.setOffline(true)
+        do { try await directory.verifyPairing(agentID: "A", endpoint: endpoint, credential: credential) }
         catch {}
-        try await Task.sleep(for: .milliseconds(3200))
+        for _ in 0..<40 where await offline.failedAttempts < 2 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let attemptsBeforeHangup = await offline.failedAttempts
+        XCTAssertGreaterThanOrEqual(attemptsBeforeHangup, 2)
         XCTAssertEqual(model.deviceCalls.active, route.key)
-        XCTAssertTrue(backend.ended.isEmpty)
-        do { try await directory.verifyPairing(agentID: "A", endpoint: ae, credential: VoWLANCredential(secret: bSecret)) }
-        catch {}
-        try await Task.sleep(for: .milliseconds(3200))
-        XCTAssertNil(model.deviceCalls.active)
-        XCTAssertEqual(backend.ended, ["fixture"])
+        XCTAssertTrue(model.isVoWLANCallReconnecting)
+
         await model.hangup()
+        XCTAssertNil(model.deviceCalls.active)
+        XCTAssertEqual(model.callLifecycleSnapshot.state, .ended)
+        XCTAssertFalse(model.isVoWLANCallReconnecting)
+        XCTAssertTrue(peer.commands.contains { $0.path == "/api/calls/hangup" && $0.callID == "backend-A" })
+        let attemptsAfterHangup = await offline.failedAttempts
+        try await Task.sleep(for: .milliseconds(1300))
+        let finalAttempts = await offline.failedAttempts
+        XCTAssertEqual(finalAttempts, attemptsAfterHangup)
     }
 
     func testProductionTwoDeviceChainUsesAuthenticatedAPIsAndNeverRetargetsA() async throws {
@@ -1412,16 +1496,18 @@ private final class CursorHTTPBoundary: AirSIMHTTPTransport, @unchecked Sendable
     }
 }
 
-@MainActor
-private final class LossBackend: DeviceCallBackend {
-    let epoch: UInt64 = 1
-    var ended = [String]()
-    func dial(number: String, operationID: String, systemUUID: UUID) async throws -> DeviceBackendCall {
-        .init(callID: "fixture", backendID: "fixture", generation: nil)
+private actor RecoveryHealthGate {
+    private var isOffline = false
+    private(set) var failedAttempts = 0
+
+    func setOffline(_ value: Bool) { isOffline = value }
+
+    func check() throws {
+        if isOffline {
+            failedAttempts += 1
+            throw URLError(.networkConnectionLost)
+        }
     }
-    func answer(callID: String, generation: UInt64?) async throws {}
-    func end(callID: String, generation: UInt64?, reject: Bool) async throws { ended.append(callID) }
-    func dtmf(_ digits: String, callID: String, generation: UInt64?) async throws {}
 }
 
 private actor ResponseGate {

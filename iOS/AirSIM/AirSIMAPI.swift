@@ -112,7 +112,10 @@ struct AirSIMAPI: Sendable {
         catch APIError.http(404, _) { throw APIError.unsupportedFeature("请更新安卓 AirSIM：当前网关缺少云端与局域网通话身份映射接口") }
         catch APIError.http(409, _) { throw DeviceCallRoutingError.stale }
     }
-    func callStatus() async throws -> CallStatus { try await get("api/calls/status") }
+    func callStatus() async throws -> CallStatus { try await callStatus(timeout: 6) }
+    func callStatus(timeout: TimeInterval) async throws -> CallStatus {
+        try await get("api/calls/status", timeout: timeout)
+    }
     func waitForAgentEvent(after revision: UInt64, timeout: TimeInterval = 15) async throws -> AgentEventStatus {
         let boundedTimeout = min(30, max(1, timeout))
         var components = URLComponents(
@@ -380,10 +383,10 @@ struct AirSIMAPI: Sendable {
 
     private func endpoint(_ path: String) -> URL { baseURL.appendingPathComponent(path) }
 
-    private func get<Response: Decodable>(_ path: String) async throws -> Response {
+    private func get<Response: Decodable>(_ path: String, timeout: TimeInterval = 6) async throws -> Response {
         var request = URLRequest(url: endpoint(path))
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 6
+        request.timeoutInterval = timeout
         return try await decoded(request)
     }
 

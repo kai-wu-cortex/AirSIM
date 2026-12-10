@@ -174,6 +174,7 @@ final class AudioSessionController: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var routeDescription = ""
     @Published private(set) var transportReady = false
+    @Published private(set) var isPCMReconnecting = false
     @Published private(set) var hasReceivedEarlyMedia = false
     @Published private(set) var diagnosticDescription = ""
     @Published private(set) var moduleDiagnosticDescription = ""
@@ -281,6 +282,7 @@ final class AudioSessionController: ObservableObject {
         sessionAlreadyActive: Bool = false,
         owner: UUID = UUID(),
         earlyMedia: EarlyMediaGrant? = nil,
+        authorizeRecovery: NetworkPCMTransport.RecoveryAuthorization? = nil,
         isCurrent: () -> Bool = { true }
     ) async -> Bool {
         guard !Task.isCancelled, isCurrent() else { return false }
@@ -328,14 +330,13 @@ final class AudioSessionController: ObservableObject {
                 return try route.handshake()
             }
             let transport = NetworkPCMTransport(
-                host: NWEndpoint.Host(route.host),
+                host: route.host,
                 port: NWEndpoint.Port(rawValue: route.port)!,
                 handshakeSequence: handshakeSequence,
-                requiresWiFi: route.requiresWiFi,
-                usesSystemRouting: route.usesSystemRouting,
                 usesTLS: route.usesTLS,
                 isOverlayHost: route.isOverlayHost,
                 receiveOnly: receiveOnly,
+                authorizeRecovery: authorizeRecovery,
                 onPCM: { [weak self] pcm in
                     Task { @MainActor [weak self] in
                         guard self?.sessionOwner == owner else { return }
@@ -641,6 +642,7 @@ final class AudioSessionController: ObservableObject {
         }
         active = false
         transportReady = false
+        isPCMReconnecting = false
         routeDescription = ""
         diagnosticDescription = ""
         moduleDiagnosticDescription = ""
@@ -676,9 +678,14 @@ final class AudioSessionController: ObservableObject {
 
     private func handleTransportEvent(_ event: NetworkPCMTransport.Event) {
         switch event {
+        case .reconnecting:
+            transportReady = false
+            isPCMReconnecting = !receiveOnly
+            diagnosticDescription = "\(DeviceContext.displayName) PCM 正在重连"
         case .connected:
             recordStartup("pcm_ready")
             transportReady = true
+            isPCMReconnecting = false
             diagnosticDescription = "\(DeviceContext.displayName) PCM 已握手，等待语音数据"
             refreshRouteDescription()
             errorMessage = nil
@@ -709,11 +716,13 @@ final class AudioSessionController: ObservableObject {
         case let .failed(message):
             recordStartup("failed")
             transportReady = false
+            isPCMReconnecting = false
             routeDescription = "网络语音未连接"
             diagnosticDescription = "\(DeviceContext.displayName) PCM 连接失败：\(message)"
             errorMessage = message
         case .closed:
             transportReady = false
+            isPCMReconnecting = false
         }
     }
 
@@ -979,21 +988,25 @@ private enum SynthesizedCallTone {
 final class NetworkPCMTransport: @unchecked Sendable {
     enum Event: Sendable {
         case connected
+        case reconnecting
         case statistics(NetworkPCMStatistics)
         case status(String)
         case failed(String)
         case closed
     }
 
-    private let host: NWEndpoint.Host
+    enum RecoveryPermission: Sendable { case allowed, retry, stop }
+    typealias RecoveryAuthorization = @MainActor @Sendable (_ beforeHandshake: Bool) async -> RecoveryPermission
+
+    private let host: String
     private let port: NWEndpoint.Port
     private let handshakeSequence: PCMHandshakeSequence
-    private let requiresWiFi: Bool
-    private let usesSystemRouting: Bool
+    private let authorizeRecovery: RecoveryAuthorization?
     private let usesTLS: Bool
     private let receiveOnly: Bool
     private let isOverlayHost: Bool
     private let queue = DispatchQueue(label: "com.jieden.airsim.network-pcm")
+    private let uptime: @Sendable () -> TimeInterval
     private let onPCM: @Sendable (Data) -> Void
     private let onEvent: @Sendable (Event) -> Void
     private var connection: NWConnection?
@@ -1001,39 +1014,46 @@ final class NetworkPCMTransport: @unchecked Sendable {
     private var stopped = false
     private var readyForPCM = false
     private var pcmAccumulator = PCMFrameAccumulator(frameBytes: 320)
-    private var deadline: UInt64 = 0
+    private var retryDeadline: TimeInterval?
+    private var retryDelay: TimeInterval = 0.25
+    private var recovering = false
+    private var authorizationTask: Task<Void, Never>?
     private var uplinkBytes: UInt64 = 0
     private var uplinkPeak = 0
     private var downlinkBytes: UInt64 = 0
     private var downlinkPeak = 0
     private var nextStatisticsEmission: UInt64 = 0
     private var fallbackAttempted = false
-    private var lastFailureMessage = ""
 
     private static let acknowledgement = Data("AIRSIMREADY".utf8)
     // 模块首次加载语音驱动、ACDB 校准和 D4 route session 最坏需要约 35 秒。
-    private static let coldStartRetryWindowNanoseconds: UInt64 = 45_000_000_000
+    private static let coldStartRetryWindow: TimeInterval = 45
+    private static let earlyMediaRecoveryWindow: TimeInterval = 15
+
+    private var retryTimeRemaining: TimeInterval {
+        retryDeadline.map { $0 - uptime() } ?? .infinity
+    }
 
     init(
-        host: NWEndpoint.Host,
+        host: String,
         port: NWEndpoint.Port,
         handshakeSequence: PCMHandshakeSequence,
-        requiresWiFi: Bool,
-        usesSystemRouting: Bool,
         usesTLS: Bool,
         isOverlayHost: Bool,
         receiveOnly: Bool = false,
+        authorizeRecovery: RecoveryAuthorization? = nil,
+        uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onPCM: @escaping @Sendable (Data) -> Void,
         onEvent: @escaping @Sendable (Event) -> Void
     ) {
         self.host = host
         self.port = port
         self.handshakeSequence = handshakeSequence
-        self.requiresWiFi = requiresWiFi
-        self.usesSystemRouting = usesSystemRouting
+        self.authorizeRecovery = authorizeRecovery
         self.usesTLS = usesTLS
         self.isOverlayHost = isOverlayHost
         self.receiveOnly = receiveOnly
+        self.uptime = uptime
         self.onPCM = onPCM
         self.onEvent = onEvent
     }
@@ -1047,21 +1067,19 @@ final class NetworkPCMTransport: @unchecked Sendable {
             downlinkPeak = 0
             nextStatisticsEmission = 0
             fallbackAttempted = false
-            lastFailureMessage = ""
-            deadline = DispatchTime.now().uptimeNanoseconds
-                + Self.coldStartRetryWindowNanoseconds
+            recovering = false
+            retryDeadline = uptime() + Self.coldStartRetryWindow
+            retryDelay = 0.25
             startAttempt()
         }
     }
 
     func stop() {
         queue.async { [self] in
+            guard !stopped else { return }
             stopped = true
             readyForPCM = false
-            generation += 1
-            connection?.cancel()
-            connection = nil
-            pcmAccumulator.reset()
+            cancelAttempt()
             onEvent(.closed)
         }
     }
@@ -1089,20 +1107,25 @@ final class NetworkPCMTransport: @unchecked Sendable {
 
     private func startAttempt() {
         guard !stopped else { return }
+        guard retryTimeRemaining > 0 else {
+            fail()
+            return
+        }
         generation += 1
         let attempt = generation
+        let usesWiFi = !usesTLS && !fallbackAttempted && LocalWiFiSubnet.contains(host)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 2
+        tcp.keepaliveInterval = 2
+        tcp.keepaliveCount = 3
         let parameters = NWParameters(tls: usesTLS ? NWProtocolTLS.Options() : nil, tcp: tcp)
-        if requiresWiFi {
-            parameters.requiredInterfaceType = .wifi
-        }
-        let connection = NWConnection(host: host, port: port, using: parameters)
+        if usesWiFi { parameters.requiredInterfaceType = .wifi }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
         self.connection = connection
         readyForPCM = false
-        onEvent(.status(usesTLS ? "正在通过自建 TLS 网关连接音频" : isOverlayHost ? "正在通过 VPN 直连 PCM" : (requiresWiFi ? "正在通过 VoWLAN 连接 PCM" : "正在回退到普通 TCP 连接 PCM")))
+        onEvent(.status(usesTLS ? "正在通过自建 TLS 网关连接音频" : isOverlayHost ? "正在通过 VPN 直连 PCM" : (usesWiFi ? "正在通过 VoWLAN 连接 PCM" : "正在通过系统路由连接 PCM")))
         connection.pathUpdateHandler = { [weak self, weak connection] path in
             guard let self, connection != nil else { return }
             self.queue.async {
@@ -1110,7 +1133,14 @@ final class NetworkPCMTransport: @unchecked Sendable {
                 let interfaces = path.availableInterfaces.map { String(describing: $0.type) }.joined(separator: ",")
                 let route = path.status == .satisfied ? "可用" : "不可用"
                 self.onEvent(.status("PCM 网络路径\(route)：\(interfaces.isEmpty ? "未知接口" : interfaces)"))
+                if self.readyForPCM, path.status != .satisfied {
+                    self.retryOrFail("PCM 网络路径已失效", attempt: attempt)
+                }
             }
+        }
+        connection.viabilityUpdateHandler = { [weak self] viable in
+            guard let self, !viable, self.readyForPCM else { return }
+            self.retryOrFail("PCM 连接已失去可用性", attempt: attempt)
         }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
@@ -1118,13 +1148,19 @@ final class NetworkPCMTransport: @unchecked Sendable {
                 guard !self.stopped, self.generation == attempt else { return }
                 switch state {
                 case .ready:
-                    self.sendHandshake(connection, attempt: attempt)
+                    self.withRecoveryPermission(attempt: attempt, beforeHandshake: true) { [weak self] in
+                        self?.sendHandshake(connection, attempt: attempt)
+                    }
                 case let .waiting(error):
                     // NWConnection 在模块 helper 冷启动时会短暂报告 POSIX 61；
                     // 这是可恢复状态，不能把底层错误原样暴露成通话失败。
-                    self.onEvent(.status(self.transientStatus(for: error)))
+                    if self.readyForPCM {
+                        self.retryOrFail(error.localizedDescription, attempt: attempt)
+                    } else {
+                        self.onEvent(.status(self.transientStatus(for: error)))
+                    }
                 case let .failed(error):
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: !self.usesSystemRouting)
+                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: usesWiFi)
                 case .cancelled:
                     break
                 default:
@@ -1133,10 +1169,11 @@ final class NetworkPCMTransport: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+        let timeout = min(8, max(0, retryTimeRemaining))
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self, !self.stopped, self.generation == attempt,
                   !self.readyForPCM else { return }
-            self.retryOrFail("连接 VoWLAN PCM 超时", attempt: attempt, allowFallback: !self.usesSystemRouting)
+            self.retryOrFail("连接 VoWLAN PCM 超时", attempt: attempt, allowFallback: usesWiFi)
         }
     }
 
@@ -1154,7 +1191,7 @@ final class NetworkPCMTransport: @unchecked Sendable {
             self.queue.async {
                 guard !self.stopped, self.generation == attempt else { return }
                 if let error {
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: !self.fallbackAttempted)
+                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
                 } else {
                     self.receiveAcknowledgement(connection, attempt: attempt)
                 }
@@ -1171,25 +1208,28 @@ final class NetworkPCMTransport: @unchecked Sendable {
             self.queue.async {
                 guard !self.stopped, self.generation == attempt else { return }
                 if let error {
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: !self.fallbackAttempted)
+                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
                     return
                 }
                 guard var data, data.count >= Self.acknowledgement.count,
                       data.prefix(Self.acknowledgement.count) == Self.acknowledgement else {
-                    self.retryOrFail("模块网络 PCM 握手无效", attempt: attempt, allowFallback: !self.fallbackAttempted)
+                    self.retryOrFail("模块网络 PCM 握手无效", attempt: attempt, allowFallback: true)
                     return
                 }
                 data.removeFirst(Self.acknowledgement.count)
-                self.readyForPCM = true
-                // 每次成功握手都重新开启恢复窗口，避免长通话在首次 45 秒窗口后断线即永久静音。
-                self.deadline = DispatchTime.now().uptimeNanoseconds
-                    + Self.coldStartRetryWindowNanoseconds
-                self.onEvent(.connected)
-                self.emitStatisticsIfNeeded(force: true)
-                if !data.isEmpty { self.consumeDownlink(data) }
-                if isComplete {
-                    self.retryOrFail("模块网络 PCM 已断开", attempt: attempt)
-                } else {
+                let firstPCM = data
+                self.withRecoveryPermission(attempt: attempt, beforeHandshake: false) { [weak self] in
+                    guard let self else { return }
+                    guard !isComplete else {
+                        self.retryOrFail("模块网络 PCM 已断开", attempt: attempt)
+                        return
+                    }
+                    self.readyForPCM = true
+                    self.recovering = false
+                    self.retryDelay = 0.25
+                    self.onEvent(.connected)
+                    self.emitStatisticsIfNeeded(force: true)
+                    if !firstPCM.isEmpty { self.consumeDownlink(firstPCM) }
                     self.receiveLoop(connection, attempt: attempt)
                 }
             }
@@ -1204,9 +1244,9 @@ final class NetworkPCMTransport: @unchecked Sendable {
                 guard !self.stopped, self.generation == attempt else { return }
                 if let data, !data.isEmpty { self.consumeDownlink(data) }
                 if let error {
-                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: !self.fallbackAttempted)
+                    self.retryOrFail(error.localizedDescription, attempt: attempt, allowFallback: true)
                 } else if isComplete {
-                    self.retryOrFail("模块网络 PCM 已断开", attempt: attempt, allowFallback: !self.fallbackAttempted)
+                    self.retryOrFail("模块网络 PCM 已断开", attempt: attempt, allowFallback: true)
                 } else {
                     self.receiveLoop(connection, attempt: attempt)
                 }
@@ -1250,29 +1290,62 @@ final class NetworkPCMTransport: @unchecked Sendable {
         }
     }
 
-    private func retryOrFail(_ message: String, attempt: Int, allowFallback: Bool = false) {
-        guard generation == attempt else { return }
-        lastFailureMessage = message
-        readyForPCM = false
+    /// Legacy PCM authenticates the peer. Check the exact call on either side
+    /// of the handshake, and hold both directions until the second check succeeds.
+    private func withRecoveryPermission(attempt: Int, beforeHandshake: Bool, proceed: @escaping @Sendable () -> Void) {
+        guard recovering, let authorizeRecovery else { proceed(); return }
+        authorizationTask = Task { [weak self] in
+            let permission = await authorizeRecovery(beforeHandshake)
+            guard !Task.isCancelled, let self else { return }
+            self.queue.async {
+                guard self.generation == attempt, !self.stopped else { return }
+                self.authorizationTask = nil
+                switch permission {
+                case .allowed: proceed()
+                case .retry: self.retryOrFail("等待原通话恢复", attempt: attempt)
+                case .stop:
+                    self.stopped = true
+                    self.cancelAttempt()
+                    self.onEvent(.closed)
+                }
+            }
+        }
+    }
+
+    private func cancelAttempt() {
+        generation += 1
+        authorizationTask?.cancel()
+        authorizationTask = nil
         connection?.cancel()
         connection = nil
-        if allowFallback && !fallbackAttempted {
-            // 本地 Wi-Fi 路径失败时放宽接口筛选，但不改变目标地址；
-            // 远程/overlay 地址已经走系统路由，不需要这一步。
+        pcmAccumulator.reset()
+    }
+
+    private func retryOrFail(_ message: String, attempt: Int, allowFallback: Bool = false) {
+        guard !stopped, generation == attempt else { return }
+        if readyForPCM {
+            recovering = true
+            retryDeadline = receiveOnly ? uptime() + Self.earlyMediaRecoveryWindow : nil
+            fallbackAttempted = false
+            onEvent(.reconnecting)
+        }
+        readyForPCM = false
+        cancelAttempt()
+        guard retryTimeRemaining > 0 else { fail(); return }
+        if allowFallback && !fallbackAttempted && !usesTLS && LocalWiFiSubnet.contains(host) {
             fallbackAttempted = true
-            onEvent(.status("Wi-Fi 路径连接失败，正在重试 PCM"))
-            queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.startAttempt() }
-            return
         }
-        if !stopped, DispatchTime.now().uptimeNanoseconds < deadline {
-            // 连接拒绝通常只表示模块语音桥还在启动；保留重试，但不显示 NWError。
-            onEvent(.status(transientStatus(for: message)))
-            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.startAttempt()
-            }
-        } else if !stopped {
-            onEvent(.failed("等待 Android 语音桥就绪超时，请保持 Android 在线后重试通话"))
+        if !recovering { onEvent(.status(transientStatus(for: message))) }
+        let retry = generation
+        queue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+            guard let self, self.generation == retry else { return }
+            self.startAttempt()
         }
+        if recovering, !receiveOnly { retryDelay = min(4, retryDelay * 2) }
+    }
+
+    private func fail() {
+        onEvent(.failed(recovering ? "接通前音频重连超时" : "等待 Android 语音桥就绪超时，请保持 Android 在线后重试通话"))
     }
 
     /// 将启动阶段的底层连接错误压缩为用户可理解的可恢复状态。
