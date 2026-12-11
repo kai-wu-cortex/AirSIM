@@ -5,6 +5,7 @@ import AVFoundation
 import XCTest
 import Contacts
 import Network
+import os
 import SwiftUI
 import WidgetKit
 import Intents
@@ -5794,6 +5795,137 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testPCMReconnectsAfterExtendedOutageAndDropsAudioFromRejectedHandshake() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let queue = DispatchQueue(label: "test.pcm-recovery")
+        let peers = OSAllocatedUnfairLock(initialState: [NWConnection]())
+        let clock = OSAllocatedUnfairLock(initialState: ProcessInfo.processInfo.systemUptime)
+        let handshake = Data("fixture".utf8)
+        let listening = expectation(description: "PCM socket listening")
+        let initial = expectation(description: "original audio")
+        let resumed = expectation(description: "resumed audio")
+        let reconnecting = expectation(description: "each audio outage begins one recovery")
+        reconnecting.expectedFulfillmentCount = 2
+        let rejected = expectation(description: "recovery stopped after call replacement")
+        let unexpected = expectation(description: "replacement audio played")
+        unexpected.isInverted = true
+        listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
+        listener.newConnectionHandler = { peer in
+            let attempt = peers.withLock { peers in
+                peers.append(peer)
+                return peers.count
+            }
+            peer.start(queue: queue)
+            peer.receive(minimumIncompleteLength: handshake.count, maximumLength: handshake.count) { data, _, _, _ in
+                guard let data else { return }
+                XCTAssertEqual(data, handshake)
+                let frame = Data(repeating: UInt8(attempt), count: 320)
+                peer.send(content: Data("AIRSIMREADY".utf8) + frame, completion: .contentProcessed { _ in })
+            }
+        }
+        listener.start(queue: queue)
+        defer {
+            listener.cancel()
+            peers.withLock { $0.forEach { $0.cancel() } }
+        }
+        await fulfillment(of: [listening], timeout: 3)
+        var permissions = [Bool]()
+        let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
+            handshakeSequence: PCMHandshakeSequence { handshake }, usesTLS: false, isOverlayHost: false,
+            authorizeRecovery: { beforeHandshake in
+                permissions.append(beforeHandshake)
+                if permissions.count == 1 {
+                    clock.withLock { $0 += 10 }
+                    return .retry
+                }
+                // The last socket proves the old call before the handshake,
+                // then the peer replaces it before the second check.
+                return permissions.count == 5 ? .stop : .allowed
+            },
+            uptime: { clock.withLock { $0 } },
+            onPCM: { bytes in
+                switch bytes.first {
+                case 1: initial.fulfill()
+                case 3: resumed.fulfill()
+                default: unexpected.fulfill()
+                }
+            }, onEvent: { event in
+                switch event {
+                case .reconnecting: reconnecting.fulfill()
+                case .closed: rejected.fulfill()
+                default: break
+                }
+            })
+        transport.start()
+        defer { transport.stop() }
+        await fulfillment(of: [initial], timeout: 10)
+        clock.withLock { $0 += 90 }
+        peers.withLock { $0.first?.cancel() }
+        await fulfillment(of: [resumed], timeout: 3)
+        peers.withLock { $0.last?.cancel() }
+        await fulfillment(of: [reconnecting, rejected], timeout: 3)
+        await fulfillment(of: [unexpected], timeout: 0.3)
+        XCTAssertEqual(permissions, [true, true, false, true, false])
+    }
+
+    @MainActor
+    func testPCMRecoveryDeadlineClosesSocketAndStopsRetrying() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let peers = OSAllocatedUnfairLock(initialState: [NWConnection]())
+        let clock = OSAllocatedUnfairLock(initialState: 0.0)
+        let listening = expectation(description: "listening")
+        let connected = expectation(description: "initial PCM")
+        let failed = expectation(description: "bounded recovery")
+        listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
+        listener.newConnectionHandler = { peer in
+            peers.withLock { $0.append(peer) }
+            peer.start(queue: DispatchQueue(label: "test.bounded-pcm"))
+            peer.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                peer.send(content: Data("AIRSIMREADY".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        listener.start(queue: .main)
+        defer { listener.cancel(); peers.withLock { $0.forEach { $0.cancel() } } }
+        await fulfillment(of: [listening], timeout: 3)
+        let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
+            handshakeSequence: PCMHandshakeSequence { Data([1]) }, usesTLS: false, isOverlayHost: false,
+            authorizeRecovery: { _ in .retry }, uptime: { clock.withLock { $0 } }, onPCM: { _ in },
+            onEvent: { event in
+                switch event {
+                case .connected: connected.fulfill()
+                case .reconnecting: clock.withLock { $0 += VoWLANCallRecoveryPolicy.window + 1 }
+                case .failed: failed.fulfill()
+                default: break
+                }
+            })
+        transport.start(); defer { transport.stop() }
+        await fulfillment(of: [connected], timeout: 3)
+        clock.withLock { $0 += 600 } // A long healthy call must not consume the recovery budget.
+        peers.withLock { $0.first?.cancel() }
+        await fulfillment(of: [failed], timeout: 3)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(peers.withLock { $0.count }, 1, "deadline must stop new connections")
+    }
+
+    func testCallBoundPCMHandshakeAndPermanentRecoveryErrors() throws {
+        let binding = CallPCMBinding(agentID: "agent-test", backendID: "backend-test", androidID: "native-test")
+        let key = try VoWLANCredential(secret: Data(repeating: 0, count: 32))
+        let wire = try VoWLANPCMHandshake.makeCall(binding: binding, credential: key,
+            timestamp: 1_700_000_000, nonce: "nonce-fixture-61")
+        XCTAssertEqual(String(decoding: wire, as: UTF8.self), "AIRSIMVWL2 1700000000 nonce-fixture-61 5ob73H0ZN_lcRsKuNiQpy9QMglP8OdkllgYFB_xP4pg YWdlbnQtdGVzdApiYWNrZW5kLXRlc3QKbmF0aXZlLXRlc3Q=\n")
+        XCTAssertThrowsError(try VoWLANPCMHandshake.makeCall(
+            binding: .init(agentID: "a", backendID: "b\nother", androidID: "c"), credential: key))
+        for code in [401, 403, 404, 409, 410] { XCTAssertTrue(VoWLANCallRecoveryPolicy.isPermanent(APIError.http(code, nil))) }
+        XCTAssertTrue(VoWLANCallRecoveryPolicy.isPermanent(VoWLANControllerError.authenticationFailed))
+        XCTAssertFalse(VoWLANCallRecoveryPolicy.isPermanent(URLError(.networkConnectionLost)))
+        XCTAssertFalse(VoWLANCallRecoveryPolicy.isPermanent(APIError.http(503, nil)))
+    }
+
     func testReceiveOnlyPCMDeliversDownlinkAndCannotSendUplink() async throws {
         let listener = try NWListener(using: .tcp, on: .any)
         let listening = expectation(description: "listening"), connected = expectation(description: "authenticated PCM")
@@ -5821,8 +5953,8 @@ final class EarlyMediaNegotiationTests: XCTestCase {
         defer { listener.cancel() }
         await fulfillment(of: [listening], timeout: 3)
         let transport = NetworkPCMTransport(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
-            handshakeSequence: PCMHandshakeSequence { handshake }, requiresWiFi: false,
-            usesSystemRouting: true, usesTLS: false, isOverlayHost: false, receiveOnly: true,
+            handshakeSequence: PCMHandshakeSequence { handshake },
+            usesTLS: false, isOverlayHost: false, receiveOnly: true,
             onPCM: { data in XCTAssertEqual(data, frame); received.fulfill() },
             onEvent: { if case .connected = $0 { connected.fulfill() } })
         transport.start()

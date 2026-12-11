@@ -20,7 +20,35 @@ public final class RemoteCallHangupGuardTests {
         }
         throw new AssertionError("timer expiry method missing");
     }
+    static void scopedRecoveryCancelsOriginalTimer() throws Exception {
+        var call = new Call(Call.STATE_ACTIVE);
+        String id = CallRepository.add(call);
+        var first = DirectCallOwnership.beginScoped("recovery-test", id);
+        try {
+            DirectCallOwnership.pcmReady(first);
+            DirectCallOwnership.pcmClosed(first, false);
+            Object originalTimer = ticket(id);
+            check(originalTimer != null, "lost scoped PCM must retain bounded orphan cleanup");
+            var futureField = originalTimer.getClass().getDeclaredField("future"); futureField.setAccessible(true);
+            var future = (java.util.concurrent.ScheduledFuture<?>)futureField.get(originalTimer);
+            check(future.getDelay(java.util.concurrent.TimeUnit.SECONDS) >= 40, "scoped grace must cover iOS 30 s recovery");
+            expire(id, originalTimer); // Already queued when the new PCM arrives.
+            var resumed = DirectCallOwnership.beginScoped("recovery-test", id);
+            DirectCallOwnership.pcmReady(resumed);
+            Handler.drain();
+            check(ticket(id) == null, "valid reconnect cancels original hangup ticket");
+            check(RemoteCallAudioScope.SHARED.ownsCall(id), "new socket rebinds the original native call");
+            check(call.getState() == Call.STATE_ACTIVE, "queued old expiry cannot end recovered call");
+            DirectCallOwnership.pcmClosed(resumed, true); // TLS proxy gets the same v2 grace.
+            check(call.getState() == Call.STATE_ACTIVE, "v2 proxy disconnect must not hang up immediately");
+            expire(id, ticket(id)); Handler.drain();
+            check(call.getState() == Call.STATE_DISCONNECTED, "unrecovered scoped call still expires");
+            try { DirectCallOwnership.beginScoped("recovery-test", id); throw new AssertionError("dead call rebound"); }
+            catch (SecurityException expected) { checks++; }
+        } finally { RemoteCallHangupGuard.ownerBound(id); CallRepository.remove(call); }
+    }
     public static void main(String[] args) throws Exception {
+        scopedRecoveryCancelsOriginalTimer();
         var call = new Call(Call.STATE_ACTIVE);
         var other = new Call(Call.STATE_ACTIVE);
         String id = CallRepository.add(call), otherID = CallRepository.add(other);

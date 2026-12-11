@@ -6,4 +6,5 @@ final class RemoteCallHangupGuard {
     private RemoteCallHangupGuard() {}
     static void ownerBound(String callID) { lostCalls.remove(callID); }
     static void ownerLost(String callID) { lostCalls.add(callID); }
+    static void ownerLost(String callID, long seconds) { ownerLost(callID); }
 }

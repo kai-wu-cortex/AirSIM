@@ -392,8 +392,10 @@ mkdir -p "$PCM_OUT"
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANPCMRelay.java \
   "$ROOT"/test/com/airsim/phonecontrol/WatchMediaRelayIntegrationTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/DirectPCMIntegrationTests.java \
+  "$ROOT"/test/com/airsim/phonecontrol/CallScopedPCMIntegrationTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/EarlyMediaRelayIntegrationTests.java
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.DirectPCMIntegrationTests
+"$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.CallScopedPCMIntegrationTests
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.EarlyMediaRelayIntegrationTests
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.WatchMediaRelayIntegrationTests
 

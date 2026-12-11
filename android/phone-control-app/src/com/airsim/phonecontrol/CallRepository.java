@@ -156,6 +156,16 @@ public final class CallRepository {
             && details.getConnectTimeMillis() == 0;
     }
 
+    /** The bridge captures global carrier audio: never stream a replacement or another active call. */
+    static boolean permitsPCM(String callID) {
+        Call expected = CALLS.get(callID);
+        if (expected == null || expected.getState() != Call.STATE_ACTIVE) return false;
+        for (Call call : CALLS.values()) {
+            if (call != expected && call.getState() == Call.STATE_ACTIVE) return false;
+        }
+        return CALLS.get(callID) == expected && expected.getState() == Call.STATE_ACTIVE;
+    }
+
     public static int state(String callId) {
         Call call = CALLS.get(callId);
         return call == null ? -1 : call.getState();

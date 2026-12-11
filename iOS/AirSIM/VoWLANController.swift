@@ -154,6 +154,7 @@ struct VoWLANHealthIdentity: Decodable {
     let phoneNumber: String?
     var identityProof: String? = nil
     var canonicalCallIDs: Bool? = nil
+    var callScopedPCMVersion: Int? = nil
     var simSlots: [AndroidSIMSlot]? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -166,6 +167,7 @@ struct VoWLANHealthIdentity: Decodable {
         case phoneNumber = "phone_number"
         case identityProof = "identity_proof"
         case canonicalCallIDs = "canonical_call_ids"
+        case callScopedPCMVersion = "call_scoped_pcm_version"
         case simSlots = "sim_slots"
     }
 }
@@ -608,6 +610,7 @@ final class VoWLANController: ObservableObject {
     }
 
     var onAvailabilityChange: ((VoWLANAvailability) -> Void)?
+    var onNetworkPathChange: (() -> Void)?
     private var verifiedIdentity: (endpoint: VoWLANEndpoint, agentID: String)?
     func authenticatedAgentID(for endpoint: VoWLANEndpoint) -> String? {
         guard availability.isReady() else { return nil }
@@ -1041,6 +1044,7 @@ final class VoWLANController: ObservableObject {
             if wifiAvailable { verifyUnchangedPathIfNeeded() }
             return
         }
+        onNetworkPathChange?()
         let token = networkRecoveryPlan.changed(wifiAvailable: wifiAvailable)
         networkRecoveryTask?.cancel()
         samePathProbeTask?.cancel()

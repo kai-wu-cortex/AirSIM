@@ -13,5 +13,6 @@ mkdir -p "$OUT"
   "$ROOT/src/com/airsim/phonecontrol/CallRepository.java" \
   "$ROOT/src/com/airsim/phonecontrol/RemoteCallHangupGuard.java" \
   "$ROOT/src/com/airsim/phonecontrol/RemoteCallAudioScope.java" \
+  "$ROOT/src/com/airsim/phonecontrol/DirectCallOwnership.java" \
   "$ROOT/test/hangup/com/airsim/phonecontrol/RemoteCallHangupGuardTests.java"
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$BASE:$BUILT:$ANDROID_JAR" com.airsim.phonecontrol.RemoteCallHangupGuardTests

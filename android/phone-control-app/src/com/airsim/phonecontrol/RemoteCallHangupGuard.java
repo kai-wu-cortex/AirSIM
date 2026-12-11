@@ -39,12 +39,17 @@ final class RemoteCallHangupGuard {
     }
 
     static synchronized void ownerLost(String callID) {
+        ownerLost(callID, GRACE_SECONDS);
+    }
+
+    /** Bounded grace for v2 call-bound PCM; legacy transports retain their 12 s policy. */
+    static synchronized void ownerLost(String callID, long graceSeconds) {
         if (callID == null || callID.isEmpty()) return;
         Pending previous = pending.remove(callID);
         if (previous != null) previous.cancel();
         Pending ticket = new Pending();
         pending.put(callID, ticket);
-        ticket.future = scheduler.schedule(() -> expire(callID, ticket), GRACE_SECONDS, TimeUnit.SECONDS);
+        ticket.future = scheduler.schedule(() -> expire(callID, ticket), Math.min(45, Math.max(GRACE_SECONDS, graceSeconds)), TimeUnit.SECONDS);
     }
 
     private static void expire(String callID, Pending ticket) {

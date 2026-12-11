@@ -11,6 +11,7 @@ public final class DirectCallOwnership {
         private boolean pcmAttached;
         private boolean pcmReady;
         private boolean closed;
+        private boolean callScoped;
         private Lease(String host) { this.host = host; }
     }
     private static final Map<String, Lease> sessions = new HashMap<>();
@@ -21,7 +22,30 @@ public final class DirectCallOwnership {
         lease.pcmAttached = true;
         return lease;
     }
+    public static synchronized Lease beginScoped(String host, String callID) {
+        if (!CallRepository.permitsPCM(callID)) throw new SecurityException("original call not active");
+        Lease lease = capture(host);
+        if (!lease.callID.isEmpty() && !lease.callID.equals(callID))
+            throw new SecurityException("PCM owner changed");
+        lease.callID = callID;
+        lease.callScoped = true;
+        lease.pcmAttached = true;
+        return lease;
+    }
     public static synchronized Lease capture(String host) {
+        Lease previous = sessions.get(host);
+        if (previous != null && previous.callScoped && !previous.callID.isEmpty()) {
+            int state = CallRepository.state(previous.callID);
+            if (state < 0 || state == android.telecom.Call.STATE_DISCONNECTED
+                    || state == android.telecom.Call.STATE_DISCONNECTING) {
+                // A failed first attachment has no PCM owner to release in pcmClosed.
+                // Retire only its dead instance so the next call can use this endpoint.
+                previous.closed = true;
+                RemoteCallAudioScope.SHARED.release(previous);
+                RemoteCallHangupGuard.ownerBound(previous.callID);
+                sessions.remove(host);
+            }
+        }
         return sessions.computeIfAbsent(host, Lease::new);
     }
     public static void record(String host, String callID) { record(host, callID, capture(host)); }
@@ -64,7 +88,10 @@ public final class DirectCallOwnership {
             if (sessions.get(lease.host) == lease) sessions.remove(lease.host);
             id = lease.callID;
         }
-        if (disconnect && !id.isEmpty()) CallRepository.disconnect(id);
-        else if (!id.isEmpty()) RemoteCallHangupGuard.ownerLost(id);
+        if (disconnect && !lease.callScoped && !id.isEmpty()) CallRepository.disconnect(id);
+        else if (!id.isEmpty()) {
+            if (lease.callScoped) RemoteCallHangupGuard.ownerLost(id, 45);
+            else RemoteCallHangupGuard.ownerLost(id);
+        }
     }
 }

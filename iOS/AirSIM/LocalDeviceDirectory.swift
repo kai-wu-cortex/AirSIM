@@ -3,12 +3,12 @@ import Foundation
 
 enum VoWLANAuthenticatedHealth {
     static func fetch(agentID: String, endpoint: VoWLANEndpoint, credential: VoWLANCredential,
-                      transport: LocalDeviceDirectory.HealthTransport) async throws -> VoWLANHealthIdentity {
+                      timeout: TimeInterval = 8, transport: LocalDeviceDirectory.HealthTransport) async throws -> VoWLANHealthIdentity {
         let signature = try VoWLANRequestSigner(credential: credential).sign(method: "GET", path: "/v1/health", body: Data())
         var request = URLRequest(url: endpoint.controlBaseURL.appendingPathComponent("v1/health"))
         // Tailscale/VPN round trips can exceed the old 4s budget even when the
         // gateway is healthy; the encrypted route proof already bound this peer.
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         VoWLANController.apply(signature, to: &request)
         let response = try await transport(request)
@@ -96,6 +96,7 @@ final class LocalDeviceDirectory: ObservableObject {
     private var enabled = false
     private var forgotten = Set<String>()
     var onCallEvent: ((DeviceCallEvent) -> Void)?
+    var onCallSnapshot: ((String, CallStatus) -> Void)?
     var onHistory: (([CallRecord], String) -> Bool)?
     var onVerified: ((AirSIMAPI) -> Void)?
     init(credentials: any LocalDeviceCredentialStoring = KeychainLocalDeviceCredentials(),
@@ -320,6 +321,22 @@ final class LocalDeviceDirectory: ObservableObject {
         objectWillChange.send()
     }
 
+    func verifyCallRoute(agentID: String, route: LocalAgentRoute, timeout: TimeInterval) async throws {
+        switch route {
+        case let .vowlan(endpoint, credential):
+            _ = try await VoWLANAuthenticatedHealth.fetch(agentID: agentID, endpoint: endpoint,
+                credential: credential, timeout: timeout, transport: healthTransport)
+        }
+    }
+
+    func resumeCallEvents(agentID: String, on route: LocalAgentRoute) {
+        guard let peer = peers[agentID], peer.api.route == route,
+              enabled || peer.poll != nil else { return }
+        peer.cancelPolling()
+        peer.revision = AgentEventCursor.initial
+        subscribe(agentID: agentID)
+    }
+
     private func authenticatedHealth(agentID: String, endpoint: VoWLANEndpoint,
                                      credential: VoWLANCredential) async throws -> VoWLANHealthIdentity {
         try await VoWLANAuthenticatedHealth.fetch(agentID: agentID, endpoint: endpoint,
@@ -382,6 +399,7 @@ final class LocalDeviceDirectory: ObservableObject {
                             : try await peer.api.waitForCallEvent(after: peer.revision, timeout: 25)
                     } catch APIError.http(404, _) { legacy = true; continue }
                     guard let self, self.peers[agentID] === peer, !Task.isCancelled else { return }
+                    self.onCallSnapshot?(agentID, status)
                     backoff = 2
                     peer.lastObservation = Date()
                     peer.revision = AgentEventCursor.advanced(from: peer.revision, to: status.revision ?? 0)
