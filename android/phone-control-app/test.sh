@@ -424,3 +424,6 @@ sh "$ROOT/test-diagnostic-dial.sh"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.LocalCallControllerTests
 sh "$ROOT/test-local-phone.sh"
 sh "$ROOT/test-native-messaging.sh"
+
+# Exercise the actual timer and the final queued Telecom action, not the scheduling stub.
+sh "$ROOT/test-hangup-guard.sh"

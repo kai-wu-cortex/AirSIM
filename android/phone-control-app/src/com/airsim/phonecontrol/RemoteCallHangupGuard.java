@@ -23,35 +23,50 @@ final class RemoteCallHangupGuard {
                 thread.setDaemon(true);
                 return thread;
             });
-    private static final Map<String, ScheduledFuture<?>> pending = new HashMap<>();
+    private static final Map<String, Pending> pending = new HashMap<>();
 
     private RemoteCallHangupGuard() {}
 
+    private static final class Pending {
+        ScheduledFuture<?> future;
+        void cancel() { if (future != null) future.cancel(false); }
+    }
+
     static synchronized void ownerBound(String callID) {
         if (callID == null || callID.isEmpty()) return;
-        ScheduledFuture<?> future = pending.remove(callID);
-        if (future != null) future.cancel(false);
+        Pending previous = pending.remove(callID);
+        if (previous != null) previous.cancel();
     }
 
     static synchronized void ownerLost(String callID) {
         if (callID == null || callID.isEmpty()) return;
-        ScheduledFuture<?> previous = pending.remove(callID);
-        if (previous != null) previous.cancel(false);
-        pending.put(callID, scheduler.schedule(() -> expire(callID), GRACE_SECONDS, TimeUnit.SECONDS));
+        Pending previous = pending.remove(callID);
+        if (previous != null) previous.cancel();
+        Pending ticket = new Pending();
+        pending.put(callID, ticket);
+        ticket.future = scheduler.schedule(() -> expire(callID, ticket), GRACE_SECONDS, TimeUnit.SECONDS);
     }
 
-    private static void expire(String callID) {
-        synchronized (RemoteCallHangupGuard.class) {
-            pending.remove(callID);
-        }
-        if (RemoteAudioSessionRegistry.ownsCall(callID)) return;
-        int state = CallRepository.state(callID);
-        if (state == android.telecom.Call.STATE_ACTIVE
-                || state == android.telecom.Call.STATE_RINGING
-                || state == android.telecom.Call.STATE_DIALING
-                || state == android.telecom.Call.STATE_HOLDING) {
-            BridgeLog.info("remote_owner_lost_hangup");
-            new Handler(Looper.getMainLooper()).post(() -> CallRepository.disconnect(callID));
-        }
+    private static void expire(String callID, Pending ticket) {
+        // Cancellation must invalidate work already queued on the main thread, too.
+        new Handler(Looper.getMainLooper()).post(() -> {
+            synchronized (RemoteCallHangupGuard.class) {
+                if (pending.get(callID) != ticket) return;
+                pending.remove(callID);
+                // Use the scope directly: the registry calls us while holding its own lock.
+                synchronized (RemoteCallAudioScope.SHARED) {
+                    if (RemoteCallAudioScope.SHARED.ownsCall(callID)) return;
+                    int state = CallRepository.state(callID);
+                    if (state == android.telecom.Call.STATE_ACTIVE
+                            || state == android.telecom.Call.STATE_RINGING
+                            || state == android.telecom.Call.STATE_DIALING
+                            || state == android.telecom.Call.STATE_HOLDING) {
+                        BridgeLog.info("remote_owner_lost_hangup");
+                        // Do not enqueue again after the final generation/ownership check.
+                        CallRepository.disconnectOnMainThread(callID);
+                    }
+                }
+            }
+        });
     }
 }

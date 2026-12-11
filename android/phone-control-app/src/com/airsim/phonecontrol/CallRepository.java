@@ -133,10 +133,16 @@ public final class CallRepository {
         Call owned = CALLS.get(callID);
         if (owned == null) return;
         new Handler(Looper.getMainLooper()).post(() -> {
-            if (CALLS.get(callID) != owned || owned.getState() == Call.STATE_DISCONNECTED
-                    || owned.getState() == Call.STATE_DISCONNECTING) return;
-            try { owned.disconnect(); } catch (RuntimeException ignored) {}
+            if (CALLS.get(callID) == owned) disconnectOnMainThread(callID);
         });
+    }
+
+    /** Caller must already be on the main thread; no queued gap after a guard's final check. */
+    static void disconnectOnMainThread(String callID) {
+        Call owned = CALLS.get(callID);
+        if (owned == null || owned.getState() == Call.STATE_DISCONNECTED
+                || owned.getState() == Call.STATE_DISCONNECTING) return;
+        try { owned.disconnect(); } catch (RuntimeException ignored) {}
     }
 
     /** Only the one still-unconnected outgoing carrier call may expose early downlink. */

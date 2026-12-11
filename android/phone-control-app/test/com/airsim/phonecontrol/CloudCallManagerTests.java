@@ -37,7 +37,10 @@ public final class CloudCallManagerTests {
         carrierPollingRecoversDroppedEventWithoutPCM();
         pcmFailureReportsPhase(false);
         pcmFailureReportsPhase(true);
-        cloudEarlyMediaTransitionsOnlyOnTelecomActive();
+        cloudEarlyMediaTransitionsOnlyOnTelecomActive(0);
+        cloudEarlyMediaTransitionsOnlyOnTelecomActive(1);
+        cloudEarlyMediaTransitionsOnlyOnTelecomActive(2);
+        cloudEarlyMediaTransitionsOnlyOnTelecomActive(3);
         System.out.println("CloudCallManagerTests passed");
     }
 
@@ -483,16 +486,20 @@ public final class CloudCallManagerTests {
         } finally { CallRepository.remove(call); RelayEgressGate.shared.enableAfterRestore(); threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
     }
 
-    private static void cloudEarlyMediaTransitionsOnlyOnTelecomActive() throws Exception {
+    private static void cloudEarlyMediaTransitionsOnlyOnTelecomActive(int scenario) throws Exception {
         RuntimeMode.standalone = true;
         var call = new android.telecom.Call(android.telecom.Call.STATE_DIALING, 1, "5550100");
         String id = CallRepository.add(call);
         var threads = java.util.concurrent.Executors.newCachedThreadPool();
         var hellos = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var testClock = new java.util.concurrent.atomic.AtomicLong(1);
+        var duplexWaiting = new java.util.concurrent.CountDownLatch(1);
+        var allowDuplex = new java.util.concurrent.CountDownLatch(1);
         try (var f = new Fixture(id); var g = new GatewayFixture(f);
              var server = new java.net.ServerSocket(0, 2, java.net.InetAddress.getLoopbackAddress())) {
             set(f.manager, "pcmEndpoint", new java.net.InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
             set(f.manager, "sessions", new QueuedExecutor());
+            if (scenario == 3) set(f.manager, "pcmClock", (java.util.function.LongSupplier)testClock::get);
             Object session = f.active();
             var owner = controlSocket(mediaAnswer(answerCommand()));
             set(session, "webSocket", owner);
@@ -513,9 +520,18 @@ public final class CloudCallManagerTests {
                 try {
                     for (int index=0; index<2; index++) {
                         final java.net.Socket socket = server.accept();
+                        final int attempt = index;
                         threads.submit(() -> {
                             try (socket) {
                                 hellos.add(new String(socket.getInputStream().readNBytes(11), java.nio.charset.StandardCharsets.US_ASCII));
+                                if (attempt == 1 && scenario != 0) {
+                                    duplexWaiting.countDown();
+                                    allowDuplex.await();
+                                    if (scenario == 3) {
+                                        testClock.addAndGet(46_000_000_000L);
+                                        return; // Fail the handshake after the bounded retry deadline.
+                                    }
+                                }
                                 socket.getOutputStream().write("AIRSIMREADY".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                                 for (int n=0;n<100;n++) {
                                     socket.getOutputStream().write(new byte[320]); socket.getOutputStream().flush(); Thread.sleep(20);
@@ -534,10 +550,28 @@ public final class CloudCallManagerTests {
             call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
             await(() -> hellos.size()==2 && owner.text.stream().anyMatch(v -> v.contains("\"status\":\"active\"")), "active duplex transition");
             check(hellos.get(1).equals("AIRSIMPCM1\n"), "active must reopen duplex bridge");
+            if (scenario != 0) {
+                check(duplexWaiting.await(2, java.util.concurrent.TimeUnit.SECONDS), "duplex handshake held at backend");
+                check(RemoteCallAudioScope.SHARED.ownsCall(id), "live cloud control must retain owner while duplex is starting");
+                check(field(session, "pcm") == null, "recovery ownership must not pretend PCM is ready");
+                if (scenario == 3) {
+                    allowDuplex.countDown();
+                    pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                    check(!RemoteCallAudioScope.SHARED.ownsCall(id), "exhausted PCM retry budget releases recovery owner");
+                    check(RemoteCallHangupGuard.lostCalls.contains(id), "exhausted recovery still arms real-loss cleanup");
+                }
+                if (scenario == 1) {
+                    allowDuplex.countDown();
+                    await(() -> { try { return field(session, "pcm") != null; } catch (Exception e) { throw new RuntimeException(e); } }, "duplex recovery");
+                    check(RemoteCallAudioScope.SHARED.ownsCall(id), "recovered PCM keeps call ownership");
+                }
+            }
             ((java.io.Closeable)session).close();
+            check(!RemoteCallAudioScope.SHARED.ownsCall(id), "session close releases PCM and recovery owners");
+            allowDuplex.countDown();
             pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
             check(field(session, "pcm")==null, "terminal must release bridge");
-        } finally { CallRepository.remove(call); RuntimeMode.standalone=false; threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
+        } finally { allowDuplex.countDown(); CallRepository.remove(call); RuntimeMode.standalone=false; threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
     }
     private static void await(java.util.function.BooleanSupplier ready, String description) throws Exception {
         long until=System.nanoTime()+3_000_000_000L;

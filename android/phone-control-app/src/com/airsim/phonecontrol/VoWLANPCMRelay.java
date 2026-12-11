@@ -232,8 +232,9 @@ public final class VoWLANPCMRelay implements Closeable {
         } finally {
             running.set(false); guard.interrupt();
             closeQuietly(internal); sockets.remove(internal);
-            RemoteCallAudioScope.SHARED.release(scope);
-            RemoteCallHangupGuard.ownerLost(entry.instance);
+            String releasedCall = RemoteCallAudioScope.SHARED.release(scope);
+            // A rejected/failed first handshake never acquired a media owner.
+            if (releasedCall != null) RemoteCallHangupGuard.ownerLost(releasedCall);
             RemoteAudioSessionRegistry.setVoWLAN(false);
             activeSession = false; gate.release(owner);
         }

@@ -303,6 +303,7 @@ final class StandaloneCloudMediaManager implements Closeable {
     }
 
     private final InetSocketAddress pcmEndpoint = new InetSocketAddress("127.0.0.1", 7580);
+    private final java.util.function.LongSupplier pcmClock = System::nanoTime;
 
     private final class CloudSession implements Runnable, Closeable {
         final Descriptor descriptor;
@@ -312,6 +313,7 @@ final class StandaloneCloudMediaManager implements Closeable {
         volatile StandaloneWebSocket webSocket;
         volatile Socket pcm;
         volatile CloudPCMMediaPump mediaPump;
+        private Object pcmRecoveryOwner;
         volatile String mediaProtocol = "";
         volatile boolean mediaStarted;
         volatile boolean earlyMediaAccepted;
@@ -373,6 +375,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                             webSocket = null;
                             // The next answer/replay must restart PCM for the new socket.
                             mediaStarted = false;
+                            releasePCMRecovery();
                             RemoteAudioSessionRegistry.setCloud(pcm, false, "");
                             closeSocket(mediaPump);
                             mediaPump = null;
@@ -487,6 +490,22 @@ final class StandaloneCloudMediaManager implements Closeable {
             }
         }
 
+        /** Preserve this call's ownership while live signaling replaces established audio.
+         * This does not mark PCM active and is bounded by runPCM's startup deadline. */
+        private void beginPCMRecovery(StandaloneWebSocket owner) {
+            if (pcmRecoveryOwner == null && running && webSocket == owner && relayGeneration.isCurrent()
+                    && duplexEligible() && !descriptor.androidID.isEmpty()) {
+                pcmRecoveryOwner = new Object();
+                RemoteAudioSessionRegistry.ownCall(pcmRecoveryOwner, descriptor.androidID);
+            }
+        }
+
+        private void releasePCMRecovery() {
+            Object previous = pcmRecoveryOwner;
+            pcmRecoveryOwner = null;
+            if (previous != null) RemoteAudioSessionRegistry.releaseCall(previous);
+        }
+
         private void runPCM(StandaloneWebSocket owner) {
             long startupDeadline = 0; // Retry budget begins when duplex is actually needed.
             Socket connection = null;
@@ -507,6 +526,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                     if (connection != null && (receiveOnly ? !early : !duplex)) {
                         synchronized (this) {
                             if (pcm == connection) {
+                                if (duplex) { beginPCMRecovery(owner); startupDeadline = 0; }
                                 pcm = null;
                                 RemoteAudioSessionRegistry.setCloud(connection, false, "");
                                 closeSocket(mediaPump); mediaPump = null;
@@ -518,7 +538,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                     }
                     if (connection == null && (duplex || early)) {
                         final boolean rxOnly = early;
-                        if (!rxOnly && startupDeadline == 0) startupDeadline = System.nanoTime() + 45_000_000_000L;
+                        if (!rxOnly && startupDeadline == 0) startupDeadline = pcmClock.getAsLong() + 45_000_000_000L;
                         final Socket next = new Socket();
                         String pcmPhase = "connect";
                         pcmAttempt++;
@@ -564,12 +584,15 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     }
                                 }, sessions, rxOnly, audioBufferPolicy);
                                 mediaPump.start();
+                                // Bind the replacement first: no moment without an owner,
+                                // even if an older timeout is already queued on the main thread.
                                 RemoteAudioSessionRegistry.setCloud(next, true, descriptor.androidID);
+                                releasePCMRecovery();
                             }
                             connection = next; receiveOnly = rxOnly;
                         } catch (Exception error) {
                             closeSocket(next);
-                            long now = System.nanoTime();
+                            long now = pcmClock.getAsLong();
                             if (pcmAttempt == 1 || now - lastDiagnostic >= 5_000_000_000L || rxOnly
                                     || now > startupDeadline) {
                                 lastDiagnostic = now;
@@ -579,7 +602,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                             if (rxOnly) {
                                 earlyFailed = true;
                                 owner.writeText(status("early_media_unavailable", "此设备未提供可用的运营商下行音频"));
-                            } else if (System.nanoTime() > startupDeadline) throw error;
+                            } else if (pcmClock.getAsLong() > startupDeadline) throw error;
                         }
                     }
                     if (connection != null && connection.isClosed()) {
@@ -589,6 +612,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                         }
                         synchronized (this) {
                             if (pcm == connection) {
+                                if (duplex) { beginPCMRecovery(owner); startupDeadline = 0; }
                                 pcm = null;
                                 RemoteAudioSessionRegistry.setCloud(connection, false, "");
                                 closeSocket(mediaPump); mediaPump = null;
@@ -603,6 +627,7 @@ final class StandaloneCloudMediaManager implements Closeable {
             } finally {
                 synchronized (this) {
                     if (webSocket == owner) {
+                        releasePCMRecovery();
                         RemoteAudioSessionRegistry.setCloud(pcm, false, "");
                         closeSocket(mediaPump); mediaPump = null; closeSocket(pcm); pcm = null;
                         mediaStarted = false;
@@ -640,6 +665,7 @@ final class StandaloneCloudMediaManager implements Closeable {
             synchronized (descriptor) {
                 if (descriptor.outgoingObservation != null) descriptor.outgoingObservation.close();
             }
+            releasePCMRecovery();
             RemoteAudioSessionRegistry.setCloud(pcm, false, "");
             closeSocket(webSocket);
             closeSocket(mediaPump);
