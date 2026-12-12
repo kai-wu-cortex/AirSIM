@@ -9,6 +9,7 @@ public final class DirectCallOwnership {
         private final String host;
         private String callID = "";
         private boolean pcmAttached;
+        private PCMRelayTelemetry.Session telemetry;
         private boolean pcmReady;
         private boolean closed;
         private boolean callScoped;
@@ -55,14 +56,20 @@ public final class DirectCallOwnership {
         synchronized (DirectCallOwnership.class) {
             abandoned = expected == null || expected.closed || sessions.get(host) != expected;
             if (!abandoned && expected.callID.isEmpty()) expected.callID = callID;
-            if (!abandoned && expected.pcmReady) RemoteCallAudioScope.SHARED.bind(expected, expected.callID);
+            if (!abandoned && expected.pcmReady) {
+                RemoteCallAudioScope.SHARED.bind(expected, expected.callID);
+                PCMRelayTelemetry.bind(expected.callID, expected.telemetry);
+            }
         }
         if (abandoned) CallRepository.disconnect(callID);
     }
     public static void disconnectHost(String host) { end(existing(host), true); }
-    public static synchronized void pcmReady(Lease lease) {
+    public static void pcmReady(Lease lease) { pcmReady(lease, null); }
+    static synchronized void pcmReady(Lease lease, PCMRelayTelemetry.Session telemetry) {
         if (lease == null || lease.closed || sessions.get(lease.host) != lease) return;
         lease.pcmReady = true;
+        lease.telemetry = telemetry;
+        PCMRelayTelemetry.bind(lease.callID, telemetry);
         RemoteCallAudioScope.SHARED.bind(lease, lease.callID);
         RemoteCallHangupGuard.ownerBound(lease.callID);
     }

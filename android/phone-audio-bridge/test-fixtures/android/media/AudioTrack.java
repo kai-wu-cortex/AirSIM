@@ -3,7 +3,13 @@ package android.media;
 /** Only the platform buffer query is available; actual playback setup fails at the OS boundary. */
 public class AudioTrack {
     public static int live, released;
-    public static boolean reject8kMono;
+    public static volatile byte[] received;
+    public AudioDeviceInfo getRoutedDevice() { return new AudioDeviceInfo(false); }
+    public int write(byte[] frame, int offset, int count, int mode) {
+        received = java.util.Arrays.copyOfRange(frame, offset, offset+count);
+        return count;
+    }
+    public static boolean reject8kMono, rejectNativeBuild;
     private int state = 1;
     public static int getMinBufferSize(int rate, int channels, int encoding) { return reject8kMono && rate == 8000 ? -2 : 320; }
     public boolean setPreferredDevice(AudioDeviceInfo device) { return true; }
@@ -17,6 +23,8 @@ public class AudioTrack {
         public Builder setAudioFormat(AudioFormat format) { return this; }
         public Builder setBufferSizeInBytes(int bytes) { return this; }
         public Builder setTransferMode(int mode) { return this; }
-        public AudioTrack build() { live++; return new AudioTrack(); }
+        public AudioTrack build() {
+            if (rejectNativeBuild && AudioFormat.rate == 48000) throw new UnsupportedOperationException();
+            live++; return new AudioTrack(); }
     }
 }

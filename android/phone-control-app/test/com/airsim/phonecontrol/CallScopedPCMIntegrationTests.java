@@ -46,7 +46,7 @@ public final class CallScopedPCMIntegrationTests {
                         if(pcm.getInputStream().readNBytes(11).length!=11)throw new AssertionError("backend preface");
                         if(i==2){thirdAccepted.countDown();if(!allowThirdReady.await(3,TimeUnit.SECONDS))throw new AssertionError("race gate");}
                         pcm.getOutputStream().write(VoWLANPCMProtocol.READY.getBytes(StandardCharsets.US_ASCII));pcm.getOutputStream().flush();
-                        int value;while((value=pcm.getInputStream().read())>=0){pcm.getOutputStream().write(value);pcm.getOutputStream().flush();}
+                        byte[] chunk=new byte[320];int count;while((count=pcm.getInputStream().read(chunk))>=0){pcm.getOutputStream().write(chunk,0,count);pcm.getOutputStream().flush();}
                     }
                 }catch(Exception e){throw new RuntimeException(e);}
             });
@@ -57,6 +57,12 @@ public final class CallScopedPCMIntegrationTests {
             try(Socket peer=open(port,first)){
                 check(VoWLANPCMProtocol.acceptReady(peer.getInputStream()),"scoped initial handshake");
                 peer.getOutputStream().write(71);peer.getOutputStream().flush();check(peer.getInputStream().read()==71,"duplex PCM works");
+                byte[] continuous=new byte[48000];new java.util.Random(61).nextBytes(continuous);
+                long transferAt=System.nanoTime();
+                peer.getOutputStream().write(continuous);peer.getOutputStream().flush();
+                check(Arrays.equals(continuous,peer.getInputStream().readNBytes(continuous.length)),"three seconds of PCM survive both directions without corruption");
+                check(System.nanoTime()-transferAt<TimeUnit.SECONDS.toNanos(3),"duplex relay must exceed realtime throughput despite costly pairing validation");
+                check(VoWLANPairingStore.validations.get()<=2,"frame paths reuse validated pairing membership");
                 try(Socket replay=open(port,first)){check(replay.getInputStream().read()==-1,"nonce replay denied");}
             }
             waitUntil(()->RemoteCallHangupGuard.lostCalls.contains(id) && !relay.hasActiveSession());

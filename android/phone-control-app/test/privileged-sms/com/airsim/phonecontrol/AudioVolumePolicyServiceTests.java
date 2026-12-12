@@ -33,6 +33,8 @@ public final class AudioVolumePolicyServiceTests {
         int frameworkWrites = audio.writes;
         try { apply(service, true, "vowlan", "isolate_local"); throw new AssertionError("non-owner isolated call"); }
         catch (java.lang.reflect.InvocationTargetException expected) { }
+        try { apply(service, true, "vowlan", "output_only"); throw new AssertionError("non-owner muted call"); }
+        catch (java.lang.reflect.InvocationTargetException expected) { }
         check(!audio.microphone && audio.writes == frameworkWrites, "non-owner must not touch audio");
         var ownership = ShizukuBridgeUserService.class.getDeclaredField("bridgeOwnership");
         ownership.setAccessible(true);
@@ -59,6 +61,30 @@ public final class AudioVolumePolicyServiceTests {
         catch (java.lang.reflect.InvocationTargetException expected) { }
         check(!audio.microphone && audio.writes == frameworkWrites, "idle rejection must not touch user audio");
         audio.mode = 2;
+        apply(service,true,"vowlan","output_only");
+        check(!audio.microphone && audio.writes==frameworkWrites && android.media.AudioSystem.earpiece==0
+                && android.media.AudioSystem.speaker==0, "only sink indices may change");
+        check(AudioWatchdogSnapshot.parse((String)snapshot.invoke(service)).targetSatisfied(), "output-only verification");
+        audio.microphone=true;
+        android.media.AudioSystem.speaker=3;
+        check(!AudioWatchdogSnapshot.parse((String)snapshot.invoke(service)).targetSatisfied(), "speaker drift");
+        apply(service,true,"voble","output_only");
+        check(android.media.AudioSystem.speaker==0, "reapply on route change");
+        apply(service,false,"voble","output_only");
+        check(audio.microphone && android.media.AudioSystem.earpiece==7 && android.media.AudioSystem.speaker==9,
+                "sink restore must preserve independently changed microphone");
+        android.media.AudioSystem.rejectSilentSpeaker=true;
+        apply(service,true,"vowlan","output_only");
+        check(audio.volume==1 && android.media.AudioSystem.earpiece==7 && android.media.AudioSystem.speaker==9
+                && ((String)snapshot.invoke(service)).contains("output_fallback=true"), "partial rollback before fallback");
+        android.media.AudioSystem.rejectSilentSpeaker=false;
+        apply(service,true,"voble","output_only");
+        check(audio.volume==1 && android.media.AudioSystem.earpiece==7, "no oscillation on reassert");
+        apply(service,false,"voble","output_only");
+        check(audio.volume==7, "restore fallback");
+        apply(service,true,"vowlan","output_only");
+        check(android.media.AudioSystem.earpiece==0, "next session can retry");
+        apply(service,false,"vowlan","output_only");
         service.shutdown(); service.awaitShutdown();
         System.out.println("AudioVolumePolicyServiceTests passed: policy/transport transitions, manual volume, restore failure");
     }

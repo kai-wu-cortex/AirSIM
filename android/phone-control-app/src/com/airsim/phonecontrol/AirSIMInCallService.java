@@ -64,6 +64,7 @@ public final class AirSIMInCallService extends InCallService {
     public void onCallRemoved(Call call) {
         String callId = CallRepository.id(call);
         CallRepository.revokeEarlyMedia(callId);
+        CallDiagnostics.changed(this, callId, direction(call), "ended");
         Call.Details details = call.getDetails();
         DisconnectCause disconnect = details == null ? null : details.getDisconnectCause();
         BridgeLog.info("telecom_call_removed call_id=" + DebugRedactor.safeIdentifier(callId)
@@ -86,6 +87,7 @@ public final class AirSIMInCallService extends InCallService {
     private void emit(Call call, int state) {
         CallRepository.earlyMediaCallStateChanged(CallRepository.id(call), state);
         String wireState = TelecomStateMapper.toWireState(state);
+        CallDiagnostics.changed(this, CallRepository.id(call), direction(call), wireState);
 		callStates.put(call, wireState);
 		updateLocalAudioPolicy();
         String callId = CallRepository.id(call);
@@ -112,15 +114,18 @@ public final class AirSIMInCallService extends InCallService {
 		if (localAudio == null || instance != this) return;
         java.util.List<String> liveCalls = new java.util.ArrayList<>();
         boolean relayingAudio = false;
-        boolean isolateLocal = "isolate_local".equals(AppConfig.callAudioVolumePolicy(this));
+        String policy = AppConfig.callAudioVolumePolicy(this);
+        boolean isolateLocal = "isolate_local".equals(policy);
+        boolean outputOnly = "output_only".equals(policy);
+        boolean allowDialing = !isolateLocal && (outputOnly
+                || !"samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER));
         for (Map.Entry<Call, String> item : callStates.entrySet()) {
             if (!"ended".equals(item.getValue())) liveCalls.add(CallRepository.id(item.getKey()));
             // A prepared incoming PCM connection is not an answered call. Also do not
             // treat STATE_DISCONNECTING (mapped to dialing by the legacy wire protocol)
             // as permission to re-mute while hangup/media cleanup is still asynchronous.
             if (item.getKey().getState() != Call.STATE_DISCONNECTING
-                    && ((!isolateLocal && !"samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER)
-                        && "dialing".equals(item.getValue())) || "active".equals(item.getValue())
+                    && ((allowDialing && "dialing".equals(item.getValue())) || "active".equals(item.getValue())
                     || "held".equals(item.getValue()))) relayingAudio = true;
         }
         java.util.Collections.sort(liveCalls);
@@ -140,7 +145,7 @@ public final class AirSIMInCallService extends InCallService {
         Call sole = callStates.size() == 1 ? callStates.keySet().iterator().next() : null;
         boolean terminal = sole != null && (sole.getState() == Call.STATE_DISCONNECTING
                 || sole.getState() == Call.STATE_DISCONNECTED);
-        boolean retaining = !isolateLocal && outputTail.update(sole == null ? "" : CallRepository.id(sole),
+        boolean retaining = !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
                 terminal, shouldSilence, policyTransport, System.nanoTime() / 1_000_000L);
         if (retaining) {
             shouldSilence = true;

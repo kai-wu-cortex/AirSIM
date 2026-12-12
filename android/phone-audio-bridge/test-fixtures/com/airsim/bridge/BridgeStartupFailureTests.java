@@ -35,6 +35,23 @@ public final class BridgeStartupFailureTests {
                 throw new AssertionError("playback setup failure leaked the already-created capture on attempt " + attempt);
         }
         readyWriteFailureIsNotCaptureFailure(start);
+        android.media.AudioTrack.reject8kMono = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (android.media.AudioFormat.rate != 48000 || android.media.AudioFormat.channels != 12)
+            throw new AssertionError("generic Telephony Tx must use declared stereo profile");
+        android.media.AudioTrack.reject8kMono = false;
+        android.media.AudioTrack.rejectNativeBuild = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (android.media.AudioFormat.rate != 8000)
+            throw new AssertionError("framework fallback missing after format rejection");
+        android.media.AudioTrack.rejectNativeBuild = false;
+        AudioManager.exposeRx = true;
+        AudioRecord.reject8k = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (AudioRecord.requestedRate != 16000 || AudioRecord.requestedSource != 3 || AudioRecord.preferred == null)
+            throw new AssertionError("rejected 8k input must use a declared Telephony Rx rate");
+        AudioRecord.reject8k = false;
+        AudioRecord.preferred = null;
         redmi9BindsRxAndUsesNativeTx(start);
         for (String manufacturer : new String[] {"samsung", "Xiaomi", "OPPO", "vivo", "HONOR", "unknown"}) {
             android.os.Build.MANUFACTURER = manufacturer;

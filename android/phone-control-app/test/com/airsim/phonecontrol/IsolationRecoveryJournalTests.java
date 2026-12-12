@@ -22,6 +22,16 @@ public final class IsolationRecoveryJournalTests {
             restarted.setIsolated(false);
             check(!audio.mic && audio.ear == 6 && audio.speaker == 9 && journal.read() == null,
                     "restart recovers original state, not the muted state seen at startup");
+            new LocalAudioIsolationController(audio, journal).setIsolated(true, false);
+            check(!audio.mic && !journal.read().controlsMic(), "output-only must not acquire mic");
+            audio.mic = true;
+            new LocalAudioIsolationController(audio, journal).setIsolated(false);
+            check(audio.mic && audio.ear==6 && audio.speaker==9, "recovery overwrote mic change");
+            try (var old = new java.io.DataOutputStream(Files.newOutputStream(file))) {
+                old.writeInt(0x41495331); old.writeUTF("boot-one");
+                old.writeBoolean(false); old.writeBoolean(false); old.writeInt(6); old.writeInt(9);
+            }
+            check(original.equals(journal.read()), "legacy snapshot must restore mic");
             journal.save(new LocalAudioIsolationController.Snapshot(true, true, 3, 4));
             audio.mic = true;
             new LocalAudioIsolationController(audio, journal).setIsolated(false);
@@ -57,7 +67,7 @@ public final class IsolationRecoveryJournalTests {
                 check(LocalOutputMuteController.configuredStrategy("auto", maker, model)
                         != LocalOutputMuteController.Strategy.ISOLATE_LOCAL, "auto stays unchanged on " + model);
                 check(LocalOutputMuteController.configuredStrategy("isolate", maker, model)
-                        == LocalOutputMuteController.Strategy.ISOLATE_LOCAL, "only explicit selection enables isolation");
+                        == LocalOutputMuteController.configuredStrategy("auto", maker, model), "old isolation choice returns to auto");
             }
             System.out.println("IsolationRecoveryJournalTests passed: " + checks + " checks");
         } finally {

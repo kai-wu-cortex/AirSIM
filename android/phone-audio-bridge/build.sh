@@ -39,6 +39,7 @@ find "$SCRIPT_DIR/test-fixtures" -name '*.java' -type f -print | sort | sed 's/.
     @"$BUILD_DIR/failure-fixtures.args"
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.BridgeStartupFailureTests
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAuditCompatTests
+"$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.HandsfreeTests
 
 # Keep the original AudioRecord fixture Builder-free. Run the real factory again
 # against a separate Android 12+ allocation boundary with an actual nested Builder.

@@ -27,7 +27,8 @@ final class AgentAudioCompatibility {
             "请确认 Shizuku / Root 已运行并授权 AirSIM，等待用户服务返回最新状态。",
             "未取得检测数据不代表设备不兼容。Agent 在线也不等于双向通话正常。");
         String tx = fields.getOrDefault("pcm_cap_tx", "unknown");
-        if ("ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
+        boolean redirected = "call_redirect".equals(fields.get("pcm_profile"));
+        if (!redirected && "ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
             return result(Level.INCOMPATIBLE, "当前设备暂不兼容 AirSIM · 需要适配",
                 "待适配：通话音频上行注入。特权查询未发现 Telephony Tx，也没有三星 VOICE_TX 接口。",
                 "配对与短信不受此检测限制；需要为当前系统提供可用的通话发送后端。");
@@ -51,7 +52,9 @@ final class AgentAudioCompatibility {
             points.add("这是最近一次会话的故障记录；需要结合权限、通话状态和设备路由判断，不能只按芯片型号定性。");
             return new Result(Level.ATTENTION, "音频桥异常 · 待排查或适配", List.copyOf(points));
         }
-        if (!"ok".equals(fields.get("pcm_cap_query"))) {
+        if (redirected) {
+            points.add("使用系统通话音频重定向，实际声音仍需双方确认。");
+        } else if (!"ok".equals(fields.get("pcm_cap_query"))) {
             points.add("音频端口能力尚未取得：检查特权查询权限或更新音频桥；不将查询失败当作端口缺失。");
         } else {
             points.add(tx.equals("samsung_tag") ? "发现三星 VOICE_TX 接口；接口存在不代表实际路由已验证。"
@@ -59,6 +62,8 @@ final class AgentAudioCompatibility {
             if ("conversion".equals(fields.get("pcm_cap_format"))) points.add(
                 "redmi9_mtk_experimental".equals(fields.get("pcm_profile"))
                     ? "已启用 Redmi 9 试验性格式适配，网络协议仍为 8 kHz 单声道；以实际双向听音验收为准。"
+                    : "adaptive_tx".equals(fields.get("pcm_profile"))
+                    ? "已按通话发送端口适配 " + fields.get("pcm_tx_rate") + " Hz / " + fields.get("pcm_tx_channels") + " 声道，请双向听测。"
                     : "格式待验证：发送端口声明的格式与桥的 8 kHz 单声道 PCM16 不同，可能需要采样率 / 声道适配；系统也可能自动转换。");
             if ("not_exposed".equals(fields.get("pcm_cap_rx"))) points.add(
                 "下行待验证：系统未公开通话接收端口，仍需验证 VOICE_DOWNLINK 采集，不能据此判定无下行。");

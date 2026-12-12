@@ -540,13 +540,17 @@ final class StandaloneCloudMediaManager implements Closeable {
                         final boolean rxOnly = early;
                         if (!rxOnly && startupDeadline == 0) startupDeadline = pcmClock.getAsLong() + 45_000_000_000L;
                         final Socket next = new Socket();
+                        var diagnosticUp = new java.util.concurrent.atomic.AtomicLong();
+                        var diagnosticDown = new java.util.concurrent.atomic.AtomicLong();
+                        var telemetry = PCMRelayTelemetry.begin(descriptor.androidID, diagnosticUp, diagnosticDown, "云端");
                         String pcmPhase = "connect";
                         pcmAttempt++;
                         try {
                             next.connect(pcmEndpoint, 2_000);
                             next.setTcpNoDelay(true); next.setSoTimeout(5_000);
                             OutputStream output = next.getOutputStream();
-                            output.write((rxOnly ? "AIRSIMRX01\n" : "AIRSIMPCM1\n").getBytes(StandardCharsets.US_ASCII));
+                            output.write(rxOnly ? "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII)
+                                    : HandsfreeHello.duplex(next, descriptor.androidID));
                             output.flush();
                             pcmPhase = "handshake";
                             byte[] ready = new byte[11];
@@ -559,6 +563,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                             synchronized (this) {
                                 if (!running || webSocket != owner || !mediaStarted
                                         || (rxOnly ? !earlyEligible() : !duplexEligible())) {
+                                    PCMRelayTelemetry.end(telemetry);
                                     closeSocket(next); continue;
                                 }
                                 pcm = next;
@@ -571,6 +576,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     if (!running || pcm != next || webSocket != owner
                                             || (rxOnly ? !earlyEligible() : !duplexEligible())) return;
                                     owner.writeBinary(encodePCM(frame));
+                                    diagnosticDown.addAndGet(frame.length);
                                     if (first[0]) {
                                         first[0] = false;
                                         BridgeLog.info("standalone_pcm_first_frame receive_only=" + rxOnly);
@@ -583,6 +589,8 @@ final class StandaloneCloudMediaManager implements Closeable {
                                         closeSocket(next);
                                     }
                                 }, sessions, rxOnly, audioBufferPolicy);
+                                mediaPump.observe(telemetry, null, diagnosticUp);
+                                PCMRelayTelemetry.ready(telemetry);
                                 mediaPump.start();
                                 // Bind the replacement first: no moment without an owner,
                                 // even if an older timeout is already queued on the main thread.
@@ -591,6 +599,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                             }
                             connection = next; receiveOnly = rxOnly;
                         } catch (Exception error) {
+                            PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
                             closeSocket(next);
                             long now = pcmClock.getAsLong();
                             if (pcmAttempt == 1 || now - lastDiagnostic >= 5_000_000_000L || rxOnly

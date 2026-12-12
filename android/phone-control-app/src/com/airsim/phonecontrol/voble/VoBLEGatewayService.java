@@ -507,7 +507,10 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
                 synchronized (current) {
                     // A queued Telecom event must not re-register an owner after the
                     // PCM failure callback has already released it but before cleanup.
-                    if (current.ready()) RemoteAudioSessionRegistry.ownCall(current, callId);
+                    if (current.ready()) {
+                        RemoteAudioSessionRegistry.ownCall(current, callId);
+                        current.bindDiagnosticCall(callId);
+                    }
                 }
             }
         }
@@ -584,7 +587,7 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
                 VoBLEMediaSession next = new VoBLEMediaSession(
                         endpoint,
                         address -> VoBLEPCMBridgeSession.open(
-                                address, VoBLEPCMBridgeSession.socketConnector(), early),
+                                address, VoBLEPCMBridgeSession.socketConnector(envelope.callId()), early),
                         packet -> gatt.notifyAudioPacket(deviceId, packet),
                         failed -> {
                             RemoteAudioSessionRegistry.releaseCall(failed);

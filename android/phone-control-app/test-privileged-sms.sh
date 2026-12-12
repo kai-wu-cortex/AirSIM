@@ -7,7 +7,7 @@ SDK=${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
 mkdir -p "$OUT"
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$ANDROID_JAR" \
-  -sourcepath "$ROOT/src" -d "$OUT" \
+  -sourcepath "$ROOT/src:$ROOT/../phone-audio-bridge/src" -d "$OUT" \
   "$ROOT/src/com/airsim/phonecontrol/ShizukuBridgeUserService.java" \
   "$ROOT/src/com/airsim/phonecontrol/PrivilegedBridgeCoordinator.java" \
   "$ROOT/src/com/airsim/phonecontrol/AudioWatchdogSnapshot.java" \

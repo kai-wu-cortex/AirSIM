@@ -41,18 +41,30 @@ public final class AppConfig {
 	}
 
     public static String callAudioVolumeSelection(Context context) {
-        String value = preferences(context).getString("call_audio_volume", "auto");
-        return "isolate".equals(value) || "minimum".equals(value) || "preserve".equals(value) ? value : "auto";
+        var prefs = preferences(context);
+        String value = prefs.getString("call_audio_volume", "auto");
+        String normalized = LocalOutputMuteController.normalizeSelection(value);
+        if (!normalized.equals(value)) prefs.edit().putString("call_audio_volume", normalized).apply();
+        return normalized;
     }
 
     public static void setCallAudioVolumeSelection(Context context, String value) {
-        String normalized = "isolate".equals(value) || "minimum".equals(value) || "preserve".equals(value) ? value : "auto";
-        preferences(context).edit().putString("call_audio_volume", normalized).apply();
+        preferences(context).edit().putString("call_audio_volume",
+                LocalOutputMuteController.normalizeSelection(value)).apply();
     }
 
     static String callAudioVolumePolicy(Context context) {
-        return LocalOutputMuteController.policyName(LocalOutputMuteController.configuredStrategy(
-                callAudioVolumeSelection(context), android.os.Build.MANUFACTURER, android.os.Build.MODEL));
+        return LocalOutputMuteController.remotePolicy(callAudioVolumeSelection(context),
+                android.os.Build.MANUFACTURER, android.os.Build.MODEL);
+    }
+
+    static boolean virtualHandsfree(Context context) {
+        return android.os.Build.VERSION.SDK_INT >= 33 && RuntimeMode.isStandalone(context)
+                && preferences(context).getBoolean("virtual_handsfree", false);
+    }
+
+    static void virtualHandsfree(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean("virtual_handsfree", enabled).apply();
     }
 
     public static String mode(Context context) {

@@ -101,10 +101,21 @@ public final class LocalOutputMuteControllerTests {
     }
 
     private static void preserveVolumeAndDeviceSelection() throws Exception {
+        check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("auto","Xiaomi","Redmi 9")), "Redmi defaults to minimum");
+        check("preserve_volume".equals(LocalOutputMuteController.remotePolicy("auto","Google","Pixel 6")), "Pixel coupling");
+        check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("auto","samsung","S")), "Samsung coupling");
+        for (String old : new String[]{"quiet", "isolate", "output_only", "isolate_local", null}) {
+            check("auto".equals(LocalOutputMuteController.normalizeSelection(old)), "retired choice migrates to auto");
+            check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy(old,"Xiaomi","Redmi 9")), "no hidden output isolation");
+            check("preserve_volume".equals(LocalOutputMuteController.remotePolicy(old,"Google","Pixel 6")), "migration respects Pixel default");
+        }
+        check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("minimum","Xiaomi","Redmi 9")), "manual minimum");
         check(LocalOutputMuteController.configuredStrategy("auto", "Google", "Pixel 6")
                 == LocalOutputMuteController.Strategy.PRESERVE_VOLUME, "reported Pixel 6 defaults to preserve");
         check(LocalOutputMuteController.configuredStrategy("auto", "Google", "Pixel 7")
-                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "do not infer untested models");
+                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "do not extend Pixel 6 exception to Pixel 7");
+        check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("auto"," ZHENQING ","TYH123U")),
+                "keep previously observed capture-coupled manufacturer");
         check(LocalOutputMuteController.configuredStrategy("preserve", "other", "any")
                 == LocalOutputMuteController.Strategy.PRESERVE_VOLUME, "manual override works on any device");
         check(LocalOutputMuteController.configuredStrategy("minimum", "Google", "Pixel 6")

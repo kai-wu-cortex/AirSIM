@@ -18,6 +18,7 @@ public final class VoBLEPCMBridgeSession implements Closeable {
     public interface Duplex extends Closeable {
         InputStream input() throws IOException;
         OutputStream output() throws IOException;
+        default byte[] duplexHello() throws IOException { return HELLO; }
         default void handshakeComplete() throws IOException {}
     }
 
@@ -48,7 +49,7 @@ public final class VoBLEPCMBridgeSession implements Closeable {
         try {
             InputStream input = duplex.input();
             OutputStream output = duplex.output();
-            output.write(receiveOnly ? "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII) : HELLO);
+            output.write(receiveOnly ? "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII) : duplex.duplexHello());
             output.flush();
             byte[] response = readExactly(input, READY.length);
             if (!Arrays.equals(response, READY)) throw new IOException("PCM handshake failed");
@@ -62,7 +63,9 @@ public final class VoBLEPCMBridgeSession implements Closeable {
         }
     }
 
-    public static Connector socketConnector() {
+    public static Connector socketConnector() { return socketConnector(null); }
+
+    public static Connector socketConnector(String callID) {
         return endpoint -> {
             Socket socket = new Socket();
             socket.connect(endpoint, 3_000);
@@ -72,6 +75,9 @@ public final class VoBLEPCMBridgeSession implements Closeable {
             return new Duplex() {
                 @Override public InputStream input() throws IOException { return socket.getInputStream(); }
                 @Override public OutputStream output() throws IOException { return socket.getOutputStream(); }
+                @Override public byte[] duplexHello() throws IOException {
+                    return com.airsim.phonecontrol.HandsfreeHello.duplex(socket, callID);
+                }
                 @Override public void handshakeComplete() throws IOException { socket.setSoTimeout(0); }
                 @Override public void close() throws IOException { socket.close(); }
             };

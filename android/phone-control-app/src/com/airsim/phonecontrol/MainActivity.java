@@ -90,6 +90,13 @@ public final class MainActivity extends Activity {
     private HealthTile privilegeHealthTile;
     private TextView audioCompatibilityTitle;
     private TextView audioCompatibilityDetails;
+    private final TextView[] flowHeadings = new TextView[9];
+    private TextView flowEvidence, flowCurrent, flowPrevious, flowRefresh;
+    private LinearLayout flowGrid;
+    private boolean showPreviousFlow;
+    private int selectedFlowNode = -1;
+    private long renderedFlowSequence = -1;
+
     private LiveStatusPoller pcmStatusPoller;
     private boolean resumed;
     private AppUpdatePresenter appUpdates;
@@ -858,8 +865,8 @@ public final class MainActivity extends Activity {
         volumeCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         volumeCard.addView(description("部分手机的通话音量也会影响转发给 iPhone 的声音。此设置适用于 VoWLAN、VoBLE 和使用此音频桥的云端通话。"));
         RadioGroup volumeChoices = new RadioGroup(this);
-        String[] volumeKeys = {"auto", "isolate", "preserve", "minimum"};
-        String[] volumeLabels = {"自动适配", "实验性本机隔离 · 默认关闭", "保留通话音量 · 优先远端声音", "降低本机声音 · 最低非零音量"};
+        String[] volumeKeys = {"auto", "preserve", "minimum"};
+        String[] volumeLabels = {"自动适配", "保留通话音量 · 优先远端声音", "降低本机声音 · 最低非零音量"};
         java.util.Map<Integer, String> volumeIDs = new java.util.HashMap<>();
         for (int index = 0; index < volumeKeys.length; index++) {
             RadioButton option = new RadioButton(this);
@@ -874,13 +881,6 @@ public final class MainActivity extends Activity {
             if (choice == null) return;
             String currentChoice = AppConfig.callAudioVolumeSelection(this);
             if (choice.equals(currentChoice)) return;
-            if (LocalOutputMuteController.configuredStrategy(choice, Build.MANUFACTURER, Build.MODEL)
-                    == LocalOutputMuteController.Strategy.ISOLATE_LOCAL && !CallRepository.callIDs().isEmpty()) {
-                for (java.util.Map.Entry<Integer, String> entry : volumeIDs.entrySet())
-                    if (currentChoice.equals(entry.getValue())) group.check(entry.getKey());
-                toast("请在通话结束后启用实验性本机隔离");
-                return;
-            }
             AppConfig.setCallAudioVolumeSelection(this, choice);
             ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
             volumeExplanation.setText(callAudioVolumeExplanation());
@@ -888,6 +888,47 @@ public final class MainActivity extends Activity {
         });
         volumeCard.addView(volumeChoices, matchWithTop(8));
         volumeCard.addView(volumeExplanation, matchWithTop(6));
+        if (RuntimeMode.isStandalone(this)) {
+            Switch handsfree = new Switch(this);
+            handsfree.setText("虚拟免提 · 系统音频重定向（实验，最低 Android 13）");
+            handsfree.setEnabled(Build.VERSION.SDK_INT >= 33);
+            handsfree.setTextColor(handsfree.isEnabled() ? TEXT : MUTED);
+            handsfree.setMinHeight(dp(48));
+            handsfree.setChecked(AppConfig.virtualHandsfree(this));
+            handsfree.setOnCheckedChangeListener((button, enabled) -> {
+                if (enabled == AppConfig.virtualHandsfree(this)) return;
+                if (!CallRepository.callIDs().isEmpty()) {
+                    button.setChecked(!enabled);
+                    toast("请在通话结束后切换虚拟免提");
+                    return;
+                }
+                AppConfig.virtualHandsfree(this, enabled);
+                toast(enabled ? "下次远端通话将尝试系统音频重定向" : "已恢复默认 PCM 通道");
+            });
+            volumeCard.addView(handsfree, matchWithTop(8));
+        }
+        if (RuntimeMode.isStandalone(this) && Build.VERSION.SDK_INT >= 33) {
+            volumeCard.addView(description("仅已接通的远端通话尝试使用。需要系统授权和机型支持，启动不成功时尝试原 PCM 桥。"
+                    + "不会添加蓝牙设备，本机声音仍由上方选项控制。"), matchWithTop(2));
+            TextView probe = secondaryButton("检测虚拟免提支持情况");
+            TextView outcome = description("");
+            outcome.setVisibility(View.GONE);
+            probe.setOnClickListener(v -> {
+                probe.setEnabled(false);
+                outcome.setVisibility(View.VISIBLE);
+                outcome.setText("正在检测系统通话接口…");
+                DIAGNOSTIC_WORKER.execute(() -> {
+                    String result = ShizukuBridgeManager.get(getApplicationContext()).probeHandsfree();
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || isFinishing()) return;
+                        outcome.setText(result);
+                        probe.setEnabled(true);
+                    });
+                });
+            });
+            volumeCard.addView(probe, matchWithTop(4));
+            volumeCard.addView(outcome, matchWithTop(2));
+        }
         root.addView(volumeCard, matchWithTop(10));
 
         root.addView(sectionTitle("私有网络与端口"), matchWithTop(22));
@@ -1413,39 +1454,127 @@ public final class MainActivity extends Activity {
         LinearLayout panel = card(SURFACE, 18);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(16), dp(14), dp(16), dp(14));
-        panel.addView(overline("Agent 自动检测"));
-        audioCompatibilityTitle = label("等待音频桥检测", 17, WARNING, Gravity.START);
+        panel.addView(overline("Agent 自动检测 · 通话流程"));
+        LinearLayout modes = row();
+        modes.setPadding(dp(3),dp(3),dp(3),dp(3));
+        modes.setBackground(rounded(SURFACE_HIGH,24,BORDER,1));
+        flowCurrent = flowAction("当前通话", () -> {showPreviousFlow=false;selectedFlowNode=-1;renderAudioCompatibility();});
+        flowPrevious = flowAction("上一通", () -> {showPreviousFlow=true;selectedFlowNode=-1;renderAudioCompatibility();});
+        modes.addView(flowCurrent,weighted()); modes.addView(flowPrevious,weighted());
+        panel.addView(modes,matchWithTop(10));
+        audioCompatibilityTitle = label("等待通话",16,TEXT,Gravity.START);
         audioCompatibilityTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        panel.addView(audioCompatibilityTitle, matchWithTop(8));
-        audioCompatibilityDetails = label("", 13, MUTED, Gravity.START);
-        audioCompatibilityDetails.setTextIsSelectable(true);
-        panel.addView(audioCompatibilityDetails, matchWithTop(8));
-        TextView retry = label("重新检测", 15, BLUE, Gravity.START | Gravity.CENTER_VERTICAL);
-        retry.setMinHeight(dp(48));
-        retry.setOnClickListener(ignored -> {
-            ShizukuBridgeManager.get(this).refreshBridgeStatus();
-            renderAudioCompatibility();
+        panel.addView(audioCompatibilityTitle,matchWithTop(10));
+        audioCompatibilityDetails = label("",12,MUTED,Gravity.START);
+        panel.addView(audioCompatibilityDetails,matchWithTop(4));
+        flowGrid=column(0);
+        // Preparation, handshake, parallel down/up paths, then terminal state.
+        flowGrid.addView(flowRow(new int[]{0,1,2}),matchWithTop(8));
+        flowGrid.addView(label("↓",12,MUTED,Gravity.CENTER));
+        flowGrid.addView(flowRow(new int[]{3}));
+        LinearLayout branches=row();
+        for(int side=0;side<2;side++) {
+            LinearLayout branch=column(0);
+            branch.addView(label(side==0?"↙ 下行 · 安卓 → 远端":"↘ 上行 · 远端 → 安卓",11,MUTED,Gravity.CENTER),matchWithTop(6));
+            branch.addView(flowRow(new int[]{4+side*2}),matchWithTop(4));
+            branch.addView(label("↓",12,MUTED,Gravity.CENTER));
+            branch.addView(flowRow(new int[]{5+side*2}));
+            branches.addView(branch,weighted());
+        }
+        flowGrid.addView(branches);
+        flowGrid.addView(label("↘ 汇合 ↙",12,MUTED,Gravity.CENTER));
+        flowGrid.addView(flowRow(new int[]{8}));
+        panel.addView(flowGrid);
+        flowEvidence=label("点击节点查看证据",12,MUTED,Gravity.START);
+        flowEvidence.setTextIsSelectable(true);
+        panel.addView(flowEvidence,matchWithTop(10));
+        LinearLayout actions=row();
+        flowRefresh=flowAction("刷新检测", () -> {
+            TextView button=flowRefresh;
+            button.setEnabled(false);button.setText("检测中…");
+            CallDiagnostics.refresh(this, () -> {
+                if(isDestroyed())return;
+                button.setEnabled(true);button.setText("刷新检测");
+                renderAudioCompatibility();
+            });
         });
-        panel.addView(retry, matchWithTop(4));
+        actions.addView(flowRefresh,weighted());
+        actions.addView(flowAction("导出流程与日志", this::exportDebugLog),weighted());
+        panel.addView(actions,matchWithTop(6));
+        CallDiagnostics.load(this, () -> {if(!isDestroyed())renderAudioCompatibility();});
         renderAudioCompatibility();
         return panel;
     }
 
+    private TextView flowAction(String title, Runnable action) {
+        TextView view=label(title,14,BLUE,Gravity.CENTER);
+        view.setMinHeight(dp(48));view.setPadding(dp(6),dp(6),dp(6),dp(6));
+        view.setFocusable(true);view.setOnClickListener(ignored -> action.run());
+        return view;
+    }
+
+    private LinearLayout flowRow(int[] indices) {
+        String[] names={"权限", "PCM 桥", "运营商", "媒体握手", "音频采集", "中转发送", "远端接收", "音频注入", "结束留档"};
+        LinearLayout row=row();
+        for(int index:indices) {
+            TextView node=flowAction("N"+(index+1)+" "+names[index]+"\n○ 待检测", () -> {
+                selectedFlowNode=index;renderAudioCompatibility();
+            });
+            node.setTextSize(12);
+            node.setBackground(rounded(SURFACE_HIGH,12,BORDER,1));
+            LinearLayout.LayoutParams params=weighted();params.setMargins(dp(2),0,dp(2),0);
+            flowHeadings[index]=node;row.addView(node,params);
+        }
+        return row;
+    }
+
     private void renderAudioCompatibility() {
-        if (audioCompatibilityTitle == null || audioCompatibilityDetails == null) return;
-        AgentAudioCompatibility.Result result = AgentAudioCompatibility.evaluate(
-                ShizukuBridgeManager.get(this).freshAudioHealthReport(),
-                "active".equals(CallRepository.diagnosticState()));
-        int color = switch (result.level()) {
-            case INCOMPATIBLE -> DANGER;
-            case OBSERVED -> PRIMARY;
-            case ATTENTION -> WARNING;
-            case PENDING -> MUTED;
-        };
-        audioCompatibilityTitle.setText(result.title());
-        audioCompatibilityTitle.setTextColor(color);
-        if (!result.details().contentEquals(audioCompatibilityDetails.getText())) {
-            audioCompatibilityDetails.setText(result.details());
+        if (audioCompatibilityTitle == null || audioCompatibilityDetails == null || flowGrid == null) return;
+        flowCurrent.setSelected(!showPreviousFlow); flowPrevious.setSelected(showPreviousFlow);
+        flowCurrent.setBackground(rounded(showPreviousFlow?Color.TRANSPARENT:Color.rgb(17,66,57),22,Color.TRANSPARENT,0));
+        flowPrevious.setBackground(rounded(showPreviousFlow?Color.rgb(17,66,57):Color.TRANSPARENT,22,Color.TRANSPARENT,0));
+        var selected=CallDiagnosticFlow.select(CallDiagnostics.snapshots(),showPreviousFlow);
+        flowGrid.setVisibility(selected==null?View.GONE:View.VISIBLE);
+        flowEvidence.setVisibility(selected==null?View.GONE:View.VISIBLE);
+        if(selected!=null) {
+            int issues=0,firstIssue=-1;
+            for(int i=0;i<selected.nodes().size();i++) {
+                var n=selected.nodes().get(i);
+                if(n.state()==CallDiagnosticFlow.State.WARNING || n.state()==CallDiagnosticFlow.State.ERROR){issues++;if(firstIssue<0)firstIssue=i;}
+            }
+            if(renderedFlowSequence!=selected.sequence() || selectedFlowNode<0) {
+                selectedFlowNode=firstIssue>=0?firstIssue:3;renderedFlowSequence=selected.sequence();
+            }
+            String[] names={"权限", "PCM 桥", "运营商", "媒体握手", "音频采集", "中转发送", "远端接收", "音频注入", "结束留档"};
+            for(int i=0;i<selected.nodes().size();i++) {
+                var n=selected.nodes().get(i);
+                int color=switch(n.state()){case OK -> PRIMARY;case WARNING -> WARNING;case ERROR -> DANGER;case RUNNING -> BLUE;default -> MUTED;};
+                String state=switch(n.state()){case OK -> "✓ 已观察";case WARNING -> "! 注意";case ERROR -> "× 异常";case RUNNING -> "◉ 检测中";case SKIPPED -> "— 未执行";default -> "○ 待检测";};
+                flowHeadings[i].setText(n.id()+" "+names[i]+"\n"+state);
+                flowHeadings[i].setContentDescription(n.id()+" "+n.title()+" "+state+"，点击查看证据");
+                flowHeadings[i].setTextColor(color);
+                flowHeadings[i].setSelected(i==selectedFlowNode);
+                flowHeadings[i].setBackground(rounded(SURFACE_HIGH,12,i==selectedFlowNode?BLUE:BORDER,i==selectedFlowNode?2:1));
+            }
+            var n=selected.nodes().get(selectedFlowNode);
+            String detail=n.id()+" · "+n.title()+" · +"+n.changedAt()/1000+" 秒\n"+n.evidence();
+            if(!n.previousIssue().isEmpty() && n.state()!=CallDiagnosticFlow.State.WARNING && n.state()!=CallDiagnosticFlow.State.ERROR)
+                detail+="\n曾异常："+n.previousIssue();
+            if(!detail.contentEquals(flowEvidence.getText()))flowEvidence.setText(detail);
+            audioCompatibilityTitle.setText(selected.transport()+" · "+selected.direction()+" · "+(selected.ended()?"已结束":"实时检测"));
+            audioCompatibilityTitle.setTextColor(issues>0?WARNING:TEXT);
+            audioCompatibilityDetails.setText("#"+selected.sequence()+" · "+selected.elapsed()/1000+" 秒 · "+issues+" 个节点需关注 · 点节点看证据");
+            return;
+        }
+        if(showPreviousFlow) {
+            audioCompatibilityTitle.setText("暂无上一通流程");
+            audioCompatibilityTitle.setTextColor(MUTED);
+            audioCompatibilityDetails.setText("通话结束后会自动留档；刷新不会改写上一通结果。");
+        } else {
+            var result=AgentAudioCompatibility.evaluate(ShizukuBridgeManager.get(this).freshAudioHealthReport(),false);
+            audioCompatibilityTitle.setText("当前无通话 · "+result.title());
+            audioCompatibilityTitle.setTextColor(MUTED);
+            audioCompatibilityDetails.setText("VoWLAN / VoBLE / 云端 · 来电和呼出自动检测\n"+result.details());
         }
     }
 
@@ -2214,12 +2343,9 @@ public final class MainActivity extends Activity {
     }
 
     private String callAudioVolumeExplanation() {
-        if ("isolate_local".equals(AppConfig.callAudioVolumePolicy(this)))
-            return "远端接听并接管通话后，关闭安卓本机麦克风，将听筒和扬声器输出设为零。挂断或远端音频断开时恢复原状态。\n"
-                    + "此功能需手动开启，各机型兼容性仍待验证，可能影响远端声音。出现异常请关闭此选项。";
         boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
-                ? "自动适配：目前 Pixel 6 保留音量，其他设备沿用降低本机声音策略；不会自动启用实验隔离。\n" : "";
+                ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";
         return auto + (preserve
                 ? "当前保留安卓通话音量：通话中可用安卓音量键调到清晰档位，看门狗不会调低，挂断后保留你的调整。若音量已很低，请手动调高。\n此音频桥尚不能独立降低本机输出并保证采集音量，安卓本机可能发声或漏音。"
                 : "当前会将安卓通话音量维持在最低非零档，结束后恢复。若 iPhone 声音过小，选择“保留通话音量”。\n本机低音量不代表绝对静音；无法保证降低本机声音不影响远端采集。");
@@ -2311,7 +2437,12 @@ public final class MainActivity extends Activity {
     }
 
     private void exportDebugLog() {
-        shareDiagnosticFile("AirSIM Android 诊断", "导出诊断", BridgeLog.read());
+        DIAGNOSTIC_WORKER.execute(() -> {
+            String payload=CallDiagnostics.export(this)+"\n\n"+BridgeLog.read();
+            runOnUiThread(() -> {
+                if(!isFinishing()&&!isDestroyed())shareDiagnosticFile("AirSIM 通话流程与诊断", "导出流程与诊断日志", payload);
+            });
+        });
     }
 
     private void shareCrashReport() {

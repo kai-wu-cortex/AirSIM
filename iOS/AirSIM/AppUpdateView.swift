@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreImage.CIFilterBuiltins
 import WebKit
 
 enum AppUpdatePresentation: Identifiable {
@@ -152,22 +153,22 @@ private struct NewFeaturePage: Identifiable {
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
         NewFeaturePage(
-            id: 22, kicker: "回拨与 SIM",
-            title: "记录不完整，\n也能顺畅回拨",
-            body: "历史设备与 SIM 仍有效时沿用原线路；记录缺失或无法匹配时，使用拨号页当前选择拨出。云端自检与拨号页同步最新卡槽，避免旧标识造成误报。",
-            symbol: "phone.arrow.up.right", accent: .cyan, demo: .simPrivacy
-        ),
-        NewFeaturePage(
-            id: 23, kicker: "来电与云端状态",
-            title: "挂断及时同步，\n接通不再等音频",
-            body: "改进 iPhone 挂断后的 Watch 停铃与通话记录。配套安卓端把运营商接通状态与音频初始化分开，修复部分云端通话已接通仍显示等待的问题。",
+            id: 25, kicker: "局域网通话",
+            title: "连接短暂中断，\n通话尝试恢复",
+            body: "VoWLAN 音频短暂中断时，AirSIM 会尝试重新连接原通话。请同时更新安卓端，以便两端核对通话状态。",
             symbol: "phone.connection.fill", accent: .green, demo: .connectionModes
         ),
         NewFeaturePage(
-            id: 24, kicker: "安卓配套与快捷指令",
-            title: "下载配套安卓，\n快捷控制灵动岛",
-            body: "开屏和设置可获取最新 Standalone 下载地址与更新提醒。快捷指令可开启或关闭灵动岛。安卓新增本机通话短信页面，改善重复短信及内容读取。",
-            symbol: "apps.iphone", accent: .blue, demo: .smsReading
+            id: 26, kicker: "来电与短信",
+            title: "减少重复提醒，\n改善短信读取",
+            body: "减少同一次来电或同一条短信的重复提醒。重新配对后，改善延迟到达的加密短信无法读取的问题。",
+            symbol: "message.fill", accent: .blue, demo: .smsReading
+        ),
+        NewFeaturePage(
+            id: 27, kicker: "安卓端下载",
+            title: "用安卓手机扫码，\n获取配套应用",
+            body: "在设置中打开安卓端下载页，扫码获取 Standalone。新版安卓端可查看当前和上一通电话的媒体握手、采集和收发情况。",
+            symbol: "qrcode.viewfinder", accent: .cyan, demo: .simPrivacy
         ),
         NewFeaturePage(
             id: 19, kicker: "设备切换与 SIM 展示",
@@ -758,6 +759,10 @@ struct AndroidStandaloneDownloadView: View {
                 Text(updates.androidStatus).font(.footnote).foregroundStyle(.secondary)
             } header: { Text(announcement == nil ? "安卓端下载" : "安卓新版已发布") }
             Section {
+                AndroidDownloadQRCodeView(url: downloadURL, isDirectDownload: release != nil)
+                    .id(downloadURL)
+            } header: { Text("安卓手机扫码下载") }
+            Section {
                 Link(destination: downloadURL) {
                     Label(release == nil ? "打开 GitHub 最新发布页" : "下载 Standalone APK", systemImage: "arrow.down.circle")
                 }
@@ -789,5 +794,61 @@ struct AndroidStandaloneDownloadView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await updates.checkAndroid(manual: false) }
         .onChange(of: downloadURL) { _ in copied = false }
+    }
+}
+
+
+/// Local rendering keeps the encoded address identical to the download/share actions.
+/// Integer scaling and a white quiet zone keep the code scannable in either theme.
+enum AndroidDownloadQRCode {
+    static func image(for url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        return CIContext().createCGImage(scaled, from: scaled.extent)
+    }
+}
+
+private struct AndroidDownloadQRCodeView: View {
+    let url: URL
+    let isDirectDownload: Bool
+    @State private var code: CGImage?
+    @State private var rendered = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let code {
+                Image(decorative: code, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(1, contentMode: .fit)
+                    .frame(maxWidth: 240)
+                    .padding(20)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 16))
+                    .accessibilityHidden(true)
+            } else if rendered {
+                Label("二维码暂时无法生成，请使用下方下载地址。", systemImage: "qrcode")
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView("正在生成二维码…")
+                    .frame(height: 240)
+            }
+            Text(isDirectDownload ? "用安卓手机相机或扫码工具扫描，下载 Standalone APK。"
+                                  : "扫码打开 GitHub 最新发布页，选择 Standalone APK 下载。")
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+            Text("如果扫码工具无法下载，请选择在浏览器中打开。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .task(id: url) {
+            code = AndroidDownloadQRCode.image(for: url)
+            rendered = true
+        }
     }
 }

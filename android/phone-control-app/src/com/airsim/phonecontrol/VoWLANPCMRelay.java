@@ -65,9 +65,11 @@ public final class VoWLANPCMRelay implements Closeable {
         Socket internal = null;
         DirectCallOwnership.Lease callLease = null;
         Thread callGuard = null;
+        PCMRelayTelemetry.Session telemetry = null;
         PCMStats uplink = new PCMStats();
         PCMStats downlink = new PCMStats();
         try (peer) {
+            peer.setTcpNoDelay(true);
             peer.setSoTimeout(5_000);
             if (!VoWLANNetworkPolicy.permitsPeer(peer.getInetAddress().getHostAddress(),
                     peer.getLocalAddress().getHostAddress())) {
@@ -103,20 +105,22 @@ public final class VoWLANPCMRelay implements Closeable {
             callLease = bound == null ? DirectCallOwnership.begin(peer.getLocalAddress().getHostAddress())
                     : DirectCallOwnership.beginScoped(peer.getLocalAddress().getHostAddress(), bound.androidID());
             activeSession = true;
+            telemetry = PCMRelayTelemetry.begin(bound == null ? null : bound.androidID(), uplink.bytes, downlink.bytes);
             internal = new Socket();
             if (!track(internal)) return;
             internal.connect(shellPCM, 3_000);
             internal.setSoTimeout(3_000);
             internal.setTcpNoDelay(true);
-            internal.getOutputStream().write("AIRSIMPCM1\n".getBytes(StandardCharsets.US_ASCII));
+            internal.getOutputStream().write(HandsfreeHello.duplex(internal, bound == null ? null : bound.androidID()));
             if (!VoWLANPCMProtocol.acceptReady(internal.getInputStream())) {
                 throw new IOException("shell PCM handshake failed");
             }
             if (!live.getAsBoolean()) throw new SecurityException("original call ended during handshake");
             peer.getOutputStream().write(VoWLANPCMProtocol.READY.getBytes(StandardCharsets.US_ASCII));
             peer.getOutputStream().flush();
-            DirectCallOwnership.pcmReady(callLease);
+            DirectCallOwnership.pcmReady(callLease, telemetry);
             RemoteAudioSessionRegistry.setVoWLAN(true);
+            PCMRelayTelemetry.ready(telemetry);
             peer.setSoTimeout(0);
             internal.setSoTimeout(0);
             Socket activeInternal = internal;
@@ -133,10 +137,13 @@ public final class VoWLANPCMRelay implements Closeable {
             workers.execute(() -> copy(activeInternalInput(activeInternal), peer, downlink, peer, activeInternal, finished, live));
             finished.await();
         } catch (SecurityException error) {
+            PCMRelayTelemetry.failed(telemetry);
             BridgeLog.info("vowlan_pcm_rejected reason=authentication");
         } catch (Exception error) {
+            PCMRelayTelemetry.failed(telemetry);
             BridgeLog.error("vowlan_pcm_session_failed", error);
         } finally {
+            PCMRelayTelemetry.end(telemetry);
             if (callGuard != null) callGuard.interrupt();
             closeQuietly(internal);
             sockets.remove(peer);

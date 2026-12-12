@@ -56,7 +56,11 @@ public final class CallRepositoryTests {
             if (RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("PCM alone owns no call");
             DirectCallOwnership.record("127.0.0.1", id, lease);
             if (RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("control without ready PCM owns no audio");
-            DirectCallOwnership.pcmReady(lease);
+            var counters = PCMRelayTelemetry.begin(null, new java.util.concurrent.atomic.AtomicLong(640),
+                    new java.util.concurrent.atomic.AtomicLong(960));
+            DirectCallOwnership.pcmReady(lease, counters);
+            if (PCMRelayTelemetry.sample(id).downBytes() != 960) throw new AssertionError("legacy PCM not linked to confirmed call");
+            PCMRelayTelemetry.end(counters);
             if (!RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("confirmed control + ready PCM must own audio");
             DirectCallOwnership.end(lease, false);
             if (RemoteCallAudioScope.SHARED.owns(java.util.List.of(id))) throw new AssertionError("closed lease still owns audio");

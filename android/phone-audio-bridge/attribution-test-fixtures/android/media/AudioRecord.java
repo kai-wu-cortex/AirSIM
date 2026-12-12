@@ -3,7 +3,7 @@ package android.media;
 /** OS boundary variant: Android 12 AppOps rejects headless capture without an owned package. */
 public class AudioRecord {
     public static int live, released;
-    public static boolean rejectPreferred;
+    public static boolean rejectPreferred, reject8k;
     public static AudioDeviceInfo preferred;
     public static int requestedSource, requestedRate, requestedBuffer;
     private volatile int state = 1;
@@ -45,7 +45,7 @@ public class AudioRecord {
         }
     }
     public boolean setPreferredDevice(AudioDeviceInfo device) { preferred = device; return !rejectPreferred; }
-    public static int getMinBufferSize(int rate, int channels, int encoding) { return 320; }
+    public static int getMinBufferSize(int rate, int channels, int encoding) { return reject8k && rate == 8000 ? -2 : 320; }
     public int getState() { return 1; }
     public int getAudioSessionId() { return 100; }
     public int getRecordingState() { return state; }

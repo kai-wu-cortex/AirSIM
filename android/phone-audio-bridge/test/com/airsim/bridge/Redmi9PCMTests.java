@@ -19,8 +19,8 @@ public final class Redmi9PCMTests {
             wire[2*i] = (byte) sample; wire[2*i+1] = (byte) (sample >> 8);
         }
         byte[] whole = new byte[wire.length * 12];
-        check(new PCM8kTo48kStereo().convert(wire, wire.length, whole) == 7680, "40 ms output duration changed");
-        PCM8kTo48kStereo streaming = new PCM8kTo48kStereo();
+        check(new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320)).convert(wire, wire.length, whole) == 7680, "40 ms output duration changed");
+        PCMPlaybackConverter streaming = new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320));
         java.io.ByteArrayOutputStream parts = new java.io.ByteArrayOutputStream();
         for (int offset = 0; offset < wire.length; ) {
             int count = Math.min(wire.length - offset, offset % 3 == 0 ? 2 : 74);
@@ -36,13 +36,13 @@ public final class Redmi9PCMTests {
         checks++;
         byte[] extrema = new byte[]{0, -128, -1, 127};
         byte[] extremeOut = new byte[48];
-        new PCM8kTo48kStereo().convert(extrema, 4, extremeOut);
+        new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320)).convert(extrema, 4, extremeOut);
         check(sample(extremeOut, 0) == -32768 && sample(extremeOut, 44) == 32767, "signed PCM/clipping error");
         byte[] silent = new byte[3840];
-        new PCM8kTo48kStereo().convert(new byte[320], 320, silent);
+        new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320)).convert(new byte[320], 320, silent);
         check(Arrays.equals(silent, new byte[3840]), "silent input produced noise");
-        rejects(() -> new PCM8kTo48kStereo().convert(new byte[3], 3, new byte[36]), "odd frame accepted");
-        rejects(() -> new PCM8kTo48kStereo().convert(new byte[320], 320, new byte[320]), "short output accepted");
+        rejects(() -> new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320)).convert(new byte[3], 3, new byte[36]), "odd frame accepted");
+        rejects(() -> new PCMPlaybackConverter(new PCMPlaybackProfile(48000, 2, 320)).convert(new byte[320], 320, new byte[320]), "short output accepted");
         System.out.println("Redmi9PCMTests passed: " + checks + " assertions (synthetic PCM only)");
     }
     private static int sample(byte[] value, int offset) { return (short) ((value[offset] & 255) | (value[offset+1] << 8)); }

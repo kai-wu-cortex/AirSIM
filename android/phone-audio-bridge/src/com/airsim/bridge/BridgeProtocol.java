@@ -46,7 +46,14 @@ final class BridgeProtocol {
     }
 
     /** Separate local-only receive path. Legacy handshake validation remains strict. */
+    enum Mode { EARLY, PCM, HANDSFREE }
+
     static boolean readMediaHello(InputStream input) throws IOException {
+        return readMode(input, null, 0, () -> 0L) == Mode.EARLY;
+    }
+
+    static Mode readMode(InputStream input, HandsfreePermit permit, int port,
+            java.util.function.LongSupplier clock) throws IOException {
         byte[] hello = new byte[CLIENT_HELLO.length];
         int offset=0;
         while(offset<hello.length) {
@@ -54,8 +61,14 @@ final class BridgeProtocol {
             if(count<0) throw new ProbeClosed();
             offset+=count;
         }
-        if(Arrays.equals(hello, CLIENT_HELLO)) return false;
-        if(Arrays.equals(hello, "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII))) return true;
+        if (Arrays.equals(hello, CLIENT_HELLO)) return Mode.PCM;
+        if (Arrays.equals(hello, "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII))) return Mode.EARLY;
+        if (permit != null && Arrays.equals(hello, "AIRSIMHF01\n".getBytes(StandardCharsets.US_ASCII))) {
+            byte[] proof = new byte[HandsfreePermit.SIZE];
+            new java.io.DataInputStream(input).readFully(proof);
+            if (permit.consume(port, clock.getAsLong(), proof)) return Mode.HANDSFREE;
+            throw new IOException("invalid session permit");
+        }
         throw new IllegalArgumentException("invalid PCM handshake");
     }
 

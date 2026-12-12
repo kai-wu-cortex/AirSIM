@@ -1158,7 +1158,14 @@ public final class CoreTests {
 		while (duplex.output.size() < "AIRSIMPCM1\n".length() + 320
 				&& System.currentTimeMillis() < deadline) Thread.sleep(5);
 		assertTrue(duplex.output.size() >= "AIRSIMPCM1\n".length() + 320);
+        deadline = System.currentTimeMillis() + 1000;
+        while(PCMRelayTelemetry.sample("call-media").upBytes()<320 && System.currentTimeMillis()<deadline)Thread.sleep(5);
+        assertEquals(320L,PCMRelayTelemetry.sample("call-media").upBytes());
+        assertEquals("VoBLE",PCMRelayTelemetry.sample("call-media").transport());
+        media.bindDiagnosticCall("real-telecom-call");
+        assertEquals(320L,PCMRelayTelemetry.sample("real-telecom-call").upBytes());
 		media.stop();
+        assertTrue(!PCMRelayTelemetry.sample("real-telecom-call").active());
 		assertTrue(duplex.closed);
 		assertTrue(!media.ready());
 
@@ -1183,6 +1190,7 @@ public final class CoreTests {
 		}
 		assertTrue(notificationAttempts.get() > 1);
 		assertTrue(retryMedia.stats().droppedFrames() >= 1);
+        assertEquals(0L,PCMRelayTelemetry.sample("call-retry").downBytes());
 		retryMedia.stop();
 	}
 
