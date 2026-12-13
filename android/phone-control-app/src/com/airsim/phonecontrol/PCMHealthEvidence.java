@@ -48,7 +48,7 @@ final class PCMHealthEvidence {
         if (!EVENTS.contains(next == null ? "" : next)) return;
         if (next.equals("handsfree")) {
             handsfree = choice(fields.get("result"), "off", "active", "sdk", "api", "mode", "context",
-                    "permission", "unsupported", "capture", "playback", "ended", "interrupted", "rejected");
+                    "permission", "unsupported", "capture", "playback", "tx_route", "ended", "interrupted", "rejected");
             return;
         }
         if (next.equals("audio_capabilities")) {
@@ -59,7 +59,8 @@ final class PCMHealthEvidence {
             return; // Capability discovery must not replace the live media event.
         }
         if (next.equals("audio_profile")) {
-            profile = choice(fields.get("profile"), "standard", "redmi9_mtk_experimental", "adaptive_tx", "call_redirect");
+            profile = choice(fields.get("profile"), "standard", "redmi9_mtk_experimental", "adaptive_tx",
+                    "call_redirect", "call_redirect_bound", "redirect_rx_standard_tx");
             rxRate = choice(fields.get("capture_rate"), "8000", "16000", "24000", "32000", "48000");
             txRate = choice(fields.get("playback_rate"), "8000", "16000", "24000", "32000", "44100", "48000");
             txChannels = choice(fields.get("playback_channels"), "1", "2");

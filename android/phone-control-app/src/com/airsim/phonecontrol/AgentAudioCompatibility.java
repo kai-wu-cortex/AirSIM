@@ -52,7 +52,11 @@ final class AgentAudioCompatibility {
             points.add("这是最近一次会话的故障记录；需要结合权限、通话状态和设备路由判断，不能只按芯片型号定性。");
             return new Result(Level.ATTENTION, "音频桥异常 · 待排查或适配", List.copyOf(points));
         }
-        if (redirected) {
+        if ("call_redirect_bound".equals(fields.get("pcm_profile"))) {
+            points.add("双向系统重定向已指定电话发送端口。请确认对方能听到你。");
+        } else if ("redirect_rx_standard_tx".equals(fields.get("pcm_profile"))) {
+            points.add("兼容上行已启动。接收使用系统重定向，发送使用普通通话通道，请双向听测。");
+        } else if (redirected) {
             points.add("使用系统通话音频重定向，实际声音仍需双方确认。");
         } else if (!"ok".equals(fields.get("pcm_cap_query"))) {
             points.add("音频端口能力尚未取得：检查特权查询权限或更新音频桥；不将查询失败当作端口缺失。");

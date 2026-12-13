@@ -303,7 +303,7 @@ public final class PhoneAudioBridge {
             var mode = BridgeProtocol.readMode(client.getInputStream(), permits, client.getPort(), SystemClock::elapsedRealtime);
             emit(started, "handsfree", Map.of("result", "off"));
             if (mode == BridgeProtocol.Mode.EARLY) streamEarlyAudio(client, started, stats);
-            else if (mode != BridgeProtocol.Mode.HANDSFREE || !streamHandsfree(client, started, stats))
+            else if (mode == BridgeProtocol.Mode.PCM || !streamHandsfree(client, started, stats, mode))
                 streamCallAudio(client, started, stats);
         } catch (BridgeProtocol.ProbeClosed closed) {
             probe = true;
@@ -412,19 +412,9 @@ public final class PhoneAudioBridge {
                 phase[0] = "select_playback_format";
                 PCMPlaybackProfile selected = selectPlayback(telephonyTx, redmi9);
                 phase[0] = "create_playback";
-                AudioAttributes attributes = attributeBuilder.build();
-                AudioTrack candidate;
-                try {
-                    candidate = createPlayback(attributes, selected);
-                } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
-                    // Some ROMs advertise incompatible combinations of rates and channel counts.
-                    // Retry only format rejection before READY, never a permission or route failure.
-                    if (!selected.converted() || redmi9) throw unsupported;
-                    selected = PCMPlaybackProfile.required(SAMPLE_RATE, 1, PhoneAudioBridge::playbackBuffer);
-                    candidate = createPlayback(attributes, selected);
-                }
-                final PCMPlaybackProfile profile = selected;
-                final AudioTrack track = candidate;
+                PlaybackEndpoint endpoint = openPlayback(attributeBuilder.build(), selected, redmi9);
+                final PCMPlaybackProfile profile = endpoint.profile();
+                final AudioTrack track = endpoint.track();
                 try (AudioEndpointLease playback = new AudioEndpointLease(() -> {
                         if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.stop();
                     }, track::release)) {
@@ -509,8 +499,9 @@ public final class PhoneAudioBridge {
         reporter.join();
     }
 
-    private static boolean streamHandsfree(Socket client, long started, BridgeStats stats) throws Exception {
-        try (var session = VirtualHandsfree.open()) {
+    private static boolean streamHandsfree(Socket client, long started, BridgeStats stats,
+            BridgeProtocol.Mode mode) throws Exception {
+        try (var session = VirtualHandsfree.open(mode)) {
             emit(started, "handsfree", Map.of("result", session.result()));
             if (!session.ready()) {
                 if ("ended".equals(session.result()) || "interrupted".equals(session.result()))
@@ -518,14 +509,22 @@ public final class PhoneAudioBridge {
                 return false;
             }
             stats.resetAudio();
-            emit(started, "audio_initialized", Map.of("result", "ok", "playback_route", "call_redirect"));
-            emit(started, "audio_profile", Map.of("profile", "call_redirect", "capture_rate", SAMPLE_RATE,
-                    "playback_rate", SAMPLE_RATE, "playback_channels", 1));
+            String name = switch (mode) {
+                case HANDSFREE_BOUND -> "call_redirect_bound";
+                case HANDSFREE_MIXED -> "redirect_rx_standard_tx";
+                default -> "call_redirect";
+            };
+            PlaybackRoute route = mode == BridgeProtocol.Mode.HANDSFREE_MIXED
+                    ? PlaybackRoute.TELEPHONY_DEVICE : PlaybackRoute.CALL_REDIRECT;
+            var profile = session.profile();
+            emit(started, "audio_initialized", Map.of("result", "ok", "playback_route", route.name().toLowerCase(java.util.Locale.ROOT)));
+            emit(started, "audio_profile", Map.of("profile", name, "capture_rate", SAMPLE_RATE,
+                    "playback_rate", profile.rate(), "playback_channels", profile.channels()));
             BridgeProtocol.writeReady(client.getOutputStream());
             emit(started, "client_ready", Map.of("result", "audio_initialized", "route_verified", false));
-            pump(client, started, stats, session.record(), session.track(), PlaybackRoute.CALL_REDIRECT,
+            pump(client, started, stats, session.record(), session.track(), route,
                     new TelephonyDownlinkProfile(SAMPLE_RATE, BridgeProtocol.FRAME_BYTES),
-                    new PCMPlaybackProfile(SAMPLE_RATE, 1, BridgeProtocol.FRAME_BYTES), true, true);
+                    profile, true, true);
             return true;
         }
     }
@@ -601,6 +600,25 @@ public final class PhoneAudioBridge {
     private static int playbackBuffer(int rate, int channels) {
         return AudioTrack.getMinBufferSize(rate,
                 channels == 2 ? AudioFormat.CHANNEL_OUT_STEREO : CHANNEL_OUT, ENCODING);
+    }
+
+    record PlaybackEndpoint(AudioTrack track, PCMPlaybackProfile profile) {}
+
+    // Reuse normal Telephony Tx format negotiation, including the pre-READY format retry.
+    static PlaybackEndpoint compatibleUplink(AudioDeviceInfo tx) {
+        AudioAttributes attributes = new AudioAttributes.Builder().setUsage(playbackUsage())
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
+        return openPlayback(attributes, selectPlayback(tx, false), false);
+    }
+
+    private static PlaybackEndpoint openPlayback(AudioAttributes attributes, PCMPlaybackProfile selected, boolean redmi9) {
+        try {
+            return new PlaybackEndpoint(createPlayback(attributes, selected), selected);
+        } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
+            if (!selected.converted() || redmi9) throw unsupported;
+            var fallback = PCMPlaybackProfile.required(SAMPLE_RATE, 1, PhoneAudioBridge::playbackBuffer);
+            return new PlaybackEndpoint(createPlayback(attributes, fallback), fallback);
+        }
     }
 
     private static AudioTrack createPlayback(AudioAttributes attributes, PCMPlaybackProfile profile) {
@@ -759,7 +777,7 @@ public final class PhoneAudioBridge {
         }
     }
 
-    private static AudioDeviceInfo findTelephonyTxDevice() {
+    static AudioDeviceInfo findTelephonyTxDevice() {
         return findTelephonyDevice(false);
     }
 

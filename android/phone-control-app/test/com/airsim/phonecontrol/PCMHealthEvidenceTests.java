@@ -2,6 +2,15 @@ package com.airsim.phonecontrol;
 
 public final class PCMHealthEvidenceTests {
     public static void main(String[] args) {
+        for (String route : new String[]{"call_redirect_bound","redirect_rx_standard_tx"}) {
+            var current = new PCMHealthEvidence();
+            current.observe("{\"event\":\"audio_profile\",\"profile\":\""+route+"\"}");
+            check(current.snapshot().contains("pcm_profile="+route), "isolation route missing");
+            current.observe("{\"event\":\"handsfree\",\"result\":\"tx_route\"}");
+            check(current.snapshot().contains("pcm_handsfree=tx_route"), "route refusal missing");
+            current.reset();
+            check(!current.snapshot().contains("pcm_profile="+route), "stale mixed route");
+        }
         startupFailureSurvivesCloseAndRetryUntilReady();
         var profiles = new PCMHealthEvidence();
         profiles.observe("{\"event\":\"handsfree\",\"result\":\"permission\"}");

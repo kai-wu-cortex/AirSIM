@@ -38,6 +38,20 @@ public final class HandsfreeHelloTests {
         byte[] request = HandsfreeHello.duplex(peer,"id");
         check(requests[0]==1 && request.length==59 &&
                 new String(request,0,11,StandardCharsets.US_ASCII).equals("AIRSIMHF01\n"));
+        for (boolean compatible : new boolean[]{false, true}) {
+            check(HandsfreeHello.Route.select("other",true,compatible)==HandsfreeHello.Route.SYSTEM);
+            check(HandsfreeHello.Route.select("RMX3888",false,compatible)==HandsfreeHello.Route.SYSTEM);
+            HandsfreeHello.install((id,port) -> java.util.Base64.getEncoder().encodeToString(new byte[48]),
+                    () -> HandsfreeHello.Route.select("RMX3888",true,compatible));
+            byte[] test = HandsfreeHello.duplex(peer,"id");
+            check(test.length==59 && new String(test,0,11,StandardCharsets.US_ASCII)
+                    .equals(compatible ? "AIRSIMHF03\n" : "AIRSIMHF02\n"));
+            peer.local=false;
+            check(normal(peer,"id"));
+            peer.local=true;
+            HandsfreeHello.install((id,port) -> "", () -> HandsfreeHello.Route.select("RMX3888",true,compatible));
+            check(normal(peer,"id"));
+        }
         HandsfreeHello.install((id,port) -> "unsupported");
         check(normal(peer,"id"));
         HandsfreeHello.install((id,port) -> { throw new HandsfreeHello.StaleOwner(); });
