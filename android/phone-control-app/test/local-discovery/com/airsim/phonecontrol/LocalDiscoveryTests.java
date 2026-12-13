@@ -37,6 +37,41 @@ public final class LocalDiscoveryTests {
         check(VoWLANListenerPlan.systemAdvertised(ap,List.of(ap,wifi),List.of("wlan2","wlan0"),List.of("wlan0")).equals(wifi));
         check(VoWLANListenerPlan.systemAdvertised(ap,List.of("8.8.8.8",ap),List.of("wlan0","wlan2"),List.of("wlan0")).equals(ap));
         publisher.close();
+        upstreamChangedWhileHotspotStayedUp();
         System.out.println("LocalDiscoveryTests: "+checks+" checks passed");
+    }
+
+    private static void upstreamChangedWhileHotspotStayedUp() {
+        String router = "192.168.1.4", mobile = "192.168.43.157", ap = "192.168.140.214";
+        var ports = new DirectGatewayRoutes.Ports(7592, 7593);
+        var alternate = new DirectGatewayRoutes.Ports(7594, 7595);
+        var names = List.of("wlan0", "wlan2");
+        var upstream = List.of("wlan0");
+        JmDNS.created.clear();
+        try (var publisher = new HotspotDiscoveryPublisher()) {
+            publisher.sync(Map.of(router, ports, ap, ports), "test-agent", "test", "test", "test", "standalone");
+            var old = JmDNS.created.stream().filter(d -> d.host.equals(router)).findFirst().orElseThrow();
+            var retained = JmDNS.created.stream().filter(d -> d.host.equals(ap)).findFirst().orElseThrow();
+            var hosts = List.of(mobile, ap);
+            check(VoWLANListenerPlan.primary(ap, mobile, hosts).equals(ap));
+            check(VoWLANListenerPlan.systemAdvertised(ap, hosts, names, upstream).equals(mobile));
+            publisher.sync(Map.of(mobile, alternate, ap, ports), "test-agent", "test", "test", "test", "standalone");
+            check(old.closed && !retained.closed);
+            check(JmDNS.created.size() == 3);
+            var current = JmDNS.created.get(2);
+            check(current.host.equals(mobile) && mobile.equals(current.service.txt.get("host")));
+            check("7594".equals(current.service.txt.get("control_port")));
+            check("7595".equals(current.service.txt.get("pcm_port")));
+            check("7592".equals(retained.service.txt.get("control_port")));
+            // The Standalone bridge must actually be running, even with two open listeners.
+            boolean ready = VoWLANNetworkPolicy.pcmBackendReady(true, false, true, true);
+            check(!VoWLANNetworkPolicy.shouldAdvertise(true, true, true, ready, true));
+            ready = VoWLANNetworkPolicy.pcmBackendReady(true, true, true, false);
+            check(!VoWLANNetworkPolicy.shouldAdvertise(true, true, true, ready, false));
+            check(VoWLANNetworkPolicy.shouldAdvertise(true, true, true, ready, true));
+            publisher.sync(Map.of(ap, ports), "test-agent", "test", "test", "test", "standalone");
+            check(current.closed && !retained.closed);
+        }
+        check(JmDNS.created.stream().allMatch(d -> d.closed));
     }
 }

@@ -105,6 +105,8 @@ public final class CallRepository {
         if (id != null) CALLS.remove(id);
     }
 
+    static Call localCall(String callID) { return CALLS.get(callID); }
+
     public static String firstId() {
         return idForAction("end");
     }
@@ -131,10 +133,16 @@ public final class CallRepository {
         Call owned = CALLS.get(callID);
         if (owned == null) return;
         new Handler(Looper.getMainLooper()).post(() -> {
-            if (CALLS.get(callID) != owned || owned.getState() == Call.STATE_DISCONNECTED
-                    || owned.getState() == Call.STATE_DISCONNECTING) return;
-            try { owned.disconnect(); } catch (RuntimeException ignored) {}
+            if (CALLS.get(callID) == owned) disconnectOnMainThread(callID);
         });
+    }
+
+    /** Caller must already be on the main thread; no queued gap after a guard's final check. */
+    static void disconnectOnMainThread(String callID) {
+        Call owned = CALLS.get(callID);
+        if (owned == null || owned.getState() == Call.STATE_DISCONNECTED
+                || owned.getState() == Call.STATE_DISCONNECTING) return;
+        try { owned.disconnect(); } catch (RuntimeException ignored) {}
     }
 
     /** Only the one still-unconnected outgoing carrier call may expose early downlink. */
@@ -146,6 +154,16 @@ public final class CallRepository {
         Call.Details details = call.getDetails();
         return details != null && details.getCallDirection() == Call.Details.DIRECTION_OUTGOING
             && details.getConnectTimeMillis() == 0;
+    }
+
+    /** The bridge captures global carrier audio: never stream a replacement or another active call. */
+    static boolean permitsPCM(String callID) {
+        Call expected = CALLS.get(callID);
+        if (expected == null || expected.getState() != Call.STATE_ACTIVE) return false;
+        for (Call call : CALLS.values()) {
+            if (call != expected && call.getState() == Call.STATE_ACTIVE) return false;
+        }
+        return CALLS.get(callID) == expected && expected.getState() == Call.STATE_ACTIVE;
     }
 
     public static int state(String callId) {

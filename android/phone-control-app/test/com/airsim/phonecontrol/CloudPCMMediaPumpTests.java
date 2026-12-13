@@ -23,6 +23,10 @@ public final class CloudPCMMediaPumpTests {
         CloudPCMMediaPump pump = new CloudPCMMediaPump(capture, playback, frame -> {
             sending.countDown(); release.await();
         }, error -> { failure.set(error); disconnected.countDown(); }, workers);
+        var up = new java.util.concurrent.atomic.AtomicLong();
+        var down = new java.util.concurrent.atomic.AtomicLong();
+        var telemetry = PCMRelayTelemetry.begin("cloud-test",up,down,"云端");
+        pump.observe(telemetry,down,up);PCMRelayTelemetry.ready(telemetry);
         try {
             pump.start();
             source.write(new byte[320]); source.flush();
@@ -30,9 +34,13 @@ public final class CloudPCMMediaPumpTests {
             source.write(new byte[320 * 100]); source.flush();
             for (int i = 0; i < 4; i++) pump.receive(new byte[320]);
             check(played.await(2, TimeUnit.SECONDS), "blocked network send cannot block playback/control receive");
+            check(up.get()==1280,"only real incoming PCM increments network receive count");
+            check(down.get()==0,"blocked websocket send is not counted as delivered");
             check(pump.pendingCaptureFrames() <= 12, "capture backlog stays bounded during blocked network");
             check(failure.get() == null, "short send stall is not an immediate disconnect");
             check(disconnected.await(3, TimeUnit.SECONDS), "persistent blocked write closes its own connection");
+            check(PCMRelayTelemetry.sample("cloud-test").phase().equals("failed"),"pump failure identifies cloud media node");
+            check(up.get()==1280,"concealment must not inflate remote receive counters");
             check(failure.get() instanceof java.io.IOException, "watchdog reports a recoverable IO failure");
         } finally {
             pump.close(); release.countDown(); source.close(); workers.shutdownNow();

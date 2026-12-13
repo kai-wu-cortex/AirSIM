@@ -456,7 +456,9 @@ final class AppModel: ObservableObject {
         callLifecycleSnapshot.state.representsCall
             && (currentCallTransport == .cloud || callLifecycleSnapshot.source == .relay)
     }
-    private var ownedWLANLossTask: Task<Void, Never>?
+    @Published private var voWLANRecoveryTask: Task<Void, Never>?
+    private var currentVoWLANAgentID: String?
+    private let voWLANRecoveryNow: () -> TimeInterval
     private var ownedWLANEpoch: UInt64?
     private var ownedRecords: [DeviceCallKey: CallRecord] = [:]
     // A local ringing surface can end while the carrier call continues on Watch.
@@ -698,6 +700,7 @@ final class AppModel: ObservableObject {
         lockedCallTransport = LockedCallTransport(transport: route.transport, generation: route.presentationGeneration ?? route.key.generation)
         if route.transport == .vowlan, let service = localDevices.api(for: route.key.agentID) {
             ownedWLANEpoch = localDevices.transportEpoch(for: route.key.agentID)
+            currentVoWLANAgentID = route.key.agentID
             currentLocalAPI = service
             currentPCMRoute = Self.pcmRoute(for: service.route)
         }
@@ -889,24 +892,149 @@ final class AppModel: ObservableObject {
 
     private func reconcileOwnedWLANAvailability() {
         guard let key = deviceCalls.active, currentCallTransport == .vowlan,
-              let epoch = ownedWLANEpoch else { return }
-        let recovered = localDevices.api(for: key.agentID) != nil
-            && localDevices.transportEpoch(for: key.agentID) == epoch
-        if recovered {
-            ownedWLANLossTask?.cancel(); ownedWLANLossTask = nil
-            return
+              let epoch = ownedWLANEpoch,
+              localDevices.api(for: key.agentID)?.route != currentLocalAPI?.route
+                || localDevices.transportEpoch(for: key.agentID) != epoch else { return }
+        beginVoWLANRecovery()
+    }
+
+    private func beginVoWLANRecovery() {
+        guard voWLANRecoveryTask == nil, currentCallTransport == .vowlan, let api = currentLocalAPI,
+              let agentID = currentVoWLANAgentID, let uuid = callLifecycleSnapshot.callUUID else { return }
+        let generation = callLifecycleSnapshot.generation
+        guard isRecoverableVoWLANCall(uuid: uuid, generation: generation, api: api) else { return }
+
+        let deadline = voWLANRecoveryNow() + VoWLANCallRecoveryPolicy.window
+        voWLANRecoveryTask = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.voWLANRecoveryTask = nil } }
+            await self?.traceVoWLANRecovery("control_reconnecting")
+            var retryDelay: TimeInterval = 0.5
+            while !Task.isCancelled {
+                do {
+                    guard let self, self.isRecoverableVoWLANCall(uuid: uuid, generation: generation, api: api) else { return }
+                    guard self.voWLANRecoveryNow() < deadline else {
+                        self.endVoWLANRecovery(message: "连接恢复超时，通话已结束，请检查网络后重新拨号", attemptHangup: true)
+                        return
+                    }
+                    if let backendID = self.voWLANBackendID(uuid: uuid) {
+                        let permission = await self.checkVoWLANRecovery(uuid: uuid, generation: generation,
+                            api: api, agentID: agentID, backendID: backendID, verifyPeer: true)
+                        guard !Task.isCancelled else { return }
+                        guard self.voWLANRecoveryNow() < deadline else {
+                            self.endVoWLANRecovery(message: "连接恢复超时，通话已结束，请检查网络后重新拨号", attemptHangup: true)
+                            return
+                        }
+                        if case .allowed = permission {
+                            if self.deviceCalls.active != nil {
+                                self.localDevices.resumeCallEvents(agentID: agentID, on: api.route)
+                            } else {
+                                self.restartPolling()
+                            }
+                            Task { await self.traceVoWLANRecovery("control_recovered") }
+                            return
+                        }
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(retryDelay)) } catch { return }
+                retryDelay = min(4, retryDelay * 2)
+            }
         }
-        guard ownedWLANLossTask == nil else { return }
-        ownedWLANLossTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, self.deviceCalls.active == key, self.currentCallTransport == .vowlan,
-                  self.ownedWLANEpoch == epoch,
-                  self.localDevices.api(for: key.agentID) == nil
-                    || self.localDevices.transportEpoch(for: key.agentID) != epoch,
-                  self.deviceCallRouter.route(for: key) != nil else { return }
-            try? await self.deviceCallRouter.end(key, rejectIfRinging: false)
-            self.errorMessage = "当前安卓的 VoWLAN 链路已断开；本通未切换设备或音频链路，请重新拨号"
+    }
+
+    private func clearVoWLANRecovery() {
+        guard let task = voWLANRecoveryTask else { return }
+        task.cancel()
+        voWLANRecoveryTask = nil
+    }
+
+    private func isRecoverableVoWLANCall(uuid: UUID, generation: UInt64, api: AirSIMAPI) -> Bool {
+        callLifecycleSnapshot.callUUID == uuid && callLifecycleSnapshot.generation == generation
+            && callLifecycleSnapshot.state.representsCall && callLifecycleSnapshot.state != .ending
+            && localEndUUID != uuid && currentCallTransport == .vowlan && currentLocalAPI?.route == api.route
+    }
+
+    private func voWLANBackendID(uuid: UUID) -> String? {
+        if let key = deviceCalls.active {
+            guard deviceCallRouter.hasDialReceipt(for: key) else { return nil }
+            return deviceCallRouter.wlanTarget(for: uuid, agentID: key.agentID)?.backendID
         }
+        return localAPICallID
+    }
+
+    private func checkVoWLANRecovery(uuid: UUID, generation: UInt64, api: AirSIMAPI, agentID: String,
+                                     backendID: String, verifyPeer: Bool,
+                                     requiresActive: Bool = false, expectedAndroidID: String? = nil) async -> NetworkPCMTransport.RecoveryPermission {
+        let isCurrent = {
+            !Task.isCancelled && self.isRecoverableVoWLANCall(uuid: uuid, generation: generation, api: api)
+                && self.voWLANBackendID(uuid: uuid) == backendID
+        }
+        guard isCurrent() else { return .stop }
+        do {
+            if verifyPeer {
+                try await localDevices.verifyCallRoute(agentID: agentID, route: api.route, timeout: 3)
+            }
+            guard isCurrent() else { return .stop }
+            let status = try await api.callStatus(timeout: requiresActive ? 2 : 3)
+            guard isCurrent() else { return .stop }
+            guard status.lastPollError.isEmpty else { return .retry }
+            if let call = status.active, call.id == backendID, !call.isTerminal {
+                if let expectedAndroidID, call.androidID != expectedAndroidID {
+                    endVoWLANRecovery(message: "原通话身份已改变，已停止音频重连", attemptHangup: false)
+                    return .stop
+                }
+                if requiresActive {
+                    return call.state == "active" ? .allowed : .retry
+                }
+                if callLifecycleSnapshot.state == .active, !["active", "held"].contains(call.state) {
+                    return .retry
+                }
+                return .allowed
+            }
+            let ended = status.active?.id == backendID && status.active?.isTerminal == true
+                || status.history?.contains(where: { $0.id == backendID && $0.isTerminal }) == true
+            let replaced = status.active != nil && callLifecycleSnapshot.state == .active
+            if ended || replaced {
+                finishVoWLANCall(source: .agent)
+                await traceVoWLANRecovery("call_no_longer_active")
+                return .stop
+            }
+            return .retry
+        } catch {
+            guard isCurrent() else { return .stop }
+            if VoWLANCallRecoveryPolicy.isPermanent(error) {
+                endVoWLANRecovery(message: "设备认证或通话身份已失效，通话已结束，请检查配对后重试", attemptHangup: false)
+                return .stop
+            }
+            return .retry
+        }
+    }
+
+    private func endVoWLANRecovery(message: String, attemptHangup: Bool) {
+        let api = currentLocalAPI
+        let backendID = callLifecycleSnapshot.callUUID.flatMap { voWLANBackendID(uuid: $0) }
+        finishVoWLANCall(source: .app)
+        audio.deactivate()
+        errorMessage = message
+        if attemptHangup, let api, let backendID {
+            // Captured exact ID; never issue an untargeted hangup after another call starts.
+            Task { try? await api.hangupCall(callID: backendID) }
+        }
+    }
+
+    private func finishVoWLANCall(source: CallLifecycleSource) {
+        if let key = deviceCalls.active {
+            deviceCallRouter.finished(key, authoritative: source == .agent)
+        } else {
+            applyCurrentCallIntent(.ended, source: source)
+            activeCall = nil
+            remoteCall = nil
+            clearLockedTransport()
+        }
+    }
+
+    private func traceVoWLANRecovery(_ phase: String) async {
+        await AgentVerboseTraceRecorder.shared.recordEvent(source: "ios", category: "vowlan",
+            phase: phase, title: "VoWLAN 通话恢复")
     }
 
     /// Captures the pre-answer lifecycle so a rejected direct answer can
@@ -976,7 +1104,7 @@ final class AppModel: ObservableObject {
                 // An unconfirmed operation is not a backend call history record.
                 ownedRecords.removeValue(forKey: key)
             }
-            ownedWLANLossTask?.cancel(); ownedWLANLossTask = nil; ownedWLANEpoch = nil
+            ownedWLANEpoch = nil
             remoteCall = nil; activeCall = nil; pendingOutgoingCall = nil
             presentedDeviceCall = nil
             if callKit.currentSystemCallUUID == route.systemUUID {
@@ -1886,7 +2014,13 @@ final class AppModel: ObservableObject {
         )
     }
 
+    var isVoWLANCallReconnecting: Bool {
+        callUsesVoWLAN && callLifecycleSnapshot.state == .active
+            && (voWLANRecoveryTask != nil || audio.isPCMReconnecting)
+    }
+
     var callAudioStatusText: String {
+        if isVoWLANCallReconnecting { return L10n.t("正在重连") }
         if bluetoothIncomingRecoveryPending { return "正在恢复蓝牙连接，请稍候…" }
         if callLifecycleSnapshot.state == .connecting, !carrierEarlyMediaEnabled,
            (remoteCall ?? activeCall ?? pendingOutgoingCall)?.direction == "outgoing" {
@@ -1928,7 +2062,9 @@ final class AppModel: ObservableObject {
          cloudOutgoingStarter: @escaping @MainActor (String, CloudCommandTarget, UUID, String?) async throws -> IncomingVoIPCall = { number, target, operationID, simAccount in
              try await VoIPPushController.shared.startCloudOutgoingCall(number: number, target: target, operationID: operationID, simAccount: simAccount)
          },
-         cloudStatusNow: @escaping () -> Date = Date.init) {
+         cloudStatusNow: @escaping () -> Date = Date.init,
+         voWLANRecoveryNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.voWLANRecoveryNow = voWLANRecoveryNow
         self.contacts = contactStore ?? ContactStore()
         self.cloudStatusFetcher = cloudStatusFetcher
         self.cloudOutgoingStarter = cloudOutgoingStarter
@@ -1943,6 +2079,10 @@ final class AppModel: ObservableObject {
         self.vobleHub = bluetoothHub ?? VoBLEDeviceHub()
         self.deviceBackendOverride = deviceBackend
         if let localDirectory { self.localDevices = localDirectory }
+        audio.onPCMRecoveryFailure = { [weak self] message in
+            guard let self, self.currentCallTransport == .vowlan else { return }
+            self.endVoWLANRecovery(message: message, attemptHangup: true)
+        }
         audio.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: LocalHistoryStore.callHistoryDidChange)
@@ -1966,6 +2106,15 @@ final class AppModel: ObservableObject {
             Task { await VoIPPushController.shared.syncRegistration(with: api) }
         }
         localDevices.onCallEvent = { [weak self] event in _ = self?.receiveOwnedCallEvent(event) }
+        localDevices.onCallSnapshot = { [weak self] agentID, status in
+            guard let self, self.currentVoWLANAgentID == agentID,
+                  self.callLifecycleSnapshot.state == .active, status.active == nil,
+                  let uuid = self.callLifecycleSnapshot.callUUID,
+                  let backendID = self.voWLANBackendID(uuid: uuid),
+                  status.history?.contains(where: { $0.id == backendID && $0.isTerminal }) != true else { return }
+            // A reboot can return HTTP 200 with no call/history, without a network error.
+            self.beginVoWLANRecovery()
+        }
         objectWillChange.throttle(for: .seconds(2), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -2064,8 +2213,9 @@ final class AppModel: ObservableObject {
                   self.deviceCalls.active == nil,
                   case .unavailable = availability,
                   self.callLifecycleSnapshot.state.representsCall else { return }
-            Task { @MainActor [weak self] in await self?.endVoWLANCallAfterPathLoss() }
+            self.beginVoWLANRecovery()
         }
+        vowlan.onNetworkPathChange = { [weak self] in self?.beginVoWLANRecovery() }
         vowlan.onDiscoveredAgentsChange = { [weak self] in
             self?.objectWillChange.send()
             Task { @MainActor [weak self] in await self?.refreshLocalDeviceDirectory() }
@@ -2670,6 +2820,7 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        clearVoWLANRecovery()
         for job in pushResolutionJobs.values { job.cancel() }
         pushResolutionJobs.removeAll()
         pushResolutionAttempts.removeAll()
@@ -2752,6 +2903,10 @@ final class AppModel: ObservableObject {
             let confirmedEndedCall = previousCall.flatMap { previous in
                 status.history?.first { $0.id == previous.id && ($0.endedAt != nil || $0.state == "ended" || $0.state == "failed") }
             }
+            // A temporarily empty status is not an end event for a locked VoWLAN call.
+            let awaitingVoWLANStatus = currentCallTransport == .vowlan && callLifecycleSnapshot.state == .active
+                && status.active == nil && confirmedEndedCall == nil
+            if awaitingVoWLANStatus { beginVoWLANRecovery() }
             let acceptedActiveLifecycle: Bool
             if let ended = confirmedEndedCall {
                 acceptedActiveLifecycle = false
@@ -2834,7 +2989,7 @@ final class AppModel: ObservableObject {
                 let callerName = (systemCall ?? lifecycleCall).map { contacts.displayName(for: $0.number) }
                 // 必须先请求 CallKit，再决定是否发送本地通知。否则后台来电会同时出现
                 // 系统通话界面和一条带接听按钮的通知；CallKit 上报失败时下一轮再自动降级。
-                if !WatchCallCoordinator.shared.ownsMedia(callID: systemCall?.id) {
+                if !awaitingVoWLANStatus, !WatchCallCoordinator.shared.ownsMedia(callID: systemCall?.id) {
                     callKit.synchronize(
                         // Preserve real Agent state except for identities explicitly
                         // ending/ended locally; a late poll must not create a new CXCall.
@@ -2863,7 +3018,7 @@ final class AppModel: ObservableObject {
                 // 即使模块状态没有发生变化，下一轮也必须能够重建网络 PCM。
                 if status.active?.state == "active" {
                     await startCallAudioIfReady()
-                } else if status.active == nil, previousCall != nil,
+                } else if !awaitingVoWLANStatus, status.active == nil, previousCall != nil,
                           !callLifecycleSnapshot.state.isTerminal {
                     // 远端挂断不会经过 App 的挂断按钮；同样开启切换保护，避免媒体路由
                     // 退出时的短暂网络/AT 抖动被误报为整个 Agent 离线。
@@ -2926,6 +3081,7 @@ final class AppModel: ObservableObject {
 #if DEBUG
             print("[AirSIM Poll] module status failed: \(error.localizedDescription)")
 #endif
+            beginVoWLANRecovery()
             consecutivePollFailures += 1
             isReconnecting = true
             let failedRouteName: String = {
@@ -3674,6 +3830,12 @@ final class AppModel: ObservableObject {
     private var localAPICallID: String? { activeCall?.id }
 
     private func hangupUsingAvailableTransport() async throws {
+        if currentCallTransport == .vowlan, callLifecycleSnapshot.state == .active, let api = currentLocalAPI {
+            let callID = localAPICallID
+            finishVoWLANCall(source: .app)
+            if let callID, !callID.isEmpty { try await api.hangupCall(callID: callID) }
+            return
+        }
         if ConnectionModePreference.selected() == .cloud {
             await IPhoneCloudCallSession.shared.end()
             return
@@ -4344,13 +4506,16 @@ final class AppModel: ObservableObject {
                 return
             }
             let pcmRoute = currentPCMRoute ?? Self.pcmRoute(for: localAPI.route)
+            let binding = try await callPCMBinding(api: localAPI)
+            guard isCurrent() else { return }
+            let authorizeRecovery = makePCMRecoveryAuthorization(api: localAPI, binding: binding)
             // 先完成麦克风授权和 AVAudioEngine 启动，再让 Agent 开始等待 PCM
             // 客户端。否则首次授权停留超过 Agent 的等待窗口时，helper 会被提前杀死。
             let outcome = try await LocalCallAudioStartupCoordinator.start(
                 invalidationReason: invalidationReason,
                 activatePhoneAudio: { [audio] in
                     await audio.activateForCall(route: pcmRoute, sessionAlreadyActive: managedByCallKit,
-                                                owner: owner, isCurrent: isCurrent)
+                                                owner: owner, authorizeRecovery: authorizeRecovery, callBinding: binding, isCurrent: isCurrent)
                 },
                 registerAgentAudio: {
                     let started = ProcessInfo.processInfo.systemUptime
@@ -4446,6 +4611,7 @@ final class AppModel: ObservableObject {
     ) {
         currentCallTransport = transport
         currentLocalAPI = api
+        currentVoWLANAgentID = vowlan.authenticatedAgentID(for: Self.voWLANEndpoint(for: api))
         currentPCMRoute = pcmRoute
         lockedCallTransport = LockedCallTransport(
             transport: transport,
@@ -4463,31 +4629,50 @@ final class AppModel: ObservableObject {
     }
 
     private func clearLockedTransport() {
+        clearVoWLANRecovery()
+        currentVoWLANAgentID = nil
         currentCallTransport = nil
         currentLocalAPI = nil
         currentPCMRoute = nil
         lockedCallTransport = nil
     }
 
-    private func endVoWLANCallAfterPathLoss() async {
-        guard currentCallTransport == .vowlan else { return }
-        let localAPI = currentLocalAPI
-        let ending = callLifecycleSnapshot
-        audio.deactivate()
-        try? await localAPI?.hangupCall(callID: localAPICallID)
-        guard callLifecycleSnapshot.callID == ending.callID,
-              callLifecycleSnapshot.callUUID == ending.callUUID,
-              callLifecycleSnapshot.generation == ending.generation else { return }
-        errorMessage = "VoWLAN 局域网已断开；当前通话已结束，下一通将自动选择云端"
-        await AgentVerboseTraceRecorder.shared.recordEvent(
-            source: "ios", category: "call_transport", phase: "ended",
-            title: "hotspot_lost_no_midcall_handover",
-            detail: "VoWLAN 局域网路径丢失，结束当前通话；未迁移到云端",
-            fields: ["generation": String(ending.generation), "end_source": "vowlan_path_loss",
-                     "call_uuid": ending.callUUID?.uuidString ?? "none"],
-            isFailure: true
-        )
-        try? await callKit.endCurrentCall()
+    func callPCMBinding(api: AirSIMAPI) async throws -> CallPCMBinding? {
+        guard let agentID = currentVoWLANAgentID,
+              localDevices.metadata(for: agentID)?.callScopedPCMVersion == 2 else { return nil }
+        guard let uuid = callLifecycleSnapshot.callUUID, let backendID = voWLANBackendID(uuid: uuid) else {
+            throw DeviceCallRoutingError.stale
+        }
+        let status = try await api.callStatus(timeout: 3)
+        guard let call = status.active, call.id == backendID, call.state == "active",
+              status.lastPollError.isEmpty, let androidID = call.androidID else { throw DeviceCallRoutingError.stale }
+        if let key = deviceCalls.active, deviceCalls.latestEvent(for: key)?.callID != androidID { throw DeviceCallRoutingError.stale }
+        let binding = CallPCMBinding(agentID: agentID, backendID: backendID, androidID: androidID)
+        guard binding.isValid else { throw DeviceCallRoutingError.stale }
+        return binding
+    }
+
+    private func makePCMRecoveryAuthorization(api: AirSIMAPI, binding: CallPCMBinding?) -> NetworkPCMTransport.RecoveryAuthorization {
+        let uuid = callLifecycleSnapshot.callUUID
+        let generation = callLifecycleSnapshot.generation
+        let agentID = currentVoWLANAgentID ?? vowlan.authenticatedAgentID(for: Self.voWLANEndpoint(for: api))
+        let backendID = uuid.flatMap { voWLANBackendID(uuid: $0) }
+        return { [weak self] beforeHandshake in
+            guard let self, let uuid, let agentID, let backendID else { return .stop }
+            guard self.isRecoverableVoWLANCall(uuid: uuid, generation: generation, api: api) else { return .stop }
+            guard binding != nil else {
+                self.endVoWLANRecovery(message: "当前设备不支持安全音频重连，通话已结束，请升级安卓端后重试", attemptHangup: true)
+                return .stop
+            }
+            return await self.checkVoWLANRecovery(uuid: uuid, generation: generation, api: api, agentID: agentID,
+                backendID: backendID, verifyPeer: beforeHandshake, requiresActive: true, expectedAndroidID: binding?.androidID)
+        }
+    }
+
+    private static func voWLANEndpoint(for api: AirSIMAPI) -> VoWLANEndpoint {
+        switch api.route {
+        case let .vowlan(endpoint, _): return endpoint
+        }
     }
 
     /// 仅允许电话网络常见字符，防止意外把 AT 控制字符传入模块代理。
@@ -4666,6 +4851,7 @@ final class AppModel: ObservableObject {
             }
         }
         if event.state == .ending || event.state.isTerminal {
+            clearVoWLANRecovery()
             // Stop local ringing on the accepted end intent, before any backend
             // or system callback. PCM ownership/teardown remains unchanged.
             audio.stopCallTone(deactivateSession: false)

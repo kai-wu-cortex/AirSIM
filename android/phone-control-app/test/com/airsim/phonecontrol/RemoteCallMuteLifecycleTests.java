@@ -7,7 +7,8 @@ public final class RemoteCallMuteLifecycleTests {
     private static int passed;
     public static void main(String[] args) throws Exception {
         for (String transport : new String[]{"vowlan", "voble", "cloud"}) {
-            isolationWaitsForAnswerAndRestoresImmediately(transport);
+            isolationLifecycle(transport, false);
+            isolationLifecycle(transport, true);
             AppConfig.volumePolicy = "isolate_local";
             try { remoteLifecycle("remote_silent", transport); }
             finally { AppConfig.volumePolicy = "minimum_nonzero_volume"; }
@@ -43,8 +44,8 @@ public final class RemoteCallMuteLifecycleTests {
         System.out.println("RemoteCallMuteLifecycleTests passed: " + passed + " scenarios");
     }
 
-    private static void isolationWaitsForAnswerAndRestoresImmediately(String transport) {
-        AppConfig.volumePolicy = "isolate_local";
+    private static void isolationLifecycle(String transport, boolean outputOnly) {
+        AppConfig.volumePolicy = outputOnly ? "output_only" : "isolate_local";
         Object owner = new Object();
         DirectCallOwnership.Lease lease = null;
         try (Fixture f = new Fixture(Call.STATE_DIALING)) {
@@ -59,7 +60,7 @@ public final class RemoteCallMuteLifecycleTests {
                 DirectCallOwnership.pcmReady(lease);
                 AirSIMInCallService.refreshAudioPolicy();
             }
-            check(!f.audio.muted, transport + " isolation must wait for answer even with ready remote media");
+            check(f.audio.muted == outputOnly, transport + " only sink mute permitted during owned dialing");
             f.call.setStateForTest(Call.STATE_ACTIVE);
             check(f.audio.muted, "answered owned call activates isolation intent");
             f.call.setStateForTest(Call.STATE_DISCONNECTING);

@@ -144,6 +144,7 @@ public final class VoWLANControlGateway implements Closeable {
                         .put("agent_id", AndroidAgentIdentity.agentID(context))
                         .put("identity_proof", identityProof)
                         .put("canonical_call_ids", canonicalCallIDsSupported())
+                        .put("call_scoped_pcm_version", RuntimeMode.isStandalone(context) ? 2 : 0)
                         .put("watch_direct_version", RuntimeMode.isStandalone(context) ? 2 : 0)
                         .put("agent_kind", RuntimeMode.isStandalone(context) ? "standalone" : "avf")
                         .put("device_name", AndroidAgentIdentity.deviceName())

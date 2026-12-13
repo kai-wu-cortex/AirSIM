@@ -1,6 +1,7 @@
 # Private Wi-Fi and hotspot discovery
 
-Updated for Android 0.9.9 / build150. Retain private WLAN/AP listeners and
+Ported to Android 0.9.10 (build 156) from the 0.9.9 (build 150) fix.
+Retain private WLAN/AP listeners and
 promote existing sockets. Publish a separate interface-bound JmDNS service for
 each live local gateway, with its actual host/ports and an address-specific
 service name. Keep unchanged publishers; remove stale routes and retry failed
@@ -28,7 +29,25 @@ This revision replaces the hotspot-only behavior originally proposed in #60.
 It does not import unrelated changes from #47. Carrier/OLC removal is an
 unproven trigger, not an established cause or irreversible fault.
 
-## Verification
+## Build 156 verification
+
+This port retains the upstream pairing registration proof, Standalone audio
+bridge readiness check and call-scoped PCM recovery. It also keeps all tests
+added by 0.9.10 in the main test script.
+
+- 28 listener checks, 33 discovery checks and 13 multicast lease checks passed.
+  The new cases replace the upstream IPv4 address while keeping the hotspot,
+  exercise different control and PCM ports and check the audio and dialer gates.
+- On Windows the phone control regression was run in sections. The original
+  journal and diagnostic export tests passed separately with permission to
+  create symbolic links. The MMS test used relative source paths for javac.
+- The direct PCM test failed once at handshake retry, then passed 23 repeats
+  without any code change. The cause has not been isolated. Call-scoped PCM,
+  early media and Watch relay integration tests also passed.
+- Build 156 has not yet been tested on the phones. The observations below
+  belong to build 150 only.
+
+## Previous build 150 verification
 
 - Local third-fix APK built, signed and tested as a data-preserving update;
   local package renaming, signing keys, APKs and raw logs are excluded from PR.

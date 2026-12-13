@@ -1,5 +1,6 @@
 package com.airsim.phonecontrol.voble;
 
+import com.airsim.phonecontrol.PCMRelayTelemetry;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.EOFException;
@@ -58,6 +59,9 @@ public final class VoBLEMediaSession implements Closeable {
     private volatile Identity identity;
     private volatile byte[] mediaKey;
     private volatile boolean running;
+    private PCMRelayTelemetry.Session telemetry;
+    private AtomicLong diagnosticUp, diagnosticDown;
+    public synchronized void bindDiagnosticCall(String callId) { PCMRelayTelemetry.bind(callId, telemetry); }
     private volatile boolean downlinkDiscontinuity;
     private java.util.function.BooleanSupplier captureAllowed = () -> true;
     private volatile boolean earlyKeepaliveEnabled;
@@ -83,8 +87,13 @@ public final class VoBLEMediaSession implements Closeable {
         if (running && call.equals(identity)) return;
         stop();
         if (key == null || key.length != 32) throw new IOException("media key is invalid");
-        VoBLEPCMBridgeSession opened = bridgeFactory.open(endpoint);
+        diagnosticUp = new AtomicLong(); diagnosticDown = new AtomicLong();
+        telemetry = PCMRelayTelemetry.begin(call.callId(), diagnosticUp, diagnosticDown, "VoBLE");
+        VoBLEPCMBridgeSession opened;
+        try { opened = bridgeFactory.open(endpoint); }
+        catch (IOException | RuntimeException error) { PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry); throw error; }
         if (!opened.ready()) {
+            PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
             opened.close();
             throw new IOException("PCM bridge is not ready");
         }
@@ -95,13 +104,15 @@ public final class VoBLEMediaSession implements Closeable {
         uplinkSequences.clear();
         bridge = opened;
         running = true;
+        PCMRelayTelemetry.ready(telemetry);
         pumps = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "airsim-voble-media");
             thread.setDaemon(true);
             return thread;
         });
-        pumps.execute(this::pumpDownlink);
-        if (!opened.receiveOnly()) pumps.execute(this::pumpUplink);
+        AtomicLong downCounter = diagnosticDown, upCounter = diagnosticUp;
+        pumps.execute(() -> pumpDownlink(downCounter));
+        if (!opened.receiveOnly()) pumps.execute(() -> pumpUplink(upCounter));
         else pumps.execute(() -> {
             try {
                 while (running) {
@@ -155,7 +166,7 @@ public final class VoBLEMediaSession implements Closeable {
                 droppedFrames.get() + uplinkQueue.droppedFrames());
     }
 
-    private void pumpDownlink() {
+    private void pumpDownlink(AtomicLong counter) {
         long sequence = 0;
         long timestamp = 0;
         try {
@@ -182,6 +193,7 @@ public final class VoBLEMediaSession implements Closeable {
                 }
                 if (accepted) {
                     downlinkFrames.incrementAndGet();
+                    counter.addAndGet(pcm.length); // PCM-equivalent bytes accepted by GATT queue, not proof of playback.
                     downlinkDiscontinuity = false;
                 } else {
                     droppedFrames.incrementAndGet();
@@ -196,7 +208,7 @@ public final class VoBLEMediaSession implements Closeable {
         }
     }
 
-    private void pumpUplink() {
+    private void pumpUplink(AtomicLong counter) {
         try {
             while (running) {
                 VoBLEAudioQueue.Frame entry = uplinkQueue.poll();
@@ -206,6 +218,7 @@ public final class VoBLEMediaSession implements Closeable {
                 }
                 bridge.output().write(entry.payload());
                 uplinkFrames.incrementAndGet();
+                counter.addAndGet(entry.payload().length);
             }
         } catch (Exception error) {
             stopFromPump();
@@ -216,6 +229,7 @@ public final class VoBLEMediaSession implements Closeable {
         synchronized (this) {
             if (!running) return;
             running = false;
+            PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
             VoBLEPCMBridgeSession active = bridge;
             if (active != null) try { active.close(); } catch (IOException ignored) {}
         }
@@ -228,6 +242,7 @@ public final class VoBLEMediaSession implements Closeable {
 
     public synchronized void stop() {
         running = false;
+        PCMRelayTelemetry.end(telemetry);
         VoBLEPCMBridgeSession active = bridge;
         bridge = null;
         if (active != null) try { active.close(); } catch (IOException ignored) {}

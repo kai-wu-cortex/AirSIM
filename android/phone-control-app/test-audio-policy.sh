@@ -14,6 +14,7 @@ mkdir -p "$OUT"
   "$ROOT"/test/audio-policy/android/telecom/InCallService.java \
   "$ROOT"/test/audio-policy/com/airsim/phonecontrol/*.java \
   "$ROOT"/test/audio-policy/com/airsim/phonecontrol/voble/VoBLEGatewayService.java \
+  "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
   "$ROOT"/src/com/airsim/phonecontrol/TelecomStateMapper.java \
   "$ROOT"/src/com/airsim/phonecontrol/LocalOutputMuteController.java \
   "$ROOT"/src/com/airsim/phonecontrol/LocalCallAudioController.java \

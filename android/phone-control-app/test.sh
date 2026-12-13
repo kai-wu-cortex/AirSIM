@@ -92,6 +92,12 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/MainActivity.java" \
 rm -rf "$OUT"
 mkdir -p "$OUT"
 "$JAVAC" --release 17 -d "$OUT" \
+  "$ROOT"/src/com/airsim/phonecontrol/PairingAuthorizationCache.java \
+  "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
+  "$ROOT"/src/com/airsim/phonecontrol/CallDiagnosticFlow.java \
+  "$ROOT"/test/com/airsim/phonecontrol/CallDiagnosticFlowTests.java
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.CallDiagnosticFlowTests
+"$JAVAC" --release 17 -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/FeedbackUploadPolicy.java \
   "$ROOT"/test/com/airsim/phonecontrol/FeedbackUploadPolicyTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.FeedbackUploadPolicyTests
@@ -264,7 +270,10 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
 	"$ROOT"/src/com/airsim/phonecontrol/voble/VoBLECallController.java \
 	"$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEPCMBackendResolver.java \
 	"$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEDiagnostics.java \
+	"$ROOT"/src/com/airsim/phonecontrol/HandsfreeHello.java \
+	"$ROOT"/test/com/airsim/phonecontrol/HandsfreeHelloTests.java \
 	"$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEPCMBridgeSession.java \
+	"$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
 	"$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEMediaSession.java \
 	"$ROOT"/test/com/airsim/phonecontrol/CoreTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/PairingPeerPolicyTests.java \
@@ -280,6 +289,7 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/test/com/airsim/phonecontrol/AndroidAgentIdentityTests.java
 sh "$ROOT/verify-io-api.sh" "$OUT"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.CoreTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.HandsfreeHelloTests
 sh "$ROOT/test-voble-reconnect.sh"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.SIMSlotObserverTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PairingPeerPolicyTests
@@ -395,8 +405,10 @@ mkdir -p "$PCM_OUT"
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANPCMRelay.java \
   "$ROOT"/test/com/airsim/phonecontrol/WatchMediaRelayIntegrationTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/DirectPCMIntegrationTests.java \
+  "$ROOT"/test/com/airsim/phonecontrol/CallScopedPCMIntegrationTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/EarlyMediaRelayIntegrationTests.java
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.DirectPCMIntegrationTests
+"$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.CallScopedPCMIntegrationTests
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.EarlyMediaRelayIntegrationTests
 "$JAVA" -cp "$PCM_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.WatchMediaRelayIntegrationTests
 
@@ -419,5 +431,16 @@ sh "$ROOT/test-e2e-sms.sh"
     "$ROOT/src/com/airsim/phonecontrol/voble/VoBLERecoveryRequest.java" \
     "$ROOT/test/com/airsim/phonecontrol/ServiceStartupTests.java"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.ServiceStartupTests
+
+sh "$ROOT/test-diagnostic-dial.sh"
+
+# Native UI controls reuse the actual Telecom repository without extending the remote protocol.
+"$JAVAC" --release 17 -cp "$OUT" -d "$OUT" "$ROOT/src/com/airsim/phonecontrol/LocalCallController.java" "$ROOT/test/com/airsim/phonecontrol/LocalCallControllerTests.java"
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.LocalCallControllerTests
+sh "$ROOT/test-local-phone.sh"
+sh "$ROOT/test-native-messaging.sh"
+
+# Exercise the actual timer and the final queued Telecom action, not the scheduling stub.
+sh "$ROOT/test-hangup-guard.sh"
 
 JAVA_HOME="$JAVA_HOME" sh "$ROOT/test-local-discovery.sh"

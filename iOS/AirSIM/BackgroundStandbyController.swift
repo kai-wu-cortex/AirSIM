@@ -120,7 +120,8 @@ struct IncomingSMSNotificationTarget {
     let remoteSMS: IncomingRemoteSMS?
 
     static func localUserInfo(for message: SMSMessage) -> [AnyHashable: Any] {
-        ["event": "incoming_sms", localMessageIDKey: message.id]
+        ["event": "incoming_sms", localMessageIDKey: message.id,
+         "agent_id": message.sourceAgentID ?? "", "delivery_id": message.deliveryID ?? ""]
     }
 
     static func resolve(userInfo: [AnyHashable: Any], requestIdentifier: String,
@@ -317,9 +318,14 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             completionHandler([])
             return
         }
-        if let pushed = try? IncomingRemoteSMS(userInfo: notification.request.content.userInfo) {
-            SMSNotificationCoordinator.shared.markPush(agentID: pushed.agentID,
-                                                        deliveryID: pushed.deliveryID)
+        if notification.request.trigger is UNPushNotificationTrigger,
+           let pushed = try? IncomingRemoteSMS(userInfo: info) {
+            switch SMSNotificationCoordinator.shared.claimRemotePresentation(
+                agentID: pushed.agentID, deliveryID: pushed.deliveryID) {
+            case .alert: break
+            case .replaceLocal: completionHandler([.list]); return
+            case .ignore: completionHandler([]); return
+            }
         }
         completionHandler([.banner, .list, .sound])
     }
@@ -1017,6 +1023,7 @@ final class SMSNotificationCoordinator {
         var deliveryID: String? = nil
         var agentID: String? = nil
         var pushAt: Date? = nil
+        var remotePresentedAt: Date? = nil
         var localAt: Date? = nil
         var localIdentifier: String? = nil
         var touchedAt: Date
@@ -1075,6 +1082,29 @@ final class SMSNotificationCoordinator {
         persist()
     }
 
+    /// Receipt callbacks can run before willPresent; receipt alone must not
+    /// consume the first foreground presentation. Persist the presentation claim
+    /// separately so retries and a second transport cannot alert twice.
+    enum RemotePresentation { case alert, replaceLocal, ignore }
+    func claimRemotePresentation(agentID: String?, deliveryID: String?) -> RemotePresentation {
+        guard let deliveryID, !deliveryID.isEmpty else { return .alert }
+        let exact = key(agentID: agentID, deliveryID: deliveryID)
+        let matching = entries.values.filter {
+            $0.deliveryID == deliveryID
+                && (agentID?.isEmpty != false || $0.agentID == nil || $0.agentID == agentID)
+        }
+        let decision: RemotePresentation = matching.contains { $0.remotePresentedAt != nil } ? .ignore
+            : matching.contains { $0.localAt != nil } ? .replaceLocal : .alert
+        markPush(agentID: agentID, deliveryID: deliveryID)
+        let entryKey = entries[exact] != nil ? exact : matching.first?.key ?? exact
+        if var entry = entries[entryKey] {
+            entry.remotePresentedAt = Date()
+            entries[entryKey] = entry
+            persist()
+        }
+        return decision
+    }
+
     func claimLocal(agentID: String?, deliveryID: String?) -> (key: String, identifier: String)? {
         guard let deliveryID, !deliveryID.isEmpty else { return nil }
         let exact = key(agentID: agentID, deliveryID: deliveryID)
@@ -1130,24 +1160,38 @@ final class SMSNotificationCoordinator {
 @MainActor
 final class IncomingSMSNotifier {
     private var notifiedMessageIDs: [String] = []
+    private let coordinator: SMSNotificationCoordinator
+    init(coordinator: SMSNotificationCoordinator? = nil) {
+        self.coordinator = coordinator ?? .shared
+    }
 
     func notify(message: SMSMessage, displayName: String, appIsActive: Bool) {
         guard !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
-        guard !SMSNotificationCoordinator.shared.hasPush(
+        guard !coordinator.hasPush(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
 
-        if SMSNotificationCoordinator.shared.cloudOwnsNotifications() {
-            // A stale/misconfigured APNs token must not silently swallow the
-            // alert. Give a healthy push a short head start, then fall back to
-            // the same persistent notification ledger.
+        if coordinator.cloudOwnsNotifications() {
             notifiedMessageIDs.append(message.id)
             if notifiedMessageIDs.count > 64 { notifiedMessageIDs.removeFirst() }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(2))
-                guard let self,
+                guard let self, !Task.isCancelled,
                       UIApplication.shared.applicationState != .active,
-                      !SMSNotificationCoordinator.shared.hasPush(
-                          agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
+                      !self.coordinator.hasPush(agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
+                // iOS can display APNs without waking the host's receipt callback.
+                // Check the system's delivered list, not only the in-process ledger.
+                let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+                let info = IncomingSMSNotificationTarget.localUserInfo(for: message)
+                if let existing = delivered.first(where: {
+                    SMSNotificationIdentity.matches(info, other: $0.request.content.userInfo,
+                        identifier: $0.request.identifier)
+                }) {
+                    if existing.request.trigger is UNPushNotificationTrigger {
+                        self.coordinator.markPush(agentID: message.sourceAgentID, deliveryID: message.deliveryID)
+                    }
+                    return
+                }
+                guard !Task.isCancelled, UIApplication.shared.applicationState != .active else { return }
                 self.post(message: message, displayName: displayName)
             }
             return
@@ -1156,8 +1200,10 @@ final class IncomingSMSNotifier {
     }
 
     private func post(message: SMSMessage, displayName: String) {
-        guard let claim = SMSNotificationCoordinator.shared.claimLocal(
+        guard let claim = coordinator.claimLocal(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
+        notifiedMessageIDs.append(message.id)
+        if notifiedMessageIDs.count > 64 { notifiedMessageIDs.removeFirst() }
         let content = UNMutableNotificationContent()
         content.title = displayName
         content.subtitle = message.simDeliveryLabel

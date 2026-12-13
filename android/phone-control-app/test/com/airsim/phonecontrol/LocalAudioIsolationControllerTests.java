@@ -44,9 +44,9 @@ public final class LocalAudioIsolationControllerTests {
         check(!AudioWatchdogSnapshot.parse(base + " mic_muted=true earpiece_index=0 speaker_index=9").targetSatisfied(), "speaker drift detected");
         fails(() -> AudioWatchdogSnapshot.parse(base));
         check(LocalOutputMuteController.configuredStrategy("auto", "realme", "RMX3888")
-                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "auto never enables experimental isolation");
+                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "auto never enables microphone isolation");
         check(LocalOutputMuteController.configuredStrategy("auto", "realme", "different")
-                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "do not infer support across a vendor");
+                == LocalOutputMuteController.Strategy.MINIMUM_NONZERO_VOLUME, "use minimum volume without a vendor override");
         check(LocalOutputMuteController.configuredStrategy("preserve", "realme", "RMX3888")
                 == LocalOutputMuteController.Strategy.PRESERVE_VOLUME, "explicit volume preference wins");
         System.out.println("LocalAudioIsolationControllerTests passed");

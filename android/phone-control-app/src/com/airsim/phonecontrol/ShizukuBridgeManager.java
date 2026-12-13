@@ -33,6 +33,7 @@ final class ShizukuBridgeManager {
     private final java.util.concurrent.atomic.AtomicLong privilegeGeneration = new java.util.concurrent.atomic.AtomicLong();
     private final PrivilegedBridgeCoordinator coordinator = new PrivilegedBridgeCoordinator();
     private final MuteRequestRetrier muteRetrier;
+    private final AtomicBoolean pcmStartInFlight = new AtomicBoolean();
     private final AtomicBoolean statusRefreshInFlight = new AtomicBoolean();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object roleLock = new Object();
@@ -78,10 +79,17 @@ final class ShizukuBridgeManager {
                 if (!PrivilegeChannelGate.accepts(generation, privilegeGeneration.get()) || !shizukuAllowed()) return;
                 try {
                     PrivilegedBridgeClient client = new PrivilegedBridgeClient(binder);
+                    // Validate the Binder independently of starting the PCM child. An
+                    // authorized service must remain usable after an audio startup error.
+                    client.status();
                     privilegedClient = client;
-                    coordinator.connect(client);
-                    status = "Shizuku 已连接 · " + client.status();
-                    BridgeLog.info("shizuku_user_service_connected " + status);
+                    try {
+                        coordinator.connect(client);
+                        status = "Shizuku 已连接 · " + coordinator.lastResult();
+                        BridgeLog.info("shizuku_user_service_connected " + status);
+                    } catch (Exception error) {
+                        reportPCMStartFailure(error);
+                    }
                     runPendingDialerRoleRequest(client);
                 } catch (Exception error) {
                     status = "Shizuku 服务启动失败";
@@ -153,9 +161,44 @@ final class ShizukuBridgeManager {
         Shizuku.addBinderReceivedListenerSticky(binderReceived);
         Shizuku.addBinderDeadListener(binderDead);
         Shizuku.addRequestPermissionResultListener(permissionResult);
+        if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit);
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
+    }
+
+    String probeHandsfree() {
+        RootBridgeTransport root = rootTransport;
+        PrivilegedBridgeClient client = privilegedClient;
+        if (root == null && client == null) return "请先连接 Shizuku 或 Root 权限通道";
+        String channel = root != null ? "Root" : "Shizuku";
+        try {
+            String result = root != null ? root.handsfreePermit(0) : client.handsfreePermit(0);
+            return channel + " · " + switch (result) {
+                case "available" -> "系统声明支持重定向，仍需通话听测";
+                case "permission" -> "系统未授予通话重定向权限";
+                case "unsupported" -> "系统未开放运营商通话重定向";
+                case "api", "sdk" -> "系统缺少可用的重定向接口";
+                default -> "暂时无法检测，请检查权限服务版本";
+            };
+        } catch (Exception unavailable) { return channel + " · 检测失败，请检查权限通道"; }
+    }
+
+    private String handsfreePermit(String call, int port) throws Exception {
+        if (!AppConfig.virtualHandsfree(app) || CallRepository.callIDs().size() != 1
+                || !CallRepository.permitsPCM(call)) return "";
+        RootBridgeTransport root = rootTransport;
+        PrivilegedBridgeClient client = privilegedClient;
+        long generation = coordinator.connectionGeneration();
+        String result;
+        try {
+            result = root != null ? root.handsfreePermit(port)
+                    : client != null ? client.handsfreePermit(port) : "";
+        } finally {
+            if (generation != coordinator.connectionGeneration() || CallRepository.callIDs().size() != 1
+                    || !CallRepository.permitsPCM(call)) throw new HandsfreeHello.StaleOwner();
+        }
+        return result;
     }
 
     static ShizukuBridgeManager initialize(Context context) {
@@ -699,9 +742,42 @@ final class ShizukuBridgeManager {
         }
     }
 
+    private void reportPCMStartFailure(Exception error) {
+        String phase = coordinator.bridgeRunning() ? "output_policy" : "pcm_start";
+        status = coordinator.bridgeRunning()
+                ? "Shizuku 已连接 · PCM 进程运行，通话音量策略应用失败"
+                : "Shizuku 已连接 · PCM 启动失败，请点击授权并启动重试";
+        BridgeLog.error("shizuku_pcm_start_failed phase=" + phase, error);
+    }
+
+    private void retryConnectedPCM(PrivilegedBridgeClient expected) {
+        if (!pcmStartInFlight.compareAndSet(false, true)) return;
+        long generation = privilegeGeneration.get();
+        worker.execute(() -> {
+            try {
+                if (privilegedClient != expected || generation != privilegeGeneration.get() || !shizukuAllowed()) return;
+                coordinator.startBridge();
+                status = "Shizuku 已连接 · " + coordinator.lastResult();
+                BridgeLog.info("shizuku_pcm_retry_completed " + status);
+                runPendingDialerRoleRequest(expected);
+            } catch (android.os.DeadObjectException error) {
+                privilegedClient = null;
+                coordinator.disconnect();
+                status = "Shizuku 用户服务已断开，请点击授权并启动重试";
+                BridgeLog.error("shizuku_pcm_retry_binder_dead", error);
+            } catch (Exception error) { reportPCMStartFailure(error); }
+            finally { pcmStartInFlight.set(false); }
+        });
+    }
+
     private void bindPrivilegedService() {
         if (!shizukuAllowed()) return;
-        if (binding || (privilegedClient != null && coordinator.bridgeRunning())) return;
+        if (binding || pcmStartInFlight.get()) return;
+        PrivilegedBridgeClient current = privilegedClient;
+        if (current != null && coordinator.connected()) {
+            if (!coordinator.bridgeRunning()) retryConnectedPCM(current);
+            return;
+        }
         long attempt = bindAttempt.begin(android.os.SystemClock.elapsedRealtime());
         if (attempt < 0) return;
         long generation = privilegeGeneration.get();
@@ -776,15 +852,30 @@ final class ShizukuBridgeManager {
         });
     }
 
+    // Queue behind an existing refresh, or behind the refresh started here. Never
+    // block the UI or perform a privilege request/audio restart for diagnostics.
+    void refreshDiagnosticStatus(Runnable completed) {
+        worker.execute(() -> {
+            refreshBridgeStatus();
+            worker.execute(completed);
+        });
+    }
+
     String freshAudioHealthReport() {
+        return diagnosticHealthSample().report();
+    }
+
+    AudioHealthReportCache.Sample diagnosticHealthSample() {
+        long now = android.os.SystemClock.elapsedRealtime();
         if (!coordinator.connected() && bindAttempt.timedOut()) {
             String version = "";
             try { version = app.getPackageManager().getPackageInfo(MANAGER_PACKAGE, 0).versionName; }
             catch (PackageManager.NameNotFoundException | RuntimeException ignored) {}
-            return "privileged_startup=timeout shizuku_mtk_startup_risk="
-                + AgentAudioCompatibility.knownShizukuMtkStartupRisk(android.os.Build.HARDWARE, version);
+            return new AudioHealthReportCache.Sample("privileged_startup=timeout shizuku_mtk_startup_risk="
+                + AgentAudioCompatibility.knownShizukuMtkStartupRisk(android.os.Build.HARDWARE, version), now);
         }
-        return audioHealthReport.current(coordinator.connectionGeneration(), android.os.SystemClock.elapsedRealtime());
+        var sample = audioHealthReport.sample(coordinator.connectionGeneration(), now);
+        return sample != null ? sample : new AudioHealthReportCache.Sample("", now);
     }
 
     void openShizuku() {

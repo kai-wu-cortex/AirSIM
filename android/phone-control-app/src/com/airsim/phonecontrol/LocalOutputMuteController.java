@@ -4,19 +4,27 @@ import java.io.IOException;
 
 /** One remote-call mute cycle; the backend runs with Shizuku shell/root identity. */
 final class LocalOutputMuteController {
-    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, PRESERVE_VOLUME, ISOLATE_LOCAL }
-    static Strategy configuredStrategy(String selection, String manufacturer, String model) {
-        if ("isolate".equals(selection)) return Strategy.ISOLATE_LOCAL;
-        if ("preserve".equals(selection)) return Strategy.PRESERVE_VOLUME;
-        if ("minimum".equals(selection)) return Strategy.MINIMUM_NONZERO_VOLUME;
-        // Physical isolation is experimental and requires an explicit user selection.
-        // Issue #26 reports Pixel 6 specifically. Do not infer other HALs from
-        // chipset/vendor alone or detect coupling from a moment of silent PCM.
-        if ("google".equalsIgnoreCase(manufacturer) && "pixel 6".equalsIgnoreCase(model))
-            return Strategy.PRESERVE_VOLUME;
-        return strategyForManufacturer(manufacturer);
+    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
+    static String normalizeSelection(String value) {
+        return "preserve".equals(value) || "minimum".equals(value) ? value : "auto";
     }
+
+    static Strategy configuredStrategy(String selection, String manufacturer, String model) {
+        String choice = normalizeSelection(selection);
+        if ("preserve".equals(choice)) return Strategy.PRESERVE_VOLUME;
+        if ("minimum".equals(choice)) return Strategy.MINIMUM_NONZERO_VOLUME;
+        String maker = manufacturer == null ? "" : manufacturer.trim();
+        if ("google".equalsIgnoreCase(maker) && "pixel 6".equalsIgnoreCase(model))
+            return Strategy.PRESERVE_VOLUME;
+        return strategyForManufacturer(maker);
+    }
+
+    static String remotePolicy(String choice, String maker, String model) {
+        return policyName(configuredStrategy(choice, maker, model));
+    }
+
     static Strategy wireStrategy(String policy) throws IOException {
+        if ("output_only".equals(policy)) return Strategy.OUTPUT_ONLY;
         if ("isolate_local".equals(policy)) return Strategy.ISOLATE_LOCAL;
         if ("preserve_volume".equals(policy)) return Strategy.PRESERVE_VOLUME;
         if ("minimum_nonzero_volume".equals(policy)) return Strategy.MINIMUM_NONZERO_VOLUME;
@@ -72,6 +80,7 @@ final class LocalOutputMuteController {
     private boolean requiresUnmutedCapture() { return strategy == Strategy.MINIMUM_NONZERO_VOLUME; }
     static String policyName(Strategy strategy) {
         return switch (strategy) {
+            case OUTPUT_ONLY -> "output_only";
             case ISOLATE_LOCAL -> "isolate_local";
             case PRESERVE_VOLUME -> "preserve_volume";
             case MUTE -> "mute";
@@ -82,7 +91,7 @@ final class LocalOutputMuteController {
     String policyName() { return policyName(strategy); }
     int targetMinimumVolume() { return targetMinimum; }
     String setMuted(boolean muted) throws Exception {
-        if (strategy == Strategy.ISOLATE_LOCAL)
+        if (strategy == Strategy.ISOLATE_LOCAL || strategy == Strategy.OUTPUT_ONLY)
             throw new IOException("independent audio isolation requires its dedicated controller");
         if (strategy == Strategy.PRESERVE_VOLUME) {
             started = muted;

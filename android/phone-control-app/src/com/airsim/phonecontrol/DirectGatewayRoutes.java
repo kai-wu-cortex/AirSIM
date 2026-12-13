@@ -28,6 +28,17 @@ public final class DirectGatewayRoutes {
         return VoWLANAuth.sign(secret, "AIRSIM-DIAL1\n" + nonce + "\n" + operationID + "\n" + androidID + "\n" + backendID);
     }
 
+    public static String pairingAcknowledgement(byte[] secret, String session, String clientKey,
+                                                 String agentID, byte[] registration) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(registration);
+            StringBuilder hex = new StringBuilder();
+            for (byte value : digest) hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+            return VoWLANAuth.sign(secret, "AIRSIM-PAIR-ACK1\n" + session + "\n" + clientKey
+                    + "\n" + agentID + "\n" + hex);
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
     public static String proof(byte[] secret, String session, String clientKey, String agentID,
                                int controlPort, int pcmPort) {
         return VoWLANAuth.sign(secret, "AIRSIM-DIRECT1\n" + session + "\n" + clientKey + "\n" + agentID

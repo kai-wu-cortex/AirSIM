@@ -14,13 +14,22 @@ enum E2EPairingPolicy {
     /// for. A key kept here would refuse that plaintext as forged, so a Relay change drops the keys
     /// until a pairing through the new Relay sends a fresh one.
     static func relayChanged(from old: String, to new: String, store: any E2EKeyStoring) {
-        guard old != new else { return }
+        guard canonicalRelay(old) != canonicalRelay(new) else { return }
         store.removeAll()
     }
+    private static func canonicalRelay(_ value: String) -> String {
+        guard var url = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)) else { return value }
+        url.scheme = url.scheme?.lowercased()
+        url.host = url.host?.lowercased()
+        if url.scheme == "https", url.port == 443 { url.port = nil }
+        while url.path.hasSuffix("/") { url.path.removeLast() }
+        return url.string ?? value
+    }
+
 }
 
-/// What a successful claim does to the agent's stored key. Applied only when the pairing's VoWLAN
-/// credential is committed, i.e. once the Android has proved its identity.
+/// Key changes require Android identity proof: either its authenticated registration
+/// acknowledgement, or (for legacy peers) the existing signed route/health proof.
 enum E2EPairingKeyChange: Equatable, Sendable {
     case save(E2EKeyRecord)
     case remove
@@ -43,11 +52,12 @@ enum E2EPairingKeyChange: Equatable, Sendable {
         }
     }
 
-    /// A Bonjour pairing still waiting for the signed health check: Android already encrypts with
-    /// the new key, which the iPhone keeps only in memory until then.
-    static func waitingMessage(keySent: Bool) -> String {
+    /// Legacy peers keep the key pending until signed health succeeds. Updated peers
+    /// acknowledge the registration independently of call/PCM readiness.
+    static func waitingMessage(keySent: Bool, keyCommitted: Bool = false) -> String {
         "加密配对已写入安卓，正在等待通话网关身份验证；暂未建立可用路由。"
-            + (keySent ? "短信钥匙会在验证通过后保存，期间请保持 AirSIM 打开。" : "")
+            + (keySent ? (keyCommitted ? "短信密钥已确认并保存，通话网关尚未就绪不影响云端短信解密。"
+                : "短信钥匙会在验证通过后保存，期间请保持 AirSIM 打开。") : "")
     }
 }
 
@@ -75,5 +85,33 @@ struct CapabilityFlags: Decodable, Equatable {
         var intValue: Int? { nil }
         init(stringValue: String) { self.stringValue = stringValue }
         init?(intValue: Int) { nil }
+    }
+}
+
+/// The reply confirms the exact sealed registration independently of control/PCM readiness.
+/// This cannot grant a working call route; only its existing route proof/health check can.
+enum E2EPairingAcknowledgement {
+    static func confirm(_ proof: String, secret: Data, sessionID: String, clientKey: String,
+                        agentID: String, registration: Data, change: E2EPairingKeyChange?,
+                        store: any E2EKeyStoring = KeychainE2EKeyStore.shared) throws -> Bool {
+        guard verify(proof, secret: secret, sessionID: sessionID, clientKey: clientKey,
+                     agentID: agentID, registration: registration) else { return false }
+        // This confirms SMS registration only, never a working control/PCM route.
+        switch change {
+        case .save(let record): try store.save(record, agentID: agentID)
+        case .remove: store.remove(agentID: agentID)
+        case nil: break
+        }
+        return true
+    }
+
+    static func verify(_ proof: String, secret: Data, sessionID: String, clientKey: String,
+                       agentID: String, registration: Data) -> Bool {
+        guard secret.count == 32, !sessionID.isEmpty, !clientKey.isEmpty, !agentID.isEmpty,
+              let signature = E2ESMS.data(base64URL: proof) else { return false }
+        let digest = SHA256.hash(data: registration).map { String(format: "%02x", $0) }.joined()
+        let canonical = "AIRSIM-PAIR-ACK1\n\(sessionID)\n\(clientKey)\n\(agentID)\n\(digest)"
+        return HMAC<SHA256>.isValidAuthenticationCode(signature, authenticating: Data(canonical.utf8),
+                                                     using: SymmetricKey(data: secret))
     }
 }

@@ -12,6 +12,7 @@ public final class WatchMediaRelayIntegrationTests {
     static int checks;
     static void check(boolean value, String message) { checks++; if (!value) throw new AssertionError(message); }
     public static void main(String[] args) throws Exception {
+        firstHandshakeFailureDoesNotArmHangup();
         Context context = new Context();
         Inet4Address loopback = (Inet4Address) InetAddress.getByName("127.0.0.1");
         ExecutorService workers = Executors.newSingleThreadExecutor();
@@ -81,6 +82,35 @@ public final class WatchMediaRelayIntegrationTests {
             backend.get(4,TimeUnit.SECONDS);
         } finally { VoWLANPairingStore.paired=true; CallRepository.remove(call); CallRepository.remove(next); workers.shutdownNow(); }
         System.out.println("WatchMediaRelayIntegrationTests: "+checks+" checks passed");
+    }
+    private static void firstHandshakeFailureDoesNotArmHangup() throws Exception {
+        var context = new Context();
+        var host = (Inet4Address) InetAddress.getLoopbackAddress();
+        var call = new Call(Call.STATE_ACTIVE);
+        String id = CallRepository.add(call);
+        var worker = Executors.newSingleThreadExecutor();
+        byte[] control = WatchMediaGrant.controlKey(new byte[32]);
+        long now = System.currentTimeMillis()/1000L;
+        var grant = new WatchMediaGrant("test-pairing", "agent", "startup", UUID.randomUUID().toString(), 1, id, now);
+        WatchMediaSessions.register(grant, () -> true);
+        try (var shell = new ServerSocket(7580, 4, host); var relay = new VoWLANPCMRelay(context)) {
+            var backend = worker.submit(() -> {
+                try (var socket = shell.accept()) {
+                    socket.getInputStream().readNBytes(11);
+                    socket.getOutputStream().write("NOT_PCM_RDY".getBytes(StandardCharsets.US_ASCII));
+                } catch (Exception error) { throw new RuntimeException(error); }
+            });
+            int port = relay.start(host, 0, new InetSocketAddress(host, 7580));
+            try (var peer = send(host, port, preface(grant, control, now, UUID.randomUUID().toString()))) {
+                check(!VoWLANPCMProtocol.acceptReady(peer.getInputStream()), "failed Watch bridge cannot report READY");
+            }
+            backend.get(3, TimeUnit.SECONDS);
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (relay.hasActiveSession() && System.nanoTime() < until) Thread.sleep(10);
+            check(!relay.hasActiveSession(), "failed Watch handshake releases PCM gate");
+            check(!RemoteCallHangupGuard.lostCalls.contains(id), "first Watch handshake failure must not arm hangup");
+            check(call.getState() == Call.STATE_ACTIVE, "failed handshake preserves carrier call");
+        } finally { CallRepository.remove(call); worker.shutdownNow(); }
     }
     static String preface(WatchMediaGrant grant,byte[] control,long now,String nonce) {
         byte[] key=WatchMediaGrant.mediaKey(control,grant.encoded);

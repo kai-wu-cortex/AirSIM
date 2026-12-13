@@ -9,6 +9,8 @@ import java.net.Socket;
 /** Runs the real production startup; only Android allocation/query boundaries are replaced. */
 public final class BridgeStartupFailureTests {
     public static void main(String[] args) throws Exception {
+        testShellContextIdentity();
+        if(args.length==0)testCaptureWithoutBuilder();
         var start = PhoneAudioBridge.class.getDeclaredMethod("streamCallAudio", Socket.class, long.class, BridgeStats.class);
         start.setAccessible(true);
         for (int attempt = 0; attempt < 4; attempt++) {
@@ -33,6 +35,23 @@ public final class BridgeStartupFailureTests {
                 throw new AssertionError("playback setup failure leaked the already-created capture on attempt " + attempt);
         }
         readyWriteFailureIsNotCaptureFailure(start);
+        android.media.AudioTrack.reject8kMono = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (android.media.AudioFormat.rate != 48000 || android.media.AudioFormat.channels != 12)
+            throw new AssertionError("generic Telephony Tx must use declared stereo profile");
+        android.media.AudioTrack.reject8kMono = false;
+        android.media.AudioTrack.rejectNativeBuild = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (android.media.AudioFormat.rate != 8000)
+            throw new AssertionError("framework fallback missing after format rejection");
+        android.media.AudioTrack.rejectNativeBuild = false;
+        AudioManager.exposeRx = true;
+        AudioRecord.reject8k = true;
+        readyWriteFailureIsNotCaptureFailure(start);
+        if (AudioRecord.requestedRate != 16000 || AudioRecord.requestedSource != 3 || AudioRecord.preferred == null)
+            throw new AssertionError("rejected 8k input must use a declared Telephony Rx rate");
+        AudioRecord.reject8k = false;
+        AudioRecord.preferred = null;
         redmi9BindsRxAndUsesNativeTx(start);
         for (String manufacturer : new String[] {"samsung", "Xiaomi", "OPPO", "vivo", "HONOR", "unknown"}) {
             android.os.Build.MANUFACTURER = manufacturer;
@@ -43,6 +62,41 @@ public final class BridgeStartupFailureTests {
         if (!TelephonyDownlinkProfile.supports(new int[0], new int[0], new int[0])) throw new AssertionError("arbitrary formats");
         if (TelephonyDownlinkProfile.supports(new int[]{48000}, new int[]{2}, new int[]{2})) throw new AssertionError("unsupported formats");
         System.out.println("BridgeStartupFailureTests passed: real startup releases capture and distinguishes denied queries from absent routes");
+    }
+
+    private static void testShellContextIdentity() {
+        for(int uid:new int[]{0,2000,102000}) {
+            android.os.Process.uid=uid;
+            ShellAttributionContext context=new ShellAttributionContext();
+            String expected=uid==0?"root":"com.android.shell";
+            if(!expected.equals(context.getPackageName())||!expected.equals(context.getOpPackageName()))
+                throw new AssertionError("shell context delegated package ownership to an application base");
+            if(context.getAttributionTag()!=null||context.getDeviceId()!=0)
+                throw new AssertionError("headless capture must use untagged physical-device attribution");
+            var source=context.getAttributionSource();
+            if(source.getUid()!=uid||!expected.equals(source.getPackageName()))
+                throw new AssertionError("capture attribution lost the full process UID or its package");
+        }
+        android.os.Process.uid=10042;
+        try {new ShellAttributionContext();throw new AssertionError("ordinary app impersonated shell");}
+        catch(IllegalArgumentException expected){}
+        finally {android.os.Process.uid=2000;}
+    }
+
+    private static void testCaptureWithoutBuilder() throws Exception {
+        for(Class<?> nested:AudioRecord.class.getDeclaredClasses())
+            if(nested.getSimpleName().equals("Builder"))throw new AssertionError("this fixture must exercise the absent-Builder branch");
+        java.lang.reflect.Method factory;
+        try {factory=PhoneAudioBridge.class.getDeclaredMethod("createAudioRecord",int.class);}
+        catch(NoSuchMethodException missing){throw new AssertionError("shared capture factory is missing",missing);}
+        factory.setAccessible(true);
+        AudioRecord record=(AudioRecord)factory.invoke(null,640);
+        try {
+            if(AudioRecord.requestedSource!=3||AudioRecord.requestedRate!=8000||AudioRecord.requestedBuffer!=640)
+                throw new AssertionError("legacy capture lost voice downlink format/buffer");
+        } finally {record.release();}
+        // Remaining lifecycle checks count their own native endpoint releases.
+        AudioRecord.released=0;
     }
 
     private static void receiveOnlyNeverCreatesPlayback() throws Exception {

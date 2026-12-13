@@ -37,7 +37,8 @@ final class IsolationRecoveryJournal implements LocalAudioIsolationController.St
         if (Files.isSymbolicLink(file) || Files.size(file) > 512)
             throw new IOException("invalid isolation recovery file");
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
-            if (input.readInt() != 0x41495331) throw new IOException("invalid isolation recovery format");
+            int version = input.readInt();
+            if (version != 0x41495331 && version != 0x41495332) throw new IOException("invalid isolation recovery format");
             if (!bootID.equals(input.readUTF())) {
                 // The OS resets audio state on reboot; do not replay yesterday's microphone state.
                 clear();
@@ -45,7 +46,7 @@ final class IsolationRecoveryJournal implements LocalAudioIsolationController.St
             }
             try {
                 var value = new LocalAudioIsolationController.Snapshot(input.readBoolean(), input.readBoolean(),
-                        input.readInt(), input.readInt());
+                        input.readInt(), input.readInt(), version == 0x41495331 || input.readBoolean());
                 if (input.read() != -1) throw new IOException("invalid isolation recovery length");
                 return value;
             } catch (IllegalArgumentException invalid) { throw new IOException("invalid isolation recovery values", invalid); }
@@ -58,9 +59,10 @@ final class IsolationRecoveryJournal implements LocalAudioIsolationController.St
             // createTempFile is owner-only on Android/Linux. Do not make a recovery file public.
             try (FileOutputStream stream = new FileOutputStream(temporary.toFile());
                     DataOutputStream output = new DataOutputStream(stream)) {
-                output.writeInt(0x41495331); output.writeUTF(bootID);
+                output.writeInt(0x41495332); output.writeUTF(bootID);
                 output.writeBoolean(value.microphone()); output.writeBoolean(value.streamMuted());
                 output.writeInt(value.earpiece()); output.writeInt(value.speaker());
+                output.writeBoolean(value.controlsMic());
                 output.flush(); stream.getFD().sync();
             }
             Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

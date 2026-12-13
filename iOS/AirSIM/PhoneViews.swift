@@ -2539,15 +2539,16 @@ struct MinimizedCallBar: View {
         switch CallSurfaceContent(state: call.state).phase {
         case .incoming: return "来电待接听"
         case .outgoing: return "正在连接"
-        case .connected: return "通话中"
+        case .connected: return model.isVoWLANCallReconnecting ? model.callAudioStatusText : L10n.t("通话中")
         }
     }
 
     var body: some View {
         Button(action: onRestore) {
             HStack(spacing: 10) {
-                Image(systemName: "phone.fill").foregroundStyle(.green)
-                Text(status).fontWeight(.semibold)
+                Image(systemName: "phone.fill")
+                    .foregroundStyle(model.isVoWLANCallReconnecting ? Color.orange : Color.green)
+                Text(status).fontWeight(.semibold).layoutPriority(1)
                 Text(model.contacts.displayName(for: call.number))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 0)
@@ -2787,7 +2788,7 @@ struct ActiveCallView: View {
     }
 
     private var audioStatusBadge: some View {
-        let statusColor = model.audio.receiveOnly ? Color.blue : (model.callAudioIsActive ? Color.green : audioStatusColor)
+        let statusColor = audioStatusColor
         return HStack(spacing: 7) {
             Circle()
                 .fill(statusColor)
@@ -2795,7 +2796,7 @@ struct ActiveCallView: View {
             Text(model.callAudioStatusText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.88))
-            if model.audio.active, !model.audio.routeDescription.isEmpty {
+            if !model.isVoWLANCallReconnecting, model.audio.active, !model.audio.routeDescription.isEmpty {
                 Text("· \(model.audio.routeDescription)")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.58))
@@ -2821,6 +2822,9 @@ struct ActiveCallView: View {
     }
 
     private var audioStatusColor: Color {
+        if model.isVoWLANCallReconnecting { return .orange }
+        if model.audio.receiveOnly { return .blue }
+        if model.callAudioIsActive { return .green }
         switch model.cloudCallAudioState {
         case .failed: return .red
         case .connected: return .green
@@ -3157,19 +3161,15 @@ struct CompactSIMSelectionPanel: View {
             .padding(.bottom, title == nil ? 0 : 4)
             .frame(width: dynamicTypeSize.isAccessibilitySize ? 300 : 232)
     }
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            rows.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
-        } else {
-            rows.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-        }
-    }
+    // The system popover owns its material, shape and arrow. Adding glass to
+    // the rows draws a second inset panel inside the native Liquid Glass shell.
+    var body: some View { rows }
 }
 
 extension View {
     @ViewBuilder func compactSIMPopoverPresentation() -> some View {
         if #available(iOS 16.4, *) {
-            self.presentationCompactAdaptation(.popover).presentationBackground(.clear)
+            self.presentationCompactAdaptation(.popover)
         } else { self }
     }
 }

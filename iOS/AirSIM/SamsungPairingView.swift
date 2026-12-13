@@ -253,7 +253,7 @@ struct SamsungPairingView: View {
                 try await model.completeLocalPairing(agentID: paired.agentID, registration: registration, e2e: e2e)
                 if !localPairingOnly { model.setCloudSignalingEnabled(true) }
                 return model.localDevices.api(for: paired.agentID) == nil
-                    ? E2EPairingKeyChange.waitingMessage(keySent: paired.e2eKey != nil)
+                    ? E2EPairingKeyChange.waitingMessage(keySent: paired.e2eKey != nil, keyCommitted: paired.smsKeyCommitted)
                     : paired.message + (e2e?.resultSuffix(agentID: paired.agentID, hadKey: hadKey) ?? "")
             }
 #if DEBUG

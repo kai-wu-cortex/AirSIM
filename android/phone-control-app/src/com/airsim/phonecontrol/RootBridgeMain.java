@@ -158,6 +158,10 @@ public final class RootBridgeMain {
                     data.writeString(request.optString("transport", "vowlan"));
                     data.writeString(request.getString("policy"));
                 }
+                case "handsfree_permit" -> {
+                    code = PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT;
+                    data.writeInt(request.getInt("port"));
+                }
                 case "audio_snapshot" -> code = PrivilegedBridgeProtocol.TRANSACTION_AUDIO_SNAPSHOT;
                 case "renew_isolation" -> code = PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE;
                 case "ensure_dialer_role" -> code = PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE;

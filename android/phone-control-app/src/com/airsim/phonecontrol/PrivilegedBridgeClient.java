@@ -68,6 +68,17 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         transact(PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE, false, false);
     }
 
+    String handsfreePermit(int port) throws RemoteException {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedBridgeProtocol.DESCRIPTOR);
+            data.writeInt(port);
+            if (!binder.transact(PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT, data, reply, 0)) return "";
+            reply.readException();
+            return reply.readString();
+        } finally { reply.recycle(); data.recycle(); }
+    }
+
     String ensureDialerRole() throws RemoteException {
         return transact(PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE, false, false);
     }

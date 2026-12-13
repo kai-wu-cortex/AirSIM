@@ -57,6 +57,31 @@ public final class VoWLANPCMProtocol {
             preface.binding().getBytes(StandardCharsets.UTF_8), preface.timestamp(), preface.nonce());
     }
 
+    /** The signed body binds every reconnect to one native Telecom instance. */
+    public record CallPreface(long timestamp, String nonce, String signature,
+                              String agentID, String backendID, String androidID) {
+        public String binding() { return agentID + "\n" + backendID + "\n" + androidID; }
+    }
+    public static CallPreface parseCall(String line) {
+        if (line == null || line.length() > 1024 || !line.endsWith("\n"))
+            throw new IllegalArgumentException("invalid call PCM preface");
+        String[] f = line.substring(0, line.length()-1).split(" ", -1);
+        if (f.length != 5 || !f[0].equals("AIRSIMVWL2") || f[2].length()<7 || f[2].length()>128
+                || f[3].length()<40 || f[3].length()>128) throw new IllegalArgumentException("invalid call PCM preface");
+        byte[] bytes = java.util.Base64.getDecoder().decode(f[4]);
+        String body = new String(bytes, StandardCharsets.UTF_8);
+        String[] ids = body.split("\n", -1);
+        if (ids.length != 3 || !Arrays.equals(bytes, body.getBytes(StandardCharsets.UTF_8)))
+            throw new IllegalArgumentException("invalid call binding");
+        for (String id : ids) if (id.isBlank() || id.length()>128 || id.indexOf('\r')>=0 || id.indexOf('\0')>=0)
+            throw new IllegalArgumentException("invalid call identity");
+        return new CallPreface(Long.parseLong(f[1]), f[2], f[3], ids[0], ids[1], ids[2]);
+    }
+    public static String canonical(CallPreface preface) {
+        return VoWLANAuth.canonicalRequest("PCM", "/v2/pcm/call",
+                preface.binding().getBytes(StandardCharsets.UTF_8), preface.timestamp(), preface.nonce());
+    }
+
     public record Preface(long timestamp, String nonce, String signature) {}
 
     public static final class SessionGate {

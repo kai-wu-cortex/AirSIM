@@ -3,6 +3,21 @@ package com.airsim.phonecontrol;
 public final class PCMHealthEvidenceTests {
     public static void main(String[] args) {
         startupFailureSurvivesCloseAndRetryUntilReady();
+        var profiles = new PCMHealthEvidence();
+        profiles.observe("{\"event\":\"handsfree\",\"result\":\"permission\"}");
+        profiles.observe("{\"event\":\"audio_initializing\"}");
+        check(profiles.snapshot().contains("pcm_handsfree=permission"), "reason lost on PCM fallback");
+        profiles.observe("{\"event\":\"handsfree\",\"result\":\"private_error\"}");
+        check(!profiles.snapshot().contains("private_error"), "arbitrary redirect reason leaked");
+        profiles.observe("{\"event\":\"handsfree\",\"result\":\"active\"}");
+        profiles.observe("{\"event\":\"audio_profile\",\"profile\":\"call_redirect\"}");
+        check(profiles.snapshot().contains("pcm_profile=call_redirect"), "redirection not observed");
+        profiles.reset();
+        check(profiles.snapshot().contains("pcm_handsfree=off"), "stale redirect evidence");
+        profiles.observe("{\"event\":\"audio_profile\",\"profile\":\"adaptive_tx\",\"capture_rate\":16000,\"playback_rate\":44100,\"playback_channels\":2}");
+        check(profiles.snapshot().contains("pcm_rx_rate=16000 pcm_tx_rate=44100 pcm_tx_channels=2 pcm_profile=adaptive_tx"), "format evidence missing");
+        profiles.observe("{\"event\":\"audio_initializing\"}");
+        check(profiles.snapshot().contains("pcm_rx_rate=unknown pcm_tx_rate=unknown"), "format reused across sessions");
         PCMHealthEvidence health = new PCMHealthEvidence();
         health.observe("{\"event\":\"client_ready\",\"result\":\"audio_initialized\"}");
         health.observe("{\"event\":\"pcm_stats\",\"downlink_bytes\":320,\"downlink_peak\":0,\"uplink_bytes\":640,\"uplink_peak\":900,\"number\":\"private\",\"secret\":\"secret-value\"}");

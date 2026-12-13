@@ -99,9 +99,18 @@ assert_contains "$B" 'active.recoveryRequest.request(' \
 
 assert_contains "$MANIFEST" 'package="com.airsim.phonecontrol.standalone"' \
   'standalone package id is missing'
-assert_contains "$MANIFEST" 'android:versionCode="150"' \
-  'standalone version code does not match the current candidate build'
-assert_contains "$MANIFEST" 'android:versionName="0.9.9"' \
+python3 - "$MANIFEST" "$ROOT/../android/phone-control-app/AndroidManifest.xml" <<'VERSION_CHECK'
+import sys
+import xml.etree.ElementTree as ET
+android = "{http://schemas.android.com/apk/res/android}"
+standalone, bridge = (ET.parse(path).getroot() for path in sys.argv[1:])
+code = standalone.get(android + "versionCode", "")
+if not code.isdecimal() or int(code) <= 0 or code != bridge.get(android + "versionCode"):
+    raise SystemExit("FAIL: Standalone and bridge APK version codes must be positive and match")
+if standalone.get(android + "versionName") != bridge.get(android + "versionName"):
+    raise SystemExit("FAIL: Standalone and bridge APK version names must match")
+VERSION_CHECK
+assert_contains "$MANIFEST" 'android:versionName="0.9.10"' \
   'standalone version name does not match the current Android candidate'
 assert_contains "$MANIFEST" 'com.airsim.phonecontrol.STANDALONE_AGENT' \
   'standalone runtime flag is missing'
@@ -122,6 +131,14 @@ assert_not_contains "$MANIFEST" 'AgentWatchdogService' \
 "$ROOT/../android/phone-audio-bridge/build.sh"
 
 "$ROOT/build.sh" >/dev/null
+# JVM tests use Java 17. Check the actual DEX as well: the SDK's D8 leaves
+# Stream.toList unmodified, which terminates periodic sampling on API 29–33.
+DEXDUMP="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}/build-tools/35.0.0/dexdump"
+"$DEXDUMP" -d "$ROOT/build/android/dex/classes.dex" | LC_ALL=C awk '
+    /Class descriptor/ { flow = ($0 ~ /phonecontrol\/CallDiagnostic(s|Flow)/) }
+    flow && /Ljava\/util\/stream\/Stream;.toList:/ { bad = 1 }
+    END { if (bad) { print "FAIL: call diagnostics require API 34 Stream.toList"; exit 1 } }
+'
 sh "$ROOT/../android/phone-control-app/test-cloud-call.sh"
 sh "$ROOT/../android/phone-control-app/test-gateway-lifecycle.sh"
 sh "$ROOT/../android/phone-control-app/test-owned-dial.sh"

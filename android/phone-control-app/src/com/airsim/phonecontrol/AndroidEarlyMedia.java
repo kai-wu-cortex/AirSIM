@@ -17,6 +17,6 @@ public final class AndroidEarlyMedia {
             .put("proof",VoWLANAuth.sign(secret,g.proof(nonce))).toString();
     }
     static boolean paired(Context context, String id) {
-        return VoWLANPairingStore.records(context).stream().anyMatch(r -> r.id().equals(id));
+        return VoWLANPairingStore.isPaired(context, id);
     }
 }

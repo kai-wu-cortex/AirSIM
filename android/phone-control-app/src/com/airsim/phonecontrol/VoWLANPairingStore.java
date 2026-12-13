@@ -24,6 +24,7 @@ public final class VoWLANPairingStore {
     private static final String RECORDS = "records_v2";
     private static final String LEGACY_MIGRATED = "legacy_migrated_v2";
     private static final int MAX_RECORDS = 16;
+    private static final PairingAuthorizationCache authorization = new PairingAuthorizationCache();
 
     private VoWLANPairingStore() {}
 
@@ -94,6 +95,19 @@ public final class VoWLANPairingStore {
         return values.get(0).secretCopy();
     }
 
+    /** Audio frames must never parse JSON, hash secrets or format hex strings. */
+    public static boolean isPaired(Context context, String id) {
+        var preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        if (!preferences.getBoolean(LEGACY_MIGRATED, false)) records(context);
+        String revision = preferences.getString(RECORDS, "");
+        return authorization.contains(revision, id, () -> {
+            // Validate this exact revision, even if preferences change during the read.
+            java.util.Set<String> ids = new java.util.HashSet<>();
+            for (Record record : readEncoded(revision)) ids.add(record.id);
+            return ids;
+        });
+    }
+
     /** Returns the record whose secret signed this request, or null. */
     public static Record match(
             Context context, String signature, String canonical, long timestamp, long now) {
@@ -120,6 +134,10 @@ public final class VoWLANPairingStore {
     private static List<Record> read(Context context) {
         String encoded = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
                 .getString(RECORDS, "");
+        return readEncoded(encoded);
+    }
+
+    private static List<Record> readEncoded(String encoded) {
         List<Record> values = new ArrayList<>();
         if (encoded.isEmpty()) return values;
         try {

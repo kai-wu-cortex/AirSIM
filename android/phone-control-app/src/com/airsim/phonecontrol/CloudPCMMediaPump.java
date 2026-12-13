@@ -23,6 +23,11 @@ final class CloudPCMMediaPump implements Closeable {
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicBoolean started = new AtomicBoolean();
     private volatile long sendingSince, playingSince;
+    private volatile PCMRelayTelemetry.Session telemetry;
+    private volatile java.util.concurrent.atomic.AtomicLong diagnosticDown, diagnosticUp;
+    void observe(PCMRelayTelemetry.Session session, java.util.concurrent.atomic.AtomicLong down, java.util.concurrent.atomic.AtomicLong up) {
+        telemetry = session; diagnosticDown = down; diagnosticUp = up;
+    }
 
     CloudPCMMediaPump(InputStream capture, OutputStream playback, Sender sender,
                       Failure failure, Executor executor) {
@@ -48,6 +53,7 @@ final class CloudPCMMediaPump implements Closeable {
     }
     void receive(byte[] pcm) {
         if (receiveOnly || !running.get() || pcm.length == 0 || pcm.length % 320 != 0) return;
+        if (diagnosticUp != null) diagnosticUp.addAndGet(pcm.length); // Actual network PCM; exclude concealment/repeated playback.
         long now = nowMillis();
         for (int offset = 0; offset < pcm.length; offset += 320) {
             incoming.offer(java.util.Arrays.copyOfRange(pcm, offset, offset + 320), now);
@@ -76,7 +82,7 @@ final class CloudPCMMediaPump implements Closeable {
                 if (frame != null && running.get()) {
                     if (network) {
                         sendingSince = System.nanoTime();
-                        try { sender.send(frame); } finally { sendingSince = 0; }
+                        try { sender.send(frame); if (diagnosticDown != null) diagnosticDown.addAndGet(frame.length); } finally { sendingSince = 0; }
                     } else {
                         playingSince = System.nanoTime();
                         try { playback.write(frame); } finally { playingSince = 0; }
@@ -111,11 +117,13 @@ final class CloudPCMMediaPump implements Closeable {
     private static long nowMillis() { return System.nanoTime() / 1_000_000L; }
     private void fail(Exception error) {
         if (!running.compareAndSet(true, false)) return;
+        PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
         closeIO();
         failure.failed(error);
     }
     int pendingCaptureFrames() { return outgoing.size(); }
     @Override public void close() {
+        PCMRelayTelemetry.end(telemetry);
         if (running.getAndSet(false)) closeIO();
     }
     private void closeIO() {

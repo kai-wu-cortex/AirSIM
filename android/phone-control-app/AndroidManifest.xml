@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 	package="com.airsim.phonecontrol"
-    android:versionCode="150"
-    android:versionName="0.9.9">
+    android:versionCode="156"
+    android:versionName="0.9.10">
 	<queries>
 		<package android:name="moe.shizuku.privileged.api" />
 		<package android:name="com.android.virtualization.terminal" />
@@ -63,6 +63,12 @@
             android:authorities="com.airsim.phonecontrol.root-sms-callbacks"
             android:exported="true"
             android:grantUriPermissions="false" />
+
+        <provider
+            android:name="com.airsim.phonecontrol.DiagnosticExportProvider"
+            android:authorities="com.airsim.phonecontrol.diagnostic-exports"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".MainActivity"
