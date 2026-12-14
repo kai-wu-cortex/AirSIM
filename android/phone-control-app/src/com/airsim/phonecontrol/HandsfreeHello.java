@@ -10,21 +10,36 @@ public final class HandsfreeHello {
         private static final long serialVersionUID = 1L;
     }
     interface Issuer { String issue(String call, int localPort) throws Exception; }
-    private static volatile Issuer issuer;
+    enum Route {
+        SYSTEM("AIRSIMHF01\n"), BOUND("AIRSIMHF02\n"), MIXED("AIRSIMHF03\n");
+        final String header;
+        Route(String header) { this.header = header; }
+
+        static Route select(String model, boolean fullIsolation, boolean compatibleTx) {
+            if (!"RMX3888".equalsIgnoreCase(model) || !fullIsolation) return SYSTEM;
+            return compatibleTx ? MIXED : BOUND;
+        }
+    }
+    private record Config(Issuer issuer, java.util.function.Supplier<Route> route) {}
+    private static volatile Config config;
     private HandsfreeHello() {}
 
-    static void install(Issuer value) { issuer = value; }
+    static void install(Issuer value) { install(value, () -> Route.SYSTEM); }
+    static void install(Issuer value, java.util.function.Supplier<Route> route) {
+        config = value == null ? null : new Config(value, route);
+    }
 
     public static byte[] duplex(Socket socket, String call) throws java.io.IOException {
-        Issuer current = issuer;
+        Config current = config;
         if (current != null && call != null && !call.isEmpty() && socket.getPort() == 7580
                 && socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress()) {
             try {
-                String result = current.issue(call, socket.getLocalPort());
+                Route route = current.route().get();
+                String result = current.issuer().issue(call, socket.getLocalPort());
                 if (result != null && result.length() == 64) {
                     byte[] proof = Base64.getDecoder().decode(result);
                     if (proof.length == 48) {
-                        byte[] hello = "AIRSIMHF01\n".getBytes(StandardCharsets.US_ASCII);
+                        byte[] hello = route.header.getBytes(StandardCharsets.US_ASCII);
                         byte[] request = java.util.Arrays.copyOf(hello, hello.length + proof.length);
                         System.arraycopy(proof, 0, request, hello.length, proof.length);
                         return request;

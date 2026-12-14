@@ -888,6 +888,7 @@ public final class MainActivity extends Activity {
         });
         volumeCard.addView(volumeChoices, matchWithTop(8));
         volumeCard.addView(volumeExplanation, matchWithTop(6));
+        addLocalIsolationSettings(volumeCard, volumeChoices, volumeExplanation);
         if (RuntimeMode.isStandalone(this)) {
             Switch handsfree = new Switch(this);
             handsfree.setText("虚拟免提 · 系统音频重定向（实验，最低 Android 13）");
@@ -910,6 +911,27 @@ public final class MainActivity extends Activity {
         if (RuntimeMode.isStandalone(this) && Build.VERSION.SDK_INT >= 33) {
             volumeCard.addView(description("仅已接通的远端通话尝试使用。需要系统授权和机型支持，启动不成功时尝试原 PCM 桥。"
                     + "不会添加蓝牙设备，本机声音仍由上方选项控制。"), matchWithTop(2));
+            if ("RMX3888".equalsIgnoreCase(Build.MODEL)) {
+                Switch compatible = new Switch(this);
+                compatible.setText("完全隔离时使用兼容上行");
+                compatible.setTextColor(TEXT);
+                compatible.setMinHeight(dp(48));
+                compatible.setChecked(AppConfig.compatibleUplink(this));
+                compatible.setOnCheckedChangeListener((button, enabled) -> {
+                    if (enabled == AppConfig.compatibleUplink(this)) return;
+                    if (!CallRepository.callIDs().isEmpty()) {
+                        button.setChecked(!enabled);
+                        toast("请在通话结束后切换上行方式");
+                        return;
+                    }
+                    AppConfig.compatibleUplink(this, enabled);
+                    toast(enabled ? "双开时使用系统接收和普通通话发送" : "双开时尝试双向系统重定向");
+                });
+                volumeCard.addView(compatible, matchWithTop(8));
+                volumeCard.addView(description("仅在虚拟免提和完全隔离同时开启时生效。默认使用双向重定向并指定电话发送端口。"
+                        + "若对方听不到你，挂断后打开此项再试。兼容模式保留系统重定向接收，通过普通通话通道发送。"
+                        + "两种方式都保留本机静音请求，请先用非敏感通话验证。"), matchWithTop(2));
+            }
             TextView probe = secondaryButton("检测虚拟免提支持情况");
             TextView outcome = description("");
             outcome.setVisibility(View.GONE);
@@ -2335,7 +2357,64 @@ public final class MainActivity extends Activity {
         return NetworkSettings.isUsablePort(value) ? value : -1;
     }
 
+    private void addLocalIsolationSettings(LinearLayout card, RadioGroup volumeChoices, TextView volumeExplanation) {
+        card.addView(sectionTitle("实验性本机隔离"), matchWithTop(16));
+        card.addView(description("仅用于远端接管的通话。隔离与虚拟免提可独立选择。挂断或远端音频断开时尝试恢复原状态。"), matchWithTop(6));
+        RadioGroup modes = new RadioGroup(this);
+        java.util.Map<Integer, LocalOutputMuteController.Isolation> options = new java.util.LinkedHashMap<>();
+        for (var mode : LocalOutputMuteController.Isolation.values()) {
+            RadioButton option = new RadioButton(this);
+            option.setId(View.generateViewId());
+            option.setMinHeight(dp(48));
+            option.setText(switch (mode) {
+                case OFF -> "关闭 · 使用上方音量设置";
+                case OUTPUT -> "仅输出隔离 · 听筒和扬声器静音";
+                case FULL -> "完全隔离 · 同时静音本机麦克风";
+            });
+            option.setTextColor(TEXT);
+            option.setButtonTintList(ColorStateList.valueOf(PRIMARY));
+            options.put(option.getId(), mode);
+            modes.addView(option);
+        }
+        card.addView(modes, matchWithTop(6));
+        TextView hint = description("");
+        card.addView(hint, matchWithTop(4));
+        Runnable refresh = () -> {
+            var current = AppConfig.localIsolation(this);
+            for (var entry : options.entrySet()) {
+                if (entry.getValue() == current) modes.check(entry.getKey());
+            }
+            boolean normal = current == LocalOutputMuteController.Isolation.OFF;
+            for (int i = 0; i < volumeChoices.getChildCount(); i++)
+                volumeChoices.getChildAt(i).setEnabled(normal);
+            volumeChoices.setAlpha(normal ? 1f : 0.5f);
+            volumeExplanation.setText(callAudioVolumeExplanation());
+            hint.setText(switch (current) {
+                case OFF -> "不会主动静音本机麦克风。请在没有通话时开启隔离。";
+                case OUTPUT -> "保留麦克风当前状态。若系统不支持独立静音，可能退回最低非零音量，本机仍可能出声。";
+                case FULL -> "接通后尝试将听筒和扬声器音量设为零，并静音本机麦克风。请先双向听测，若任一方听不到声音，可随时关闭隔离。";
+            });
+        };
+        refresh.run();
+        modes.setOnCheckedChangeListener((group, id) -> {
+            var selected = options.get(id);
+            if (selected == null || selected == AppConfig.localIsolation(this)) return;
+            if (!selected.canSelect(!CallRepository.callIDs().isEmpty())) {
+                refresh.run();
+                toast("请在通话结束后切换隔离模式。通话中可关闭隔离。");
+                return;
+            }
+            AppConfig.setLocalIsolation(this, selected);
+            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            AirSIMInCallService.refreshAudioPolicy();
+            refresh.run();
+            toast("本机隔离设置已保存");
+        });
+    }
+
     private String callAudioVolumeExplanation() {
+        if (AppConfig.localIsolation(this) != LocalOutputMuteController.Isolation.OFF)
+            return "已保留上方音量偏好。关闭本机隔离后将恢复使用。";
         boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
                 ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";

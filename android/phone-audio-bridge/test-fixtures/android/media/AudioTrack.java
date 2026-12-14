@@ -4,7 +4,9 @@ package android.media;
 public class AudioTrack {
     public static int live, released;
     public static volatile byte[] received;
-    public AudioDeviceInfo getRoutedDevice() { return new AudioDeviceInfo(false); }
+    public static boolean rejectSink, wrongRoute;
+    public static int bindings;
+    public AudioDeviceInfo getRoutedDevice() { return new AudioDeviceInfo(wrongRoute); }
     public int write(byte[] frame, int offset, int count, int mode) {
         received = java.util.Arrays.copyOfRange(frame, offset, offset+count);
         return count;
@@ -12,7 +14,10 @@ public class AudioTrack {
     public static boolean reject8kMono, rejectNativeBuild;
     private int state = 1;
     public static int getMinBufferSize(int rate, int channels, int encoding) { return reject8kMono && rate == 8000 ? -2 : 320; }
-    public boolean setPreferredDevice(AudioDeviceInfo device) { return true; }
+    public boolean setPreferredDevice(AudioDeviceInfo device) {
+        bindings++;
+        return !rejectSink && device != null && device.isSink();
+    }
     public int getState() { return 1; }
     public int getPlayState() { return state; }
     public void play() { state = 3; }

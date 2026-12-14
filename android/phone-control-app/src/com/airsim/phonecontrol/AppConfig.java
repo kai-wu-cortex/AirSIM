@@ -53,8 +53,19 @@ public final class AppConfig {
                 LocalOutputMuteController.normalizeSelection(value)).apply();
     }
 
+    private static final String LOCAL_ISOLATION = "remote_call_local_isolation";
+
+    static LocalOutputMuteController.Isolation localIsolation(Context context) {
+        return LocalOutputMuteController.Isolation.fromPreference(
+                preferences(context).getString(LOCAL_ISOLATION, "off"));
+    }
+
+    static void setLocalIsolation(Context context, LocalOutputMuteController.Isolation mode) {
+        preferences(context).edit().putString(LOCAL_ISOLATION, mode.key).apply();
+    }
+
     static String callAudioVolumePolicy(Context context) {
-        return LocalOutputMuteController.remotePolicy(callAudioVolumeSelection(context),
+        return localIsolation(context).policy(callAudioVolumeSelection(context),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL);
     }
 
@@ -65,6 +76,14 @@ public final class AppConfig {
 
     static void virtualHandsfree(Context context, boolean enabled) {
         preferences(context).edit().putBoolean("virtual_handsfree", enabled).apply();
+    }
+
+    static boolean compatibleUplink(Context context) {
+        return preferences(context).getBoolean("rmx3888_handsfree_standard_tx", false);
+    }
+
+    static void compatibleUplink(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean("rmx3888_handsfree_standard_tx", enabled).apply();
     }
 
     public static String mode(Context context) {

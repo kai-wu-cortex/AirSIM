@@ -148,10 +148,15 @@ final class CallDiagnosticFlow {
                 case "permission" -> "系统未授权";
                 case "sdk", "api", "unsupported" -> "系统不支持";
                 case "mode" -> "未进入运营商通话模式";
+                case "tx_route" -> "无法绑定电话发送端口";
                 default -> "端点不可用";
             };
             node(s,3,State.WARNING,s.transport+" · 虚拟免提"+cause+"，已回退 PCM",now);
-        } else if ("call_redirect".equals(f.get("pcm_profile")))
+        } else if ("call_redirect_bound".equals(f.get("pcm_profile")))
+            node(s,3,State.OK,s.transport+" · 双向重定向，已指定电话发送端口，请双向听测",now);
+        else if ("redirect_rx_standard_tx".equals(f.get("pcm_profile")))
+            node(s,3,State.OK,s.transport+" · 兼容上行，重定向接收、普通通话发送，请双向听测",now);
+        else if ("call_redirect".equals(f.get("pcm_profile")))
             node(s,3,State.OK,s.transport+" · 系统通话重定向已启动",now);
         else node(s,3,State.OK,s.transport+" · PCM 握手完成",now);
         if ("true".equals(f.get("output_fallback")))

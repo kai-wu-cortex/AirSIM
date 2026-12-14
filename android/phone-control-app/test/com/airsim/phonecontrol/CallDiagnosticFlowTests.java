@@ -45,6 +45,16 @@ public final class CallDiagnosticFlowTests {
                 fallback.report()+" pcm_handsfree=active pcm_profile=call_redirect pcm_cap_tx=missing",fallback.relay()),2200);
         check(node(f,4,2200).evidence().contains("重定向") && node(f,8,2200).state()==CallDiagnosticFlow.State.OK,
                 "system redirect incorrectly blocked by missing legacy Tx");
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                fallback.report()+" pcm_handsfree=active pcm_profile=call_redirect_bound",fallback.relay()),2250);
+        check(node(f,4,2250).evidence().contains("双向重定向"),"bound route hidden");
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                fallback.report()+" pcm_handsfree=active pcm_profile=redirect_rx_standard_tx",fallback.relay()),2300);
+        check(node(f,4,2300).evidence().contains("兼容上行"),"mixed route hidden");
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                fallback.report()+" pcm_handsfree=tx_route pcm_profile=standard",fallback.relay()),2350);
+        check(node(f,4,2350).state()==CallDiagnosticFlow.State.WARNING &&
+                node(f,4,2350).evidence().contains("回退"),"fallback misrepresented as redirect");
         f.sample("private-call-id",probe(10000,160000,32000,32000,1),11000);
         check(node(f,5,11000).state()==CallDiagnosticFlow.State.OK,"carrier capture has realtime throughput");
         check(node(f,6,11000).state()==CallDiagnosticFlow.State.WARNING,"relay bottleneck is a separate node");
