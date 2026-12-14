@@ -1389,7 +1389,9 @@ struct MessageThreadView: View {
     @Environment(\.inAppCallOverlayVisible) private var callOverlayVisible
     @State private var showingConversationInfo = false
     @State private var isVisible = false
-    let sender: String
+    // The parent keys this view by the original sender. Keep the draft
+    // alive if a late modem delivery replaces an open MIUI preview.
+    @State var sender: String
     var usesSystemBack = true
     var returnMotion: SMSReturnMotion? = nil
     let onBack: () -> Void
@@ -1594,7 +1596,14 @@ struct MessageThreadView: View {
         }
         .sheet(isPresented: $showingConversationInfo) { conversationInfo }
 
-        .onChange(of: messages) { selection.reconcile(with: $0); acknowledgeVisibleMessages() }
+        .onChange(of: messages) { [previous = messages.last] rows in
+            selection.reconcile(with: rows)
+            if rows.isEmpty, let previous, let corrected = model.correctedSMSSender(for: previous) {
+                sender = corrected
+            } else {
+                acknowledgeVisibleMessages()
+            }
+        }
         .onDisappear { isVisible = false }
         .onChange(of: scenePhase) { _ in acknowledgeVisibleMessages() }
         .onChange(of: callOverlayVisible) { visible in

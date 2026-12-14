@@ -320,8 +320,12 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         }
         if notification.request.trigger is UNPushNotificationTrigger,
            let pushed = try? IncomingRemoteSMS(userInfo: info) {
-            switch SMSNotificationCoordinator.shared.claimRemotePresentation(
-                agentID: pushed.agentID, deliveryID: pushed.deliveryID) {
+            let decision = SMSNotificationCoordinator.shared.claimRemotePresentation(
+                agentID: pushed.agentID, deliveryID: pushed.deliveryID, carrier: pushed.carrierDelivery)
+            // The extension has withdrawn the first banner. Keep the corrected
+            // list entry even if it reuses that banner's original delivery ID.
+            if notification.request.content.interruptionLevel == .passive { completionHandler([.list]); return }
+            switch decision {
             case .alert: break
             case .replaceLocal: completionHandler([.list]); return
             case .ignore: completionHandler([]); return
@@ -352,7 +356,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             }
             let target = IncomingSMSNotificationTarget.resolve(
                 userInfo: request.content.userInfo, requestIdentifier: request.identifier,
-                isRemote: isRemoteSMS, storedMessages: historyStore.loadMessages())
+                isRemote: isRemoteSMS, storedMessages: isRemoteSMS ? [] : historyStore.notificationDeliveries() ?? [])
             if let pushed = target?.remoteSMS {
                 SMSNotificationCoordinator.shared.markPush(agentID: pushed.agentID,
                                                             deliveryID: pushed.deliveryID)
@@ -368,7 +372,9 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
                 NotificationCenter.default.post(name: .airsimRemoteSMSReceived, object: nil)
             }
             // Invalid/locked encrypted pushes may open the inbox, never a plaintext fallback sender.
-            let sender = target?.message.sender
+            // Resolve after authenticated ingestion. Old notifications can name
+            // the carrier even though the stored conversation has a real number.
+            let sender = target.map { historyStore.messageForNotification(id: $0.message.id)?.sender ?? $0.message.sender }
             if let sender { IncomingSMSPresentationRequest.markPending(sender: sender) }
             NotificationCenter.default.post(
                 name: .airsimOpenSMSConversation,
@@ -1031,6 +1037,19 @@ final class SMSNotificationCoordinator {
     private let keyName = "airsim.sms.notification-ledger.v1"
     private let defaults: UserDefaults
     private var entries: [String: Entry]
+    // Short-lived, in-memory carrier evidence only. Keep exact delivery
+    // ownership in the durable ledger, never a body or content digest.
+    private var recentCarriers: [(date: Date, item: SMSCarrierDelivery)] = []
+
+    private func remember(_ item: SMSCarrierDelivery?) -> SMSCarrierDelivery? {
+        guard let item else { return nil }
+        let now = Date()
+        recentCarriers.removeAll { now.timeIntervalSince($0.date) > 90 }
+        let match = item.counterpart(in: recentCarriers.map { $0.item })
+        recentCarriers.append((now, item))
+        if recentCarriers.count > 64 { recentCarriers.removeFirst() }
+        return match
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -1086,15 +1105,22 @@ final class SMSNotificationCoordinator {
     /// consume the first foreground presentation. Persist the presentation claim
     /// separately so retries and a second transport cannot alert twice.
     enum RemotePresentation { case alert, replaceLocal, ignore }
-    func claimRemotePresentation(agentID: String?, deliveryID: String?) -> RemotePresentation {
+    func claimRemotePresentation(agentID: String?, deliveryID: String?,
+                                 carrier: SMSCarrierDelivery? = nil) -> RemotePresentation {
         guard let deliveryID, !deliveryID.isEmpty else { return .alert }
         let exact = key(agentID: agentID, deliveryID: deliveryID)
         let matching = entries.values.filter {
             $0.deliveryID == deliveryID
                 && (agentID?.isEmpty != false || $0.agentID == nil || $0.agentID == agentID)
         }
-        let decision: RemotePresentation = matching.contains { $0.remotePresentedAt != nil } ? .ignore
+        var decision: RemotePresentation = matching.contains { $0.remotePresentedAt != nil } ? .ignore
             : matching.contains { $0.localAt != nil } ? .replaceLocal : .alert
+        if decision == .alert, let previous = remember(carrier) {
+            // A second wire ID may improve the displayed SIM/number but must
+            // not trigger another banner, even if the first has been dismissed.
+            markPush(agentID: previous.key.agent, deliveryID: previous.deliveryID)
+            decision = .replaceLocal
+        }
         markPush(agentID: agentID, deliveryID: deliveryID)
         let entryKey = entries[exact] != nil ? exact : matching.first?.key ?? exact
         if var entry = entries[entryKey] {
@@ -1105,7 +1131,8 @@ final class SMSNotificationCoordinator {
         return decision
     }
 
-    func claimLocal(agentID: String?, deliveryID: String?) -> (key: String, identifier: String)? {
+    func claimLocal(agentID: String?, deliveryID: String?,
+                    carrier: SMSCarrierDelivery? = nil) -> (key: String, identifier: String)? {
         guard let deliveryID, !deliveryID.isEmpty else { return nil }
         let exact = key(agentID: agentID, deliveryID: deliveryID)
         if entries[exact]?.pushAt != nil || entries[exact]?.localAt != nil { return nil }
@@ -1116,6 +1143,7 @@ final class SMSNotificationCoordinator {
                 && (agentID?.isEmpty != false || entry.agentID == nil || entry.agentID == agentID)
                 && (entry.pushAt != nil || entry.localAt != nil)
         }) { return nil }
+        if remember(carrier) != nil { return nil }
         let identifier = identifier(for: exact)
         var entry = entries[exact] ?? Entry(key: exact, deliveryID: deliveryID,
                                            agentID: agentID, touchedAt: Date())
@@ -1200,8 +1228,10 @@ final class IncomingSMSNotifier {
     }
 
     private func post(message: SMSMessage, displayName: String) {
+        let carrier = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.deliveryID,
+            sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
         guard let claim = coordinator.claimLocal(
-            agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
+            agentID: message.sourceAgentID, deliveryID: message.deliveryID, carrier: carrier) else { return }
         notifiedMessageIDs.append(message.id)
         if notifiedMessageIDs.count > 64 { notifiedMessageIDs.removeFirst() }
         let content = UNMutableNotificationContent()

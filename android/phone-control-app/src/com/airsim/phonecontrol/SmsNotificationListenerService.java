@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class SmsNotificationListenerService extends NotificationListenerService {
     private static final String MIUI_MESSAGES = "com.android.mms";
+    private static final long NATIVE_GRACE_MS = 500;
     private static final ScheduledExecutorService FALLBACK = Executors.newSingleThreadScheduledExecutor();
     private static final SMSNotificationRecovery RECOVERY = new SMSNotificationRecovery();
 
@@ -57,28 +58,36 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
             BridgeLog.info("sms_notification_redacted inbox_recovery_scheduled");
             return;
         }
-        if (sender.isEmpty()) return;
         long postedAt = sbn.getPostTime() > 0 ? sbn.getPostTime() : System.currentTimeMillis();
         Context application = getApplicationContext();
         NotificationIdentity identity = messageIdentity(application, notification, body, postedAt);
+        String address = SMSNotificationFallback.notificationSender(sender, identity.address());
+        if (address.isEmpty()) return;
         String notificationKey = sbn.getKey();
-        String simSlot = notificationSIMSlot(application, extras);
-        FALLBACK.execute(() -> forward(application, sender, body, identity, notificationKey, simSlot));
+        String simSlot = LocalSubscriptions.incomingSMSSlot(extras);
+        // A title-only notification can be a carrier name, and often has no
+        // SIM. Give the PDU and authorised provider the first opportunity to
+        // supply the canonical event before any cloud alert leaves the phone.
+        FALLBACK.schedule(() -> {
+            if (!isEnabled(application)) return;
+            if (simSlot.isEmpty() || SMSNotificationFallback.phoneNumber(address).isEmpty()) {
+                SMSInboxScanner.scanAfterNotification(application);
+            }
+            forward(application, address, body, identity.timestamp(), postedAt, notificationKey, simSlot);
+        }, NATIVE_GRACE_MS, TimeUnit.MILLISECONDS);
     }
 
-    private static void forward(Context context, String sender, String body,
-                                NotificationIdentity identity, String key, String simSlot) {
+    private static void forward(Context context, String address, String body, long timestamp,
+                                long postedAt, String key, String simSlot) {
         try {
             if (!isEnabled(context)) return;
-            String address = identity.address().isEmpty() ? sender : identity.address();
             // Message timestamp + notification identity survives reposts. Do not suppress
             // every identical body for five minutes: it can be a second real SMS/SIM.
             String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context),
-                    "notification:" + key + "\0" + address + "\0" + simSlot, body, identity.timestamp());
+                    "notification:" + key + "\0" + address + "\0" + simSlot, body, timestamp);
             JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
-                    deliveryID, sender, body, Instant.ofEpochMilli(identity.timestamp()).toString(), simSlot))
-                    .put("sms_source", "notification").put("sms_received_at", identity.timestamp())
-                    .put("sms_address", address);
+                    deliveryID, address, body, Instant.ofEpochMilli(timestamp).toString(), simSlot))
+                    .put("sms_source", "notification").put("sms_received_at", postedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());
             BridgeLog.info("sms_notification_received");
         } catch (Exception error) {
@@ -95,7 +104,7 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
                 Notification.Style style = Notification.Builder.recoverBuilder(context, notification).getStyle();
                 if (style instanceof Notification.MessagingStyle messages && !messages.getMessages().isEmpty()) {
                     var latest = messages.getMessages().get(messages.getMessages().size() - 1);
-                    if (body.equals(text(latest.getText()))) {
+                    if (body.equals(SMSNotificationFallback.preview(text(latest.getText())))) {
                         String senderUri = latest.getSenderPerson() == null ? null : latest.getSenderPerson().getUri();
                         Uri uri = senderUri == null ? null : Uri.parse(senderUri);
                         String address = uri != null && "tel".equals(uri.getScheme()) ? text(uri.getSchemeSpecificPart()) : "";
@@ -105,16 +114,6 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
             } catch (RuntimeException ignored) { /* Preserve notification-only delivery. */ }
         }
         return new NotificationIdentity("", postedAt);
-    }
-
-    private static String notificationSIMSlot(Context context, Bundle extras) {
-        try {
-            int sub = extras.getInt("android.telephony.extra.SUBSCRIPTION_INDEX", -1);
-            if (sub < 0) sub = extras.getInt("subscription", -1);
-            if (sub < 0) return "";
-            int slot = android.telephony.SubscriptionManager.getSlotIndex(sub);
-            return slot >= 0 && slot < 8 ? "SIM " + (slot + 1) : "";
-        } catch (RuntimeException ignored) { return ""; }
     }
 
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {}

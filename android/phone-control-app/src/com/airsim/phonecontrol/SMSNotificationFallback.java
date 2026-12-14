@@ -2,6 +2,7 @@ package com.airsim.phonecontrol;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -11,6 +12,11 @@ final class SMSNotificationFallback {
     static final long RETAIN_MS = 24 * 60 * 60 * 1_000L;
     static final int MAX_RECENT = 512;
     private static final Pattern NUMBER = Pattern.compile("\\+?[0-9 ().-]+");
+
+    // MIUI decorates its notification preview with the unread total. This
+    // is never applied to a broadcast PDU or an inbox row.
+    private static final Pattern UNREAD_COUNT = Pattern.compile(
+            "^[\\[［]\\s*[1-9][0-9]{0,5}\\s*[条條]\\s*[\\]］]\\s*");
 
     record Receipt(String canonicalID, String nativeID, String notificationID,
                    String fingerprint, long receivedAt, long savedAt, String simSlot) {
@@ -30,18 +36,43 @@ final class SMSNotificationFallback {
         };
     }
 
+    // Some carrier/MIUI messages contain NUL padding after the text. Do not
+    // trim whitespace, punctuation or embedded characters from a real SMS.
+    static String unpad(String value) {
+        int end = value.length();
+        while (end > 0 && value.charAt(end - 1) == '\0') end--;
+        return value.substring(0, end);
+    }
+
+    static String preview(String text) {
+        return text == null ? "" : UNREAD_COUNT.matcher(text.trim()).replaceFirst("");
+    }
+
     static String notificationBody(String text, String expanded) {
-        String body = text == null ? "" : text.trim();
-        String big = expanded == null ? "" : expanded.trim();
+        String body = preview(text);
+        String big = preview(expanded);
         if (!big.isEmpty() && !isRedactedBody(big)
                 && (body.isEmpty() || isRedactedBody(body) || big.startsWith(body))) return big;
         return body;
     }
 
+    static String phoneNumber(String value) {
+        String text = value == null ? "" : value.trim();
+        if (!NUMBER.matcher(text).matches()) return "";
+        String digits = text.replaceAll("[ ().-]", "");
+        return digits.isEmpty() || digits.equals("+") ? "" : digits;
+    }
+
+    static String notificationSender(String title, String telAddress) {
+        String number = phoneNumber(telAddress);
+        return number.isEmpty() ? title : number;
+    }
+
     static String fingerprint(String sender, String body) throws Exception {
         String value = sender == null ? "" : sender.trim();
         if (value.isEmpty() || body == null || body.isBlank()) return "";
-        if (NUMBER.matcher(value).matches()) value = value.replaceAll("[ ().-]", "");
+        String number = phoneNumber(value);
+        if (!number.isEmpty()) value = number;
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(
                 (value + "\0" + body.trim()).getBytes(StandardCharsets.UTF_8));
         StringBuilder result = new StringBuilder();
@@ -54,14 +85,44 @@ final class SMSNotificationFallback {
     }
 
     static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
-                         long receivedAt, String simSlot) {
+                         long receivedAt, String simSlot) throws Exception {
+        return match(receipts, nativeSMS, fingerprint, receivedAt, simSlot, "", "");
+    }
+
+    // These are matching candidates only. A carrier's display name cannot by
+    // itself supply a reply address. Require a real native observation with
+    // identical content, compatible slot and a unique match within MATCH_MS.
+    private static List<String> carrierAliases(boolean nativeSMS, String sender) {
+        if (nativeSMS) return switch (phoneNumber(sender)) {
+            case "10000", "10001" -> List.of("中国电信");
+            case "10086" -> List.of("中国移动");
+            case "10010" -> List.of("中国联通");
+            default -> List.of();
+        };
+        return switch (sender) {
+            case "中国电信" -> List.of("10000", "10001");
+            case "中国移动" -> List.of("10086");
+            case "中国联通" -> List.of("10010");
+            default -> List.of();
+        };
+    }
+
+    static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
+                         long receivedAt, String simSlot, String sender, String content) throws Exception {
         if (fingerprint.isEmpty() || receivedAt <= 0) return null;
+        List<String> candidates = new ArrayList<>();
+        candidates.add(fingerprint);
+        for (String alias : carrierAliases(nativeSMS, sender.trim())) {
+            candidates.add(fingerprint(alias, content));
+        }
+        // Carrier preview times may be rounded to whole seconds.
+        long window = MATCH_MS + (candidates.size() > 1 ? 1_000 : 0);
         Receipt candidate = null;
         for (Receipt receipt : receipts) {
             if (nativeSMS ? !receipt.nativeID().isEmpty() : !receipt.notificationID().isEmpty()) continue;
-            if (!receipt.fingerprint().equals(fingerprint)
-                    || receipt.receivedAt() < receivedAt - MATCH_MS
-                    || receipt.receivedAt() > receivedAt + MATCH_MS) continue;
+            if (!candidates.contains(receipt.fingerprint())
+                    || receipt.receivedAt() < receivedAt - window
+                    || receipt.receivedAt() > receivedAt + window) continue;
             if (!simSlot.isEmpty() && !receipt.simSlot().isEmpty() && !simSlot.equals(receipt.simSlot())) continue;
             // Never guess which SIM/message owns a notification when more than one fits.
             if (candidate != null) return null;

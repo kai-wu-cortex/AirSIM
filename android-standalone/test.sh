@@ -110,7 +110,7 @@ if not code.isdecimal() or int(code) <= 0 or code != bridge.get(android + "versi
 if standalone.get(android + "versionName") != bridge.get(android + "versionName"):
     raise SystemExit("FAIL: Standalone and bridge APK version names must match")
 VERSION_CHECK
-assert_contains "$MANIFEST" 'android:versionName="0.9.10"' \
+assert_contains "$MANIFEST" 'android:versionName="0.9.11"' \
   'standalone version name does not match the current Android candidate'
 assert_contains "$MANIFEST" 'com.airsim.phonecontrol.STANDALONE_AGENT' \
   'standalone runtime flag is missing'

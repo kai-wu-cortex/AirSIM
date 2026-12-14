@@ -15,6 +15,9 @@ enum AppReleaseNotes {
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        "收到有效配对回执后，iPhone 会立即保存设备。设备暂时离线时，仍可在已配对设备中找到。",
+        "重新配对时更新原设备的连接凭据，减少旧连接干扰云端短信解密的情况。",
+        "合并同一条短信的多路提醒。能确认运营商原始号码时，回复使用短信号码，避免误用通知标题。",
         "新增帮助与支持、隐私政策和许可说明入口；按实际用途补齐各组件隐私清单。",
         "灵动岛切换设备后同步当前标记与所在页，紧凑态跟随当前设备；支持多设备动态布局、运营商标签和号码尾号隐私模式。",
         "通话中可收起通话页查看与回复短信，再返回同一通电话；补齐系统接听和系统发起通话的 AirSIM 本地记录。",
@@ -153,22 +156,22 @@ private struct NewFeaturePage: Identifiable {
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
         NewFeaturePage(
-            id: 25, kicker: "局域网通话",
-            title: "连接短暂中断，\n通话尝试恢复",
-            body: "VoWLAN 音频短暂中断时，AirSIM 会尝试重新连接原通话。请同时更新安卓端，以便两端核对通话状态。",
-            symbol: "phone.connection.fill", accent: .green, demo: .connectionModes
+            id: 28, kicker: "设备配对",
+            title: "配对完成，\n设备就能找到",
+            body: "配对成功后，设备会立即出现在已配对列表里。即使暂时离线，也能分别查看连接和短信加密状态。",
+            symbol: "checkmark.circle.fill", accent: .green, demo: .connectionModes
         ),
         NewFeaturePage(
-            id: 26, kicker: "来电与短信",
-            title: "减少重复提醒，\n改善短信读取",
-            body: "减少同一次来电或同一条短信的重复提醒。重新配对后，改善延迟到达的加密短信无法读取的问题。",
+            id: 29, kicker: "短信通知",
+            title: "同一条短信，\n减少重复提醒",
+            body: "合并通知预览和原始短信。收到运营商短信时，已核实的服务号码会用于回复，避免把通知标题当成收件人。",
             symbol: "message.fill", accent: .blue, demo: .smsReading
         ),
         NewFeaturePage(
-            id: 27, kicker: "安卓端下载",
-            title: "用安卓手机扫码，\n获取配套应用",
-            body: "在设置中打开安卓端下载页，扫码获取 Standalone。新版安卓端可查看当前和上一通电话的媒体握手、采集和收发情况。",
-            symbol: "qrcode.viewfinder", accent: .cyan, demo: .simPrivacy
+            id: 30, kicker: "重新配对",
+            title: "更换连接，\n同步更新凭据",
+            body: "重新配对同一台手机时，AirSIM 会更新连接凭据，减少旧连接影响加密短信接收的情况。建议同时更新安卓端。",
+            symbol: "lock.shield.fill", accent: .cyan, demo: .secureNotifications
         ),
         NewFeaturePage(
             id: 19, kicker: "设备切换与 SIM 展示",

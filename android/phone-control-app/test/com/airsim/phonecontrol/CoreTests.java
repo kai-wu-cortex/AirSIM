@@ -66,7 +66,7 @@ public final class CoreTests {
 		assertPCMBridgeRunningUsesPrivilegedProcessStatus();
 		assertPrivilegedBridgeStatusRefreshTracksProcessExit();
 		assertMuteResultDoesNotHideRunningPCMBridge();
-		assertVoWLANFailedRejectPreservesCallOwnership();
+		assertVoWLANCallSetupRoutes();
 		assertVoWLANClosedSocketStopsAcceptLoop();
 		assertVoWLANIOExceptionStopsAcceptLoop();
 		assertTrue(invokeIsStaleAudioBridge(
@@ -611,6 +611,12 @@ public final class CoreTests {
 			assertContains(expected.getMessage(), "package");
 		}
 		assertEquals("266 145", MainScreenPresentation.formatPairingCode("266145"));
+		assertEquals("本地模式 · 不使用云端短信\n配对时本机通话网关已监听",
+				MainScreenPresentation.pairingSummary(true, false, true));
+		assertEquals("云端短信加密密钥已保存\n配对时本机通话网关尚未就绪",
+				MainScreenPresentation.pairingSummary(false, true, false));
+		assertEquals("云端短信加密未启用\n配对时本机通话网关已监听",
+				MainScreenPresentation.pairingSummary(false, false, true));
 		assertEquals("等待 iPhone 发起首次配对",
 				MainScreenPresentation.voBLEAuthenticationStatus(false, false, ""));
 		assertEquals("请在两端核对安全码",
@@ -628,7 +634,7 @@ public final class CoreTests {
 		assertEquals("Linux Agent 状态接口返回 HTTP 200",
 				MainScreenPresentation.activitySummary(
 						"2026-09-25T10:11:12Z http_request_finished method=GET path=/api/android/status status=200"));
-		assertEquals("VoWLAN 配对完成",
+		assertEquals("本机已保存 VoWLAN 配对",
 				MainScreenPresentation.activitySummary("pairing_completed peer=iphone"));
 		assertEquals("Shizuku PCM 桥已连接",
 				MainScreenPresentation.activitySummary("shizuku_user_service_connected uid=2000"));
@@ -1549,17 +1555,12 @@ public final class CoreTests {
         assertTrue(!VoWLANNetworkPolicy.pcmBackendReady(false, false, false, false));
     }
 
-	private static void assertVoWLANFailedRejectPreservesCallOwnership() {
-		assertTrue(VoWLANControlPolicy.ownsCallAfterResponse(
-				"/api/calls/reject", 502, true));
-		assertTrue(VoWLANControlPolicy.ownsCallAfterResponse(
-				"/api/calls/hangup", 502, true));
-		assertTrue(!VoWLANControlPolicy.ownsCallAfterResponse(
-				"/api/calls/reject", 200, true));
-		assertTrue(VoWLANControlPolicy.ownsCallAfterResponse(
-				"/api/calls/answer", 200, false));
-		assertTrue(!VoWLANControlPolicy.ownsCallAfterResponse(
-				"/api/calls/answer", 502, false));
+	private static void assertVoWLANCallSetupRoutes() {
+		assertTrue(VoWLANControlPolicy.beginsCall("/api/calls/answer"));
+		assertTrue(VoWLANControlPolicy.beginsCall("/api/calls/dial"));
+		assertTrue(!VoWLANControlPolicy.beginsCall("/api/calls/reject"));
+		assertTrue(!VoWLANControlPolicy.beginsCall("/api/calls/hangup"));
+		assertTrue(!VoWLANControlPolicy.beginsCall("/api/calls/status"));
 	}
 
 	private static void assertVoWLANClosedSocketStopsAcceptLoop() throws Exception {

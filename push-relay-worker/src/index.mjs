@@ -15,6 +15,7 @@ import { RoutingError, parseAgentID, agentSocketKey, matchesTarget, resolveTarge
 import {
   authenticateAndReadAgentHeartbeats,
   authenticateAndWriteAgentHeartbeat,
+  claimSMSDelivery,
   deleteRelayState,
   readAgentHeartbeat,
   readAgentHeartbeats,
@@ -1487,12 +1488,6 @@ async function receiveSMS(request, env) {
     return jsonResponse(400, { error: "encrypted SMS too large" });
   }
 
-  const dedupeKey = `dedupe:sms:${authenticated.device.device_id}:${stringValue(message.agent_id)}:${message.delivery_id}`;
-  if (await bestEffortReadRelayState(env, dedupeKey)) {
-    return jsonResponse(202, { duplicate: true });
-  }
-  await bestEffortWriteRelayState(env, dedupeKey, "1", 7 * 24 * 60 * 60);
-
   const payload = encryptedPayload || fittedSMSPayload(message.content, (content, truncated) => ({
     aps: {
       alert: { title: sender, subtitle: simSlot ? `接收于 ${simSlot}` : "SIM 未知", body: content },
@@ -1511,22 +1506,25 @@ async function receiveSMS(request, env) {
     code: stringValue(message.code),
     timestamp: deliveryTimestamp,
   }));
+  const dedupeKey = `dedupe:sms:${authenticated.device.device_id}:${stringValue(message.agent_id)}:${message.delivery_id}`;
+  const delivery = await claimSMSDelivery(env, dedupeKey);
+  if (delivery.status === "sent") return jsonResponse(202, { duplicate: true });
+  // The original may still fail. Let Android retry instead of acknowledging it early.
+  if (delivery.status !== "claimed") {
+    return jsonResponse(503, { error: delivery.status === "pending"
+      ? "SMS delivery in progress" : "SMS delivery status unavailable" });
+  }
   try {
     await sendAPNs(env, authenticated.device, authenticated.device.alert_token, {
       topic: authenticated.device.bundle_id,
       pushType: "alert",
       priority: "10",
       expiration: Math.floor(now / 1000) + 24 * 60 * 60,
-      collapseID: `${stringValue(message.agent_id)}:${message.delivery_id}`.slice(0, 64),
+      collapseID: `${stringValue(message.agent_id)}:${message.delivery_id}`,
       payload,
     });
-    await recordDashboardEvent(env, {
-      type: "sms", device_id: authenticated.device.device_id, status: "delivered",
-      channel: "alert", environment: authenticated.device.environment,
-    });
-    return jsonResponse(202, { pushed: true });
   } catch (error) {
-    await bestEffortDeleteRelayState(env, dedupeKey);
+    await delivery.finish(false);
     await recordDashboardEvent(env, {
       type: "sms", device_id: authenticated.device.device_id, status: "failed",
       channel: "alert", environment: authenticated.device.environment,
@@ -1534,6 +1532,12 @@ async function receiveSMS(request, env) {
     console.error("APNs SMS delivery failed", safeError(error));
     return jsonResponse(502, { error: "APNs delivery failed" });
   }
+  await delivery.finish(true);
+  await recordDashboardEvent(env, {
+    type: "sms", device_id: authenticated.device.device_id, status: "delivered",
+    channel: "alert", environment: authenticated.device.environment,
+  });
+  return jsonResponse(202, { pushed: true });
 }
 
 async function receiveAgentHeartbeat(request, env) {

@@ -45,20 +45,41 @@ public final class VoWLANGatewayService extends Service {
     private boolean networkWakeRequested;
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback networkCallback;
-    private VoWLANControlGateway control;
-    private VoWLANPCMRelay pcm;
-    private record ExtraGateway(VoWLANControlGateway control, VoWLANPCMRelay pcm) {}
-    private final Map<String, ExtraGateway> extraGateways = new HashMap<>();
     static final DirectGatewayRoutes DIRECT_ROUTES = new DirectGatewayRoutes();
+    private final VoWLANGatewaySet gateways = new VoWLANGatewaySet(DIRECT_ROUTES);
+    private volatile VoWLANGatewaySet.Announcement published;
+    private volatile boolean reloadRequested;
+    private record ListenerPair(VoWLANControlGateway control, VoWLANPCMRelay pcm)
+            implements VoWLANGatewaySet.Gateway {
+        public int controlPort() { return control.localPort(); }
+        public int pcmPort() { return pcm.localPort(); }
+        public boolean ownsCall() { return control.ownsCall() || pcm.hasActiveSession(); }
+        public void close() {
+            try { control.close(); } catch (Exception ignored) {}
+            try { pcm.close(); } catch (Exception ignored) {}
+        }
+    }
     private volatile NsdManager.RegistrationListener advertisement;
     private final VoWLANAdvertisementEpoch advertisementEpoch = new VoWLANAdvertisementEpoch();
     private volatile long advertisementRetryAt;
-    private String activeHotspot = "";
     private String lastDiagnosticState = "";
     private static volatile String currentDiagnosticState = "尚未检查";
 
     static String currentDiagnosticState() {
         return currentDiagnosticState;
+    }
+
+    static boolean busyForPairing() {
+        VoWLANGatewayService service = instance;
+        return !CallRepository.firstId().isEmpty() || RemoteAudioSessionRegistry.active()
+                || (service != null && service.hasVoWLANCall());
+    }
+
+    static String localListeners() {
+        VoWLANGatewayService service = instance;
+        VoWLANGatewaySet.Announcement live = service == null ? null : service.published;
+        if (live == null || live.primary() == null) return "";
+        return live.primary().host() + (live.lan() == null ? "" : " / " + live.lan().host());
     }
 
     public static void start(Context context) {
@@ -98,7 +119,8 @@ public final class VoWLANGatewayService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_RELOAD_SETTINGS.equals(intent.getAction())) {
             NetworkSettings.apply(this);
-            if ((control != null && control.ownsCall()) || (pcm != null && pcm.hasActiveSession())) {
+            reloadRequested = true;
+            if (hasVoWLANCall()) {
                 BridgeLog.info("vowlan_settings_deferred_midcall");
             } else {
                 BridgeLog.info("vowlan_settings_reloading control_port=" + NetworkSettings.controlPort(this)
@@ -121,15 +143,16 @@ public final class VoWLANGatewayService extends Service {
                     invalidateAdvertisementForNetworkChange();
                     BridgeLog.watchdog("vowlan_network_recovery action=republish_discovery sockets=preserved");
                 }
-                Inet4Address hotspot = findAddress(true);
-                List<Inet4Address> extraAddresses = additionalAddresses();
-                Inet4Address avf = RuntimeMode.isStandalone(this)
-                        ? (Inet4Address) InetAddress.getByName("127.0.0.1") : findAddress(false);
-                if (!activeHotspot.isEmpty() && (hotspot == null || !hotspot.getHostAddress().equals(activeHotspot))
-                        && ((control != null && control.ownsCall()) || (pcm != null && pcm.hasActiveSession()))) {
-                    BridgeLog.info("hotspot_lost_no_midcall_handover action=end_current_call");
-                    DirectCallOwnership.disconnectHost(activeHotspot);
+                NetworkSnapshot network;
+                try {
+                    network = scanNetworks(RuntimeMode.isStandalone(this));
+                } catch (java.net.SocketException error) {
+                    // A failed enumeration isn't evidence that every interface disappeared.
+                    BridgeLog.error("vowlan_interface_scan_failed", error);
+                    waitForNetworkCycle(2_000);
+                    continue;
                 }
+                Inet4Address avf = network.avf();
                 boolean paired = VoWLANPairingStore.configured(this);
                 RoleManager roleManager = getSystemService(RoleManager.class);
                 boolean dialerRoleHeld = roleManager != null
@@ -138,9 +161,7 @@ public final class VoWLANGatewayService extends Service {
                 boolean agentReady = false;
                 boolean pcmReady = false;
                 if (avf != null && paired && AppConfig.configured(this)) {
-                    boolean sameRunningGateway = (control != null && control.localPort() > 0
-                            && pcm != null && pcm.localPort() > 0) || !extraGateways.isEmpty();
-                    if (sameRunningGateway) {
+                    if (hasListeners()) {
                         // 不用空 TCP 探针打扰正在使用的单会话 PCM bridge。已启动的 relay
                         // 会在真实客户端连接时完成内部握手并报告精确错误。
                         agentReady = true;
@@ -159,27 +180,23 @@ public final class VoWLANGatewayService extends Service {
                                 !standalone && portOpen(avf, 7580));
                     }
                 }
-                diagnosticState(hotspot, avf, paired, agentReady, pcmReady, dialerRoleHeld);
                 if (VoWLANNetworkPolicy.shouldAdvertise(
-                        hotspot != null || !extraAddresses.isEmpty(), paired, agentReady, pcmReady, dialerRoleHeld)) {
-                    // A Wi-Fi gateway and a userspace-VPN loopback gateway coexist.
-                    // Never close the active VPN call because Wi-Fi disappeared.
-                    // Start overlay/loopback listeners first so the Bonjour record can
-                    // include the Tailscale endpoint in the same advertisement.
-                    syncAdditionalGateways(extraAddresses, avf);
-                    if (hotspot != null) ensureStarted(hotspot, avf);
-                    else stopPrimaryGateway();
-                    update(hotspot != null ? "VoWLAN 就绪 · " + hotspot.getHostAddress()
-                            : "手动直连网关就绪 · 可通过 Tailscale 连接");
+                        !network.addresses().isEmpty(), paired, agentReady, pcmReady, dialerRoleHeld)) {
+                    syncGateways(network.addresses(), avf);
+                    String local = localListeners();
+                    update(!local.isEmpty() ? "VoWLAN 就绪 · " + local
+                            : network.hasLocal() ? "局域网监听暂不可用，正在重试"
+                            : hasListeners() ? "手动直连网关就绪 · 可通过 Tailscale 连接" : "VoWLAN 正在恢复");
                 } else if (paired && agentReady && dialerRoleHeld && hasVoWLANCall()) {
                     update("通话控制保持连接 · PCM 音频桥待恢复");
                 } else {
                     stopGateways();
                     update(!dialerRoleHeld ? "请将 AirSIM 设为默认电话应用"
                             : !paired ? "VoWLAN 未配对"
-                            : hotspot == null ? "正在等待同网 Wi-Fi 或三星热点"
+                            : !network.hasLocal() ? "正在等待同网 Wi-Fi 或热点"
                             : !agentReady ? RuntimeMode.agentLabel(this) + " 尚未就绪" : "PCM 音频桥尚未就绪");
                 }
+                diagnosticState(avf, paired, agentReady, pcmReady, dialerRoleHeld);
                 waitForNetworkCycle(networkRecovery.nextDelay(android.os.SystemClock.elapsedRealtime(), 5_000));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -253,69 +270,55 @@ public final class VoWLANGatewayService extends Service {
         }
     }
 
-    private synchronized void ensureStarted(Inet4Address hotspot, Inet4Address avf) throws Exception {
-        if (!running) return;
-        String host = hotspot.getHostAddress();
-        if (host.equals(activeHotspot) && control != null && control.localPort() > 0
-                && pcm != null && pcm.localPort() > 0) { retryAdvertisement(); return; }
-        stopPrimaryGateway();
-        VoWLANControlGateway nextControl = new VoWLANControlGateway(this);
-        VoWLANPCMRelay nextPCM = new VoWLANPCMRelay(this);
-        nextControl.start(hotspot, NetworkSettings.controlPort(this));
+    private ListenerPair startListeners(Inet4Address address, Inet4Address avf) throws Exception {
+        ListenerPair pair = new ListenerPair(new VoWLANControlGateway(this), new VoWLANPCMRelay(this));
         try {
-            nextPCM.start(hotspot, NetworkSettings.pcmPort(this), new InetSocketAddress(avf, 7580));
+            pair.control().start(address, NetworkSettings.controlPort(this));
+            pair.pcm().start(address, NetworkSettings.pcmPort(this), new InetSocketAddress(avf, 7580));
         } catch (Exception error) {
-            nextControl.close();
+            pair.close();
             throw error;
         }
-        control = nextControl;
-        pcm = nextPCM;
-        activeHotspot = host;
-        DIRECT_ROUTES.put(host, control.localPort(), pcm.localPort());
-        if (control.localPort() != NetworkSettings.controlPort(this)
-                || pcm.localPort() != NetworkSettings.pcmPort(this)) {
-            BridgeLog.info("vowlan_preferred_port_occupied control_port=" + control.localPort()
-                    + " pcm_port=" + pcm.localPort());
+        if (pair.controlPort() != NetworkSettings.controlPort(this) || pair.pcmPort() != NetworkSettings.pcmPort(this)) {
+            BridgeLog.info("vowlan_preferred_port_occupied control_port=" + pair.controlPort()
+                    + " pcm_port=" + pair.pcmPort());
         }
-        retryAdvertisement();
-        BridgeLog.info("vowlan_ready hotspot=" + host + " control_port=" + control.localPort()
-                + " pcm_port=" + pcm.localPort());
+        BridgeLog.info("vowlan_ready host=" + address.getHostAddress() + " control_port=" + pair.controlPort()
+                + " pcm_port=" + pair.pcmPort());
+        return pair;
     }
 
-    private void advertise() {
+    private synchronized void syncGateways(List<VoWLANGatewaySet.Address> addresses, Inet4Address avf) {
+        if (!running) return;
+        if (reloadRequested && !gateways.hasCall()) {
+            reloadRequested = false;
+            stopGateways();
+        }
+        VoWLANGatewaySet.Announcement next = gateways.reconcile(addresses, ip -> startListeners(ip, avf),
+                DirectCallOwnership::disconnectHost,
+                (host, error) -> BridgeLog.error("vowlan_listener_failed host=" + host, error));
+        if (!next.equals(published)) {
+            invalidateAdvertisementForNetworkChange();
+            published = next;
+        }
+        if (next.primary() != null) retryAdvertisement(next);
+    }
+
+    private void advertise(VoWLANGatewaySet.Announcement live) {
         long epoch = advertisementEpoch.begin();
         NsdServiceInfo info = new NsdServiceInfo();
         String agentID = AndroidAgentIdentity.agentID(this);
         String kind = RuntimeMode.isStandalone(this) ? "standalone" : "avf";
         info.setServiceName("AirSIM-" + kind + "-" + agentID.substring(Math.max(0, agentID.length() - 8)));
         info.setServiceType("_airsim-vowlan._tcp.");
-        info.setPort(control.localPort());
+        info.setPort(live.primary().controlPort());
         info.setAttribute("v", "1");
         info.setAttribute("agent_id", agentID);
         info.setAttribute("agent_kind", kind);
         info.setAttribute("device_name", AndroidAgentIdentity.deviceName());
         info.setAttribute("manufacturer", android.os.Build.MANUFACTURER);
         info.setAttribute("model", android.os.Build.MODEL);
-        info.setAttribute("host", activeHotspot);
-        info.setAttribute("control_port", Integer.toString(control.localPort()));
-        info.setAttribute("pcm_port", Integer.toString(pcm.localPort()));
-        String altHost = null;
-        int altControl = -1;
-        int altPcm = -1;
-        synchronized (this) {
-            for (Map.Entry<String, ExtraGateway> entry : extraGateways.entrySet()) {
-                if (!VoWLANNetworkPolicy.isOverlayIPv4(entry.getKey())) continue;
-                altHost = entry.getKey();
-                altControl = entry.getValue().control().localPort();
-                altPcm = entry.getValue().pcm().localPort();
-                break;
-            }
-        }
-        if (altHost != null && altControl > 0 && altPcm > 0) {
-            info.setAttribute("alt_host", altHost);
-            info.setAttribute("alt_control_port", Integer.toString(altControl));
-            info.setAttribute("alt_pcm_port", Integer.toString(altPcm));
-        }
+        live.writeTo((key, value) -> info.setAttribute(key, value));
         info.setAttribute("caps", "control,pcm");
         advertisement = new NsdManager.RegistrationListener() {
             @Override public void onServiceRegistered(NsdServiceInfo ignored) {
@@ -331,7 +334,7 @@ public final class VoWLANGatewayService extends Service {
         getSystemService(NsdManager.class).registerService(info, NsdManager.PROTOCOL_DNS_SD, advertisement);
     }
 
-    private void retryAdvertisement() {
+    private void retryAdvertisement(VoWLANGatewaySet.Announcement live) {
         long now = android.os.SystemClock.elapsedRealtime();
         if (advertisementEpoch.isReady() || now < advertisementRetryAt) return;
         advertisementRetryAt = now + 15_000;
@@ -341,93 +344,55 @@ public final class VoWLANGatewayService extends Service {
             try { manager.unregisterService(advertisement); } catch (RuntimeException ignored) {}
         }
         advertisement = null;
-        try { advertise(); }
+        try { advertise(live); }
         catch (RuntimeException error) { BridgeLog.error("vowlan_advertisement_failed_manual_available", error); }
     }
 
-    private synchronized void stopPrimaryGateway() {
-        advertisementEpoch.invalidate();
-        if (advertisement != null) {
-            try { getSystemService(NsdManager.class).unregisterService(advertisement); }
-            catch (IllegalArgumentException ignored) {}
-            advertisement = null;
-        }
-        try { if (control != null) control.close(); } catch (Exception ignored) {}
-        try { if (pcm != null) pcm.close(); } catch (Exception ignored) {}
-        control = null;
-        pcm = null;
-        advertisementRetryAt = 0;
-        DIRECT_ROUTES.remove(activeHotspot);
-        activeHotspot = "";
-    }
-
-    private synchronized void syncAdditionalGateways(List<Inet4Address> addresses, Inet4Address avf) throws Exception {
-        if (!running) return;
-        List<String> wanted = new ArrayList<>();
-        for (Inet4Address address : addresses) wanted.add(address.getHostAddress());
-        for (String host : new ArrayList<>(extraGateways.keySet())) {
-            if (wanted.contains(host)) continue;
-            ExtraGateway removed = extraGateways.remove(host);
-            DirectCallOwnership.disconnectHost(host);
-            DIRECT_ROUTES.remove(host);
-            try { removed.control().close(); } catch (Exception ignored) {}
-            try { removed.pcm().close(); } catch (Exception ignored) {}
-        }
-        for (Inet4Address address : addresses) {
-            String host = address.getHostAddress();
-            if (extraGateways.containsKey(host)) continue;
-            VoWLANControlGateway nextControl = new VoWLANControlGateway(this);
-            VoWLANPCMRelay nextPCM = new VoWLANPCMRelay(this);
-            try {
-                nextControl.start(address, NetworkSettings.controlPort(this));
-                nextPCM.start(address, NetworkSettings.pcmPort(this),
-                        new InetSocketAddress(avf, 7580));
-            } catch (Exception error) {
-                try { nextControl.close(); } catch (Exception ignored) {}
-                try { nextPCM.close(); } catch (Exception ignored) {}
-                throw error;
-            }
-            extraGateways.put(host, new ExtraGateway(nextControl, nextPCM));
-            DIRECT_ROUTES.put(host, nextControl.localPort(), nextPCM.localPort());
-        }
-    }
-
     private synchronized void stopGateways() {
-        stopPrimaryGateway();
-        for (String host : new ArrayList<>(extraGateways.keySet())) {
-            ExtraGateway removed = extraGateways.remove(host);
-            DIRECT_ROUTES.remove(host);
-            try { removed.control().close(); } catch (Exception ignored) {}
-            try { removed.pcm().close(); } catch (Exception ignored) {}
+        if (published != null) invalidateAdvertisementForNetworkChange();
+        published = null;
+        gateways.stop();
+    }
+
+    private synchronized boolean hasVoWLANCall() { return gateways.hasCall(); }
+    private synchronized boolean hasListeners() { return gateways.hasListeners(); }
+
+    private record NetworkSnapshot(List<VoWLANGatewaySet.Address> addresses, Inet4Address avf) {
+        boolean hasLocal() {
+            return addresses.stream().anyMatch(a -> switch (a.kind()) {
+                case HOTSPOT, WIFI, LAN -> true;
+                case LOOPBACK, OVERLAY -> false;
+            });
         }
     }
 
-    private synchronized boolean hasVoWLANCall() {
-        return (control != null && control.ownsCall()) || (pcm != null && pcm.hasActiveSession())
-                || extraGateways.values().stream().anyMatch(g -> g.control().ownsCall() || g.pcm().hasActiveSession());
-    }
-
-    private static List<Inet4Address> additionalAddresses() throws Exception {
-        List<Inet4Address> addresses = new ArrayList<>();
-        // Required for Tailscale's userspace TCP proxy; not a wildcard listener.
-        addresses.add((Inet4Address) InetAddress.getByName("127.0.0.1"));
+    private static NetworkSnapshot scanNetworks(boolean standalone) throws java.io.IOException {
+        List<VoWLANGatewaySet.Address> addresses = new ArrayList<>();
+        // Required for the Tailscale userspace TCP proxy. Never advertise this endpoint.
+        Inet4Address loopback = (Inet4Address) InetAddress.getByName("127.0.0.1");
+        addresses.add(new VoWLANGatewaySet.Address(loopback, VoWLANGatewaySet.Kind.LOOPBACK));
+        Inet4Address avf = standalone ? loopback : null;
         Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
         while (interfaces.hasMoreElements()) {
             NetworkInterface item = interfaces.nextElement();
-            if (!item.isUp()) continue;
+            if (!item.isUp() || item.isLoopback()) continue;
             Enumeration<InetAddress> values = item.getInetAddresses();
             while (values.hasMoreElements()) {
-                InetAddress value = values.nextElement();
-                if (value instanceof Inet4Address ipv4
-                        && VoWLANNetworkPolicy.isOverlayInterface(item.getName(), ipv4.getHostAddress())) addresses.add(ipv4);
+                if (!(values.nextElement() instanceof Inet4Address ip)) continue;
+                if (!standalone && "avf_tap_fixed".equals(item.getName())) avf = ip;
+                VoWLANGatewaySet.Address address = VoWLANGatewaySet.Address.local(item.getName(), ip);
+                if (address != null) addresses.add(address);
             }
         }
-        return addresses;
+        return new NetworkSnapshot(addresses, avf);
     }
 
-    private void diagnosticState(Inet4Address hotspot, Inet4Address avf, boolean paired,
-                                 boolean agentReady, boolean pcmReady, boolean dialerRoleHeld) {
-        String value = "hotspot=" + address(hotspot) + " avf=" + address(avf) + " paired=" + paired
+    private void diagnosticState(Inet4Address avf, boolean paired, boolean agentReady,
+                                 boolean pcmReady, boolean dialerRoleHeld) {
+        VoWLANGatewaySet.Announcement live = published;
+        String value = "hotspot=" + (live == null || live.primary() == null ? "missing" : live.primary().host())
+                + " lan=" + (live == null || live.lan() == null ? "missing" : live.lan().host())
+                + " avf=" + address(avf) + " paired=" + paired
                 + " agent_ready=" + agentReady + " pcm_ready=" + pcmReady
                 + " dialer_role=" + dialerRoleHeld;
         currentDiagnosticState = value;
@@ -439,27 +404,6 @@ public final class VoWLANGatewayService extends Service {
 
     private static String address(InetAddress address) {
         return address == null ? "missing" : address.getHostAddress();
-    }
-
-    private static Inet4Address findAddress(boolean hotspot) throws Exception {
-        Inet4Address wifiFallback = null;
-        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-        while (interfaces.hasMoreElements()) {
-            NetworkInterface item = interfaces.nextElement();
-            if (!item.isUp() || item.isLoopback()) continue;
-            Enumeration<InetAddress> addresses = item.getInetAddresses();
-            while (addresses.hasMoreElements()) {
-                InetAddress address = addresses.nextElement();
-                if (!(address instanceof Inet4Address value)) continue;
-                if (hotspot && VoWLANNetworkPolicy.isHotspotInterface(item.getName(), value.getHostAddress())) return value;
-                if (hotspot && wifiFallback == null
-                        && VoWLANNetworkPolicy.isVoWLANInterface(item.getName(), value.getHostAddress())) {
-                    wifiFallback = value;
-                }
-                if (!hotspot && "avf_tap_fixed".equals(item.getName())) return value;
-            }
-        }
-        return hotspot ? wifiFallback : null;
     }
 
     private static boolean portOpen(InetAddress address, int port) {

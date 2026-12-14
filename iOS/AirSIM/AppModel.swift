@@ -1735,40 +1735,73 @@ final class AppModel: ObservableObject {
 
     private var boundAgentID: String? { AndroidAgentBindingPreference.selected() }
 
+    func completeLocalPairing(_ result: SamsungPairingClient.PairedDeviceResult,
+                              registration: AgentPushRegistration) async throws {
+        // Stage both changes under the same generation so stale health replies cannot rotate SMS keys.
+        let pendingKey = E2EPairingKeyChange.after(
+            localOnly: registration.localMode, sentKey: result.e2eKey, deviceID: registration.deviceID)
+        try await completeLocalPairing(agentID: result.agentID, registration: registration,
+            endpoint: result.route?.endpoint, clockOffset: result.clockOffset, e2e: pendingKey,
+            registrationConfirmed: result.registrationConfirmed, deviceNameHint: result.deviceNameHint)
+    }
+
+    /// A verified registration proves ownership even without a reachable
+    /// gateway. Legacy claims still need signed health before becoming visible.
     func completeLocalPairing(agentID: String, registration: AgentPushRegistration,
                               endpoint: VoWLANEndpoint? = nil,
                               clockOffset: TimeInterval = 0,
-                              e2e: E2EPairingKeyChange? = nil) async throws {
-        guard let encoded = registration.vowlanSecret else { throw VoWLANAuthError.invalidSecret }
+                              e2e: E2EPairingKeyChange? = nil,
+                              registrationConfirmed: Bool = false,
+                              deviceNameHint: String? = nil) async throws {
+        guard !agentID.isEmpty, let encoded = registration.vowlanSecret else {
+            throw VoWLANAuthError.invalidSecret
+        }
         let credential = try VoWLANCredential(encodedSecret: encoded, clockOffset: clockOffset)
+        let proven = registrationConfirmed || endpoint != nil
+        let previous = VoWLANPairingRecordStore.records().first { $0.agentID == agentID }
+        let recorded = PairedAndroidDeviceStore.records().first { $0.id == agentID }
+        // Only an explicit pairing operation, never Bonjour, can undo "Forget".
+        PairedAndroidDeviceStore.allowPairing(agentID)
         if let endpoint { VoWLANPairingRecordStore.allowEndpoint(agentID: agentID, endpoint: endpoint) }
         localDevices.stagePairing(agentID: agentID, credential: credential, e2e: e2e)
-        if let endpoint, endpoint.usesTLS {
-            // The claim authenticates the device/key and its internal ports,
-            // not the user's external TLS mapping. Keep the key for retry, but
-            // configureRemoteDirect must verify the mapping before using it.
-            try await localDevices.persistPairing(agentID: agentID, credential: credential,
-                endpoint: endpoint, deviceName: nil)
-            // Keep a selectable retry entry even when the public control gateway
-            // is misconfigured; a saved identity does not claim online status.
-            if !PairedAndroidDeviceStore.records().contains(where: { $0.id == agentID }) {
-                PairedAndroidDeviceStore.remember(.init(id: agentID, deviceName: "Android 手机", agentKind: nil))
+        if proven {
+            let hint = deviceNameHint.flatMap { $0.isEmpty ? nil : $0 }
+            let oldName = recorded?.deviceName ?? previous?.deviceName
+            let name = oldName.flatMap { $0.hasPrefix("Android 手机") || $0.isEmpty ? nil : $0 } ?? hint ?? oldName
+                ?? "Android 手机 · \(agentID.suffix(6))"
+            // A suspended refresh may contain the previous address and secret.
+            localDirectoryRefresh?.cancel()
+            if !callLifecycleSnapshot.state.representsCall, let previous {
+                func usesOldCredential(_ api: AirSIMAPI?) -> Bool {
+                    guard case let .vowlan(_, saved) = api?.route else { return false }
+                    return VoWLANPairingRecordStore.pairingID(for: saved, agentID: agentID) == previous.id
+                }
+                if usesOldCredential(lastSuccessfulLocalAPI) { lastSuccessfulLocalAPI = nil }
+                if usesOldCredential(currentLocalAPI) { currentLocalAPI = nil }
+                if usesOldCredential(observedCallLocalAPI?.service) { observedCallLocalAPI = nil }
             }
+            // Propagate persistence failures. Neither a missing listener nor a
+            // later TLS/health failure should discard an authenticated identity.
+            try await localDevices.persistPairing(agentID: agentID, credential: credential,
+                endpoint: endpoint, deviceName: name)
+            PairedAndroidDeviceStore.remember(.init(id: agentID, deviceName: name, agentKind: recorded?.agentKind))
             pairedDeviceRecords = PairedAndroidDeviceStore.records()
-            return
+            guard pairedDeviceRecords.contains(where: { $0.id == agentID }) else {
+                throw VoWLANControllerError.notPaired
+            }
         }
-        if let endpoint {
-            // The claim's route proof already authenticated this endpoint and
-            // secret. Save it before the optional health probe so a slow
-            // Tailscale/VPN round trip does not throw away a valid pairing.
-            try? await localDevices.persistPairing(
-                agentID: agentID, credential: credential, endpoint: endpoint,
-                deviceName: nil)
-            try? await localDevices.verifyPairing(
-                agentID: agentID, endpoint: endpoint, credential: credential)
-        }
+
         await vowlan.refreshAfterPairing()
-        await refreshLocalDeviceDirectory()
+        if hasStarted, proven, !callLifecycleSnapshot.state.representsCall { restartPolling() }
+        guard ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected()).startsVoWLAN,
+              !callLifecycleSnapshot.state.representsCall else { return }
+        if let endpoint {
+            // An external mapping must go through configureRemoteDirect first.
+            guard !endpoint.usesTLS else { return }
+            try? await localDevices.verify(agentID: agentID, endpoint: endpoint)
+        } else if !proven {
+            await refreshLocalDeviceDirectory()
+        }
     }
 
     private var localDirectoryRefreshRevision: UInt64 = 0
@@ -1810,21 +1843,9 @@ final class AppModel: ObservableObject {
             agentKind: identity.agentKind ?? recorded?.agentKind))
     }
 
-    private var boundVoWLANAgent: VoWLANDiscoveredAgent? {
-        guard let boundAgentID else {
-            return vowlan.availability.endpoint.flatMap { endpoint in
-                vowlan.discoveredAgents.first(where: { $0.endpoint == endpoint })
-            }
-        }
-        return vowlan.discoveredAgents.first(where: { $0.id == boundAgentID })
-    }
-
     private func permitsVoWLANEndpoint(_ endpoint: VoWLANEndpoint?) -> Bool {
-        guard let endpoint else { return false }
-        if let agent = vowlan.discoveredAgents.first(where: { $0.endpoint == endpoint }),
-           !PairedAndroidDeviceStore.permits(agent.id) { return false }
-        guard boundAgentID != nil else { return true }
-        return boundVoWLANAgent?.endpoint == endpoint
+        guard let endpoint, let id = vowlan.resolvedAgentID(for: endpoint) else { return false }
+        return boundAgentID == nil || boundAgentID == id
     }
 
     private var boundBluetoothReady: Bool {
@@ -3291,8 +3312,9 @@ final class AppModel: ObservableObject {
     }
 
     private func credentialForVoWLANEndpoint(_ endpoint: VoWLANEndpoint) -> VoWLANCredential? {
-        if let id = vowlan.discoveredAgents.first(where: { $0.endpoint == endpoint })?.id,
-           let credential = VoWLANCredentialStore.load(agentID: id) { return credential }
+        guard let id = vowlan.resolvedAgentID(for: endpoint) else { return nil }
+        if let credential = VoWLANCredentialStore.load(agentID: id) { return credential }
+        guard vowlan.allowsLegacyCredential(for: endpoint, agentID: id) else { return nil }
         return VoWLANCredentialStore.load()
     }
 
@@ -4117,7 +4139,7 @@ final class AppModel: ObservableObject {
         let timestamp = formatter.date(from: sms.timestamp)
             ?? ISO8601DateFormatter().date(from: sms.timestamp)
             ?? Date()
-        var message = SMSMessage(
+        let received = SMSMessage(
             sender: sms.sender.isEmpty ? "未知号码" : sms.sender,
             content: sms.content,
             code: nil,
@@ -4127,13 +4149,12 @@ final class AppModel: ObservableObject {
             sourceAgentID: agentID,
             simSlot: sms.simSlot.isEmpty ? nil : sms.simSlot
         )
-        if let agentID, !agentID.isEmpty { message.sourceAgentID = agentID }
         let saved = PairedAndroidDeviceStore.withSMSIdentitySnapshot(
             localAgentIDs: localDevices.agentIDs, defaults: pairedDeviceDefaults
-        ) { current in historyStore.ingestMessages([message], legacySourceAgentID: current.uniqueAgentID) }
+        ) { current in historyStore.ingestMessages([received], legacySourceAgentID: current.uniqueAgentID) }
         guard let saved else { return }
         messages = normalizedMessages(saved.messages)
-        guard !saved.newMessages.isEmpty else { return }
+        guard let message = saved.newMessages.first else { return }
         SMSVerificationCodeClipboard.handle([message])
         incomingSMSNotifier.notify(
             message: message,
@@ -4217,6 +4238,13 @@ final class AppModel: ObservableObject {
 
     func clearLocalMessages() {
         deleteMessages(ids: Set(messages.map(\.id)))
+    }
+
+    func correctedSMSSender(for previous: SMSMessage) -> String? {
+        guard let current = historyStore.messageForNotification(id: previous.id),
+              SMSCarrierDelivery.isPreview(previous.sender, of: current.sender),
+              messages.contains(where: { $0.id == current.id && $0.sender == current.sender }) else { return nil }
+        return current.sender
     }
 
     func deleteMessages(ids: Set<String>) {

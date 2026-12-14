@@ -502,6 +502,14 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
 
     var isOutgoing: Bool { direction == .outgoing }
 
+    /// Carrier PDUs can contain trailing NUL padding. Legacy IDs depend on
+    /// the original body, so only clean the presentation of stable deliveries.
+    var withoutSMSPadding: Self {
+        guard !isOutgoing, deliveryID?.isEmpty == false, content.last == "\0" else { return self }
+        return Self(sender: sender, content: SMSCarrierDelivery.unpadded(content), code: code, timestamp: timestamp,
+                    deliveryID: deliveryID, direction: direction, sourceAgentID: sourceAgentID, simSlot: simSlot)
+    }
+
     var simDeliveryLabel: String {
         let line = E2ESMSPush.simSlot(simSlot) ?? "SIM 未知"
         return "\(isOutgoing ? "通过" : "接收于") \(line)"
@@ -526,6 +534,45 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// Older MIUI relays forwarded both a modem delivery and the Messages
+/// notification. Preserve both wire IDs for ACK and deletion. A display
+/// name alone must never become a destination number.
+struct SMSCarrierCopies {
+    private(set) var originals: [String: SMSMessage] = [:] // notification ID -> modem record
+
+    init(_ messages: [SMSMessage]) {
+        var byID: [String: SMSMessage] = [:]
+        var byKey: [SMSCarrierDelivery.Key: [SMSCarrierDelivery]] = [:]
+        for message in messages where !message.isOutgoing && message.deliveryID?.isEmpty == false {
+            guard let item = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.id,
+                sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
+            else { continue }
+            byID[message.id] = message
+            byKey[item.key, default: []].append(item)
+        }
+        for items in byKey.values {
+            for notice in items where notice.isPreview {
+                if let original = notice.counterpart(in: items) {
+                    originals[notice.deliveryID] = byID[original.deliveryID]
+                }
+            }
+        }
+    }
+
+    func visible(_ records: [SMSMessage]) -> [SMSMessage] {
+        records.compactMap { originals[$0.id] == nil ? $0.withoutSMSPadding : nil }
+    }
+
+    func relatedIDs(_ ids: Set<String>) -> Set<String> {
+        var result = ids
+        for (noticeID, original) in originals where ids.contains(noticeID) || ids.contains(original.id) {
+            result.insert(noticeID)
+            result.insert(original.id)
+        }
+        return result
+    }
+}
+
 enum SMSHistoryPolicy {
     /// Legacy IDs contain subsecond Date values, while old ISO8601 files persist whole seconds.
     /// Prefer authoritative delivery IDs without multiplying the same legacy record on each save.
@@ -534,6 +581,10 @@ enum SMSHistoryPolicy {
             message.scopedIdentity("\(message.sender)\u{0}\(Int64(message.timestamp.timeIntervalSince1970.rounded(.down)))\u{0}\(message.content)\u{0}\(message.direction?.rawValue ?? "incoming")")
         }
         func preservingSIMLine(_ incoming: SMSMessage, _ existing: SMSMessage?) -> SMSMessage {
+            // A corrected native row can be replayed under the notification's
+            // ID. A late copy of the old push must not undo its reply address.
+            if let existing, !existing.isOutgoing, !incoming.isOutgoing,
+               SMSCarrierDelivery.isPreview(incoming.sender, of: existing.sender) { return existing }
             var merged = incoming
             let incomingLine = incoming.simSlot?.trimmingCharacters(in: .whitespacesAndNewlines)
             if incomingLine?.isEmpty != false,

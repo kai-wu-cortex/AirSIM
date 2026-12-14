@@ -24,10 +24,7 @@ public final class VoWLANControlPolicy {
         return false;
     }
 
-    static boolean ownsCallAfterResponse(String path, int status, boolean currentlyOwnsCall) {
-        if (status < 200 || status >= 300) return currentlyOwnsCall;
-        if ("/api/calls/dial".equals(path) || "/api/calls/answer".equals(path)) return true;
-        if ("/api/calls/hangup".equals(path) || "/api/calls/reject".equals(path)) return false;
-        return currentlyOwnsCall;
+    static boolean beginsCall(String path) {
+        return "/api/calls/dial".equals(path) || "/api/calls/answer".equals(path);
     }
 }

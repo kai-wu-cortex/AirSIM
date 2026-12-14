@@ -17,18 +17,12 @@ struct UNNotificationRequest {
     let content: UNMutableNotificationContent
     let trigger: Any?
 }
-struct UNNotification { let request: UNNotificationRequest }
+struct UNNotification { let request: UNNotificationRequest; var date = Date() }
 class UNPushNotificationTrigger {}
 class UNNotificationServiceExtension {
     func didReceive(_ request: UNNotificationRequest, withContentHandler handler: @escaping (UNNotificationContent) -> Void) {}
     func serviceExtensionTimeWillExpire() {}
 }
-enum E2ESMSPush {
-    static func open(_ info: [AnyHashable: Any], store: String) -> String { "plaintext" }
-    struct Notification { var title: String; var subtitle: String?; var body: String; var threadIdentifier: String? }
-    static func notification(for outcome: String) -> Notification? { nil }
-}
-enum KeychainE2EKeyStore { static let shared = "fixture-only" }
 @MainActor final class UIApplication {
     static let shared = UIApplication()
     enum State { case active, background }
@@ -67,13 +61,15 @@ struct SMSMessage {
     var deliveryID: String?
     var simDeliveryLabel = "SIM 1"
     var content = "fixture"
+    var sender = "fixture"
+    var timestamp = Date()
+    var simSlot: String?
 }
 enum IncomingSMSNotificationTarget {
     static func localUserInfo(for message: SMSMessage) -> [AnyHashable: Any] {
         ["event": "incoming_sms", "agent_id": message.sourceAgentID ?? "", "delivery_id": message.deliveryID ?? ""]
     }
 }
-// PRODUCTION_IDENTITY
 // PRODUCTION_EXTENSION
 // PRODUCTION_NOTIFIERS
 
@@ -161,6 +157,81 @@ enum IncomingSMSNotificationTarget {
         check(center.requests.count == 4, "missing alert token permits local notification")
         n.notify(message: .init(id: "active", sourceAgentID: "A", deliveryID: "active"), displayName: "Number", appIsActive: true)
         check(center.requests.count == 4, "foreground sync does not create a local notification")
+
+        // The two APNs in the Redmi case arrived eight seconds apart, but
+        // the timestamps in the payloads are just two seconds apart.
+        func carrier(_ id: String, _ sender: String, _ text: String, _ seconds: Int, slot: String = "") -> UNMutableNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.title = sender
+            content.body = text
+            content.subtitle = slot
+            content.sound = .default
+            content.userInfo = ["event": "incoming_sms", "agent_id": "redmi", "delivery_id": id,
+                "sender": sender, "content": text, "sim_slot": slot,
+                "timestamp": "2026-12-13T18:13:0\(seconds).000Z"]
+            return content
+        }
+        let text = "运营商回复。。"
+        func evidence(_ content: UNMutableNotificationContent) -> SMSCarrierDelivery {
+            SMSCarrierDelivery(info: content.userInfo, outcome: .plaintext)!
+        }
+        let pdu = carrier("modem", "10000", text + String(repeating: "\0", count: 9), 1, slot: "SIM 2")
+        let preview = carrier("miui", "中国电信", "[6条]" + text, 3)
+        func present(_ sms: UNMutableNotificationContent) -> SMSNotificationCoordinator.RemotePresentation {
+            let item = evidence(sms)
+            return c.claimRemotePresentation(agentID: item.key.agent, deliveryID: item.deliveryID, carrier: item)
+        }
+        c.markPush(agentID: "redmi", deliveryID: "miui")
+        c.markPush(agentID: "redmi", deliveryID: "modem")
+        check(present(preview) == .alert, "receipt does not consume the first alert")
+        check(present(pdu) == .replaceLocal, "late numeric APNs updates the list without another banner")
+        check(present(pdu) == .ignore, "retry of the corrected delivery stays silent")
+        check(present(carrier("real2", "10000", text, 4, slot: "SIM 2")) == .alert,
+              "the same preview must not consume a second real message")
+        let localCarrier = carrier("local-carrier", "10000", "余额", 1, slot: "SIM 2")
+        check(c.claimLocal(agentID: "redmi", deliveryID: "local-carrier", carrier: evidence(localCarrier)) != nil,
+              "local fallback can claim a carrier SMS")
+        check(present(carrier("alias-carrier", "中国电信", "[7条]余额", 3)) == .replaceLocal,
+              "a late carrier alias after local delivery does not ring twice")
+        check(center.removed.contains(SMSNotificationCoordinator.localIdentifier(agentID: "redmi", deliveryID: "local-carrier")),
+              "local duplicate is withdrawn by the original ID")
+        func delivered(_ item: UNMutableNotificationContent, _ id: String) -> UNNotification {
+            .init(request: .init(identifier: id, content: item, trigger: UNPushNotificationTrigger()),
+                  date: Date().addingTimeInterval(-8))
+        }
+        func receive(_ item: UNMutableNotificationContent) {
+            NotificationService().didReceive(.init(identifier: "remote", content: item,
+                                                     trigger: UNPushNotificationTrigger())) { _ in }
+        }
+        center.delivered = [delivered(preview, "preview-first")]
+        let numeric = carrier("numeric", "10000", text, 1, slot: "SIM 2")
+        receive(numeric)
+        check(numeric.sound == nil && numeric.interruptionLevel == .passive && center.removed.contains("preview-first"),
+              "suspended host, only the numeric notification remains")
+        check(numeric.title == "10000" && numeric.subtitle == "SIM 2", "numeric sender and SIM win")
+        center.delivered = [delivered(pdu, "number-first")]
+        let latePreview = carrier("late-preview", "中国电信", "[4条]" + text, 3)
+        receive(latePreview)
+        check(latePreview.sound == nil && latePreview.title == "10000" && latePreview.subtitle == "SIM 2"
+              && center.removed.contains("number-first"), "late preview cannot replace a real number with a name")
+        check(latePreview.userInfo["sender"] as? String == "10000" &&
+              latePreview.userInfo["delivery_id"] as? String == "modem" && latePreview.body == text,
+              "tap after cold launch can resolve the original, even without history")
+        let wrongSlot = carrier("other-slot", "中国电信", text, 3, slot: "SIM 1")
+        receive(wrongSlot)
+        check(wrongSlot.sound != nil, "explicitly different SIM must alert")
+        let truncated = carrier("truncated", "中国电信", text, 3)
+        truncated.userInfo["content_truncated"] = true
+        receive(truncated)
+        check(truncated.sound != nil, "partial content must not match")
+        center.delivered.append(delivered(carrier("another", "10001", text, 2), "other-number"))
+        let ambiguous = carrier("ambiguous", "中国电信", text, 3)
+        receive(ambiguous)
+        check(ambiguous.sound != nil && !center.removed.contains("other-number"), "do not guess between two numbers")
+        center.delivered = [delivered(latePreview, "paired")]
+        let next = carrier("next", "10000", text, 4)
+        receive(next)
+        check(next.sound != nil && !center.removed.contains("paired"), "a consumed preview cannot hide a new SMS")
         print("Notification ownership: \(count) checks passed")
     }
 }

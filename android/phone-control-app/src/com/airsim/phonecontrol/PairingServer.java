@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 public final class PairingServer implements Closeable {
     public interface Listener {
         void onStarted(String code, String address, long expiresAtMillis);
-        void onSucceeded(String agentResponse);
+        void onSaved(boolean localMode, boolean smsKeySaved, boolean gatewayListening);
         void onFailed(String message);
     }
 
@@ -85,7 +85,7 @@ public final class PairingServer implements Closeable {
         });
     }
 
-    private boolean handle(Socket peer, PairingSession created) throws Exception {
+    boolean handle(Socket peer, PairingSession created) throws Exception {
         peer.setSoTimeout(8_000);
         InetAddress remote = peer.getInetAddress();
         NetworkInterface localNetwork = NetworkInterface.getByInetAddress(peer.getLocalAddress());
@@ -114,7 +114,8 @@ public final class PairingServer implements Closeable {
                     .put("expires_at", created.expiresAtMillis())
                     .put("server_time", System.currentTimeMillis());
             // Only the Standalone Agent keeps an E2E SMS key; the AVF Linux Agent cannot (issue #24).
-            if (RuntimeMode.isStandalone(context)) info.put("capabilities", E2EPairingKey.capabilities());
+            JSONObject capabilities = RuntimeMode.isStandalone(context) ? E2EPairingKey.capabilities() : new JSONObject();
+            info.put("capabilities", capabilities.put("pairing_client_id", 1));
             respond(peer, 200, info.toString());
             return false;
         }
@@ -143,12 +144,22 @@ public final class PairingServer implements Closeable {
             return false;
         }
         try {
+            // A call may start after the code was shown. Check only an authenticated
+            // claim, before the first registration, SMS or VoWLAN credential write.
+            // Even legacy clients update the shared Agent registration.
+            if (VoWLANGatewayService.busyForPairing()) {
+                BridgeLog.info("pairing_claim_deferred reason=call_in_progress");
+                respond(peer, 409, "{\"error\":\"call_in_progress\"}");
+                listener.onFailed("正在通话，已保留原配对。请在通话结束后重新打开配对窗口。");
+                return true;
+            }
             String registrationJSON = new String(plaintext, StandardCharsets.UTF_8);
             JSONObject registration = new JSONObject(registrationJSON);
             String vowlanSecret = registration.optString("vowlan_secret", "");
             if (vowlanSecret.isEmpty()) throw new GeneralSecurityException("VoWLAN secret missing");
             // Removed in every mode before registerPairing: neither store nor the Relay may see it.
             byte[] e2eKey = E2EPairingKey.take(registration, RuntimeMode.isStandalone(context));
+            String clientHash = VoWLANPairingStore.takeClientHash(registration);
             registration.put("android_agent_id", AndroidAgentIdentity.agentID(context));
             registration.put("android_device_name", AndroidAgentIdentity.deviceName());
             registration.put("android_manufacturer", android.os.Build.MANUFACTURER);
@@ -164,9 +175,12 @@ public final class PairingServer implements Closeable {
             }
             String agentResponse = new AgentClient(context).registerPairing(registration.toString());
             JSONObject response = new JSONObject(agentResponse)
-                    .put("agent_id", AndroidAgentIdentity.agentID(context));
-            VoWLANPairingStore.saveEncoded(context, vowlanSecret);
-            if (!registration.optBoolean("local_mode", false)) {
+                    .put("agent_id", AndroidAgentIdentity.agentID(context))
+                    // Display hint only. It does not establish identity or reachability.
+                    .put("device_name", AndroidAgentIdentity.deviceName());
+            VoWLANPairingStore.saveEncoded(context, vowlanSecret, clientHash);
+            boolean localMode = registration.optBoolean("local_mode", false);
+            if (!localMode) {
                 String deviceID = registration.optString("device_id", "");
                 String relayURL = registration.optString("relay_url", "");
                 if (e2eKey != null) {
@@ -186,24 +200,24 @@ public final class PairingServer implements Closeable {
             BridgeLog.info("vowlan_pairing_client_saved clients="
                     + VoWLANPairingStore.records(context).size());
             VoWLANGatewayService.start(context);
+            boolean gatewayListening = !VoWLANGatewayService.localListeners().isEmpty();
             if (claim.optBoolean("want_direct_route", false)) {
                 // Return the live gateway on this exact pairing interface, never guessed ports.
                 DirectGatewayRoutes.Ports ports = awaitDirectRoute(peer.getLocalAddress().getHostAddress());
+                gatewayListening = ports != null;
                 if (ports == null) {
-                    // Registration/key persistence succeeded, but manual pairing is not
-                    // usable without authenticated control + PCM ports. Keep the 200
-                    // registration response for existing iOS clients, which already
-                    // reject missing route proofs as directGatewayUnavailable. Do not
-                    // tell Android's user that end-to-end pairing completed.
                     BridgeLog.info("pairing_direct_gateway_unavailable state="
                             + VoWLANGatewayService.currentDiagnosticState());
-                    respond(peer, 200, response.toString());
-                    listener.onFailed("密钥已保存，但直连网关未就绪，尚未完成手动配对。"
-                            + "请检查默认电话应用和 Shizuku/PCM 桥，待网关就绪后重新打开配对窗口。\n"
-                            + VoWLANGatewayService.currentDiagnosticState());
-                    return true;
-                }
-                if (ports != null) {
+                    // Older clients require a route proof before accepting a manual pairing.
+                    // New clients can save the signed receipt and discover a gateway later.
+                    if (clientHash.isEmpty()) {
+                        respond(peer, 200, response.toString());
+                        listener.onFailed("密钥已保存，但直连网关未就绪，尚未完成手动配对。"
+                                + "请检查默认电话应用和 Shizuku/PCM 桥，待网关就绪后重新打开配对窗口。\n"
+                                + VoWLANGatewayService.currentDiagnosticState());
+                        return true;
+                    }
+                } else {
                     byte[] secret = PairingCrypto.decodeBase64URL(vowlanSecret);
                     try {
                         String agentID = AndroidAgentIdentity.agentID(context);
@@ -214,7 +228,7 @@ public final class PairingServer implements Closeable {
                 }
             }
             respond(peer, 200, response.toString());
-            listener.onSucceeded(response.toString());
+            listener.onSaved(localMode, !localMode && e2eKey != null, gatewayListening);
             return true;
         } finally {
             java.util.Arrays.fill(plaintext, (byte) 0);
@@ -252,6 +266,7 @@ public final class PairingServer implements Closeable {
         info.setPort(port);
         info.setAttribute("v", "1");
         info.setAttribute("session", created.id());
+        info.setAttribute("pcid", "1");
         info.setAttribute("key", PairingCrypto.base64URL(created.publicKey()));
         info.setAttribute("expires", Long.toString(created.expiresAtMillis()));
         if (RuntimeMode.isStandalone(context)) info.setAttribute("e2e", "1");
@@ -356,9 +371,8 @@ public final class PairingServer implements Closeable {
                 InetAddress value = addresses.nextElement();
                 if (!(value instanceof Inet4Address)) continue;
                 String host = value.getHostAddress();
-                if (VoWLANNetworkPolicy.isVoWLANInterface(item.getName(), host)) values.add("局域网 " + host + ":" + port);
-                else if (VoWLANNetworkPolicy.isCustomPrivate(host)) values.add("自定义网段 " + host + ":" + port);
-                else if (VoWLANNetworkPolicy.isOverlayInterface(item.getName(), host)) values.add("VPN " + host + ":" + port);
+                if (VoWLANNetworkPolicy.isOverlayInterface(item.getName(), host)) values.add("VPN " + host + ":" + port);
+                else if (VoWLANNetworkPolicy.isVoWLANInterface(item.getName(), host)) values.add("局域网 " + host + ":" + port);
             }
         }
         values.add("Tailscale：填写本机在 Tailscale 中的 IPv4；配对端口 " + port);

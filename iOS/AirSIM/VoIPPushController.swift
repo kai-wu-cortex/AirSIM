@@ -916,12 +916,14 @@ struct IncomingRemoteSMS: Equatable, Sendable {
     let timestamp: Date
     let contentTruncated: Bool
     let simSlot: String?
+    let carrierDelivery: SMSCarrierDelivery?
 
     /// End-to-end encrypted pushes (issue #24) are opened with the agent's stored key; a plaintext
     /// push from an agent that has a key is refused, since only a forger sends one.
     init(userInfo: [AnyHashable: Any], keyStore: any E2EKeyStoring = KeychainE2EKeyStore.shared) throws {
         let decrypted: E2ESMS.Plaintext?
-        switch E2ESMSPush.open(userInfo, store: keyStore) {
+        let outcome = E2ESMSPush.open(userInfo, store: keyStore)
+        switch outcome {
         case .notSMS: throw RemoteSMSPushError.unsupportedEvent
         case .plaintext: decrypted = nil
         case .decrypted(let sms): decrypted = sms
@@ -939,6 +941,7 @@ struct IncomingRemoteSMS: Equatable, Sendable {
               let timestamp = Self.parseTimestamp(rawTimestamp) else {
             throw RemoteSMSPushError.invalidTimestamp
         }
+        carrierDelivery = SMSCarrierDelivery(info: userInfo, outcome: outcome)
         self.deliveryID = deliveryID
         agentID = Self.nonEmpty(userInfo["agent_id"] as? String)
         self.sender = sender
@@ -1900,7 +1903,7 @@ final class VoIPPushController: NSObject {
 
     func pairingRegistration(localOnly: Bool = !CloudSignalingPreference.isEnabled()) -> AgentPushRegistration? {
         // A pairing transaction gets a new in-memory secret. It is committed
-        // under its authenticated agentID only after the gateway proves identity.
+        // under its agentID after a valid registration, route or signed health proof.
         guard let secret = try? VoWLANCredentialStore.generate().encodedSecret else { return nil }
         return try? SamsungPairingRegistrationPolicy.registration(
             localOnly: localOnly, vowlanSecret: secret,

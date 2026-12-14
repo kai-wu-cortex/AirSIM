@@ -7,7 +7,6 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.provider.BaseColumns;
 import android.provider.Telephony;
-import android.telephony.SubscriptionManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -127,7 +126,7 @@ final class SMSInboxScanner {
                         long sentAt = cursor.getLong(4);
                         long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
                         if (timestamp <= 0) timestamp = System.currentTimeMillis();
-                        queueIncoming(context, sender, content, timestamp, receivedAt, cursor.getInt(5));
+                        queueIncoming(context, sender, content, timestamp, receivedAt, cursor.isNull(5) ? -1 : cursor.getInt(5));
                         recent++;
                     }
                     progress.processed(rowID);
@@ -165,7 +164,7 @@ final class SMSInboxScanner {
                     long sentAt = cursor.getLong(4);
                     long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
                     if (timestamp <= 0) timestamp = System.currentTimeMillis();
-                    queueIncoming(context, sender, content, timestamp, receivedAt, cursor.getInt(5));
+                    queueIncoming(context, sender, content, timestamp, receivedAt, cursor.isNull(5) ? -1 : cursor.getInt(5));
                 }
                 progress.processed(rowID);
                 persist(preferences, progress);
@@ -179,26 +178,17 @@ final class SMSInboxScanner {
     private static void queueIncoming(
             Context context, String sender, String content, long timestamp,
             long receivedAt, int subscriptionID) throws Exception {
+        content = SMSNotificationFallback.unpad(content);
+        if (content.isEmpty()) return;
         String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context), sender, content, timestamp);
         JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
                 deliveryID, sender == null ? "" : sender, content,
-                Instant.ofEpochMilli(timestamp).toString(), simSlot(context, subscriptionID)));
+                Instant.ofEpochMilli(timestamp).toString(), LocalSubscriptions.incomingSMSSlot(subscriptionID)));
         if (RuntimeMode.isStandalone(context)) {
             event.put("sms_source", "native").put("sms_received_at", receivedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());
         } else {
             new StandaloneSMSStore(context).add(event, true);
-        }
-    }
-
-    private static String simSlot(Context context, int subscriptionID) {
-        if (subscriptionID <= 0) return "";
-        try {
-            SubscriptionManager manager = context.getSystemService(SubscriptionManager.class);
-            int slot = manager == null ? -1 : manager.getSlotIndex(subscriptionID);
-            return slot >= 0 ? "SIM " + (slot + 1) : "";
-        } catch (RuntimeException ignored) {
-            return "";
         }
     }
 

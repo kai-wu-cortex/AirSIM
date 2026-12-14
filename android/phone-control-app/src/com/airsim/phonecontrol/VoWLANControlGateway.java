@@ -18,6 +18,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -29,7 +31,8 @@ public final class VoWLANControlGateway implements Closeable {
     private final ExecutorService acceptor = Executors.newSingleThreadExecutor();
     private final ExecutorService clients = Executors.newCachedThreadPool();
     private volatile ServerSocket server;
-    private volatile boolean ownsCall;
+    private final Set<Socket> callSetup = ConcurrentHashMap.newKeySet();
+    private final Set<String> controlledCalls = ConcurrentHashMap.newKeySet();
 
     public VoWLANControlGateway(Context context) {
         this.context = context.getApplicationContext();
@@ -52,6 +55,11 @@ public final class VoWLANControlGateway implements Closeable {
     }
 
     private void handle(Socket peer) {
+        try { handlePeer(peer); }
+        finally { callSetup.remove(peer); }
+    }
+
+    private void handlePeer(Socket peer) {
         String[] pathForLog = {"unknown"};
         VoWLANPeerLifecycle.run(peer, () -> {
             peer.setSoTimeout(75_000);
@@ -155,6 +163,9 @@ public final class VoWLANControlGateway implements Closeable {
                         .put("battery", AndroidBatteryStatus.snapshot(context))
                         .toString();
             } else {
+                // Hold this listener across the Agent request and the asynchronous
+                // Telecom publication gap, including older non-scoped dial requests.
+                if (VoWLANControlPolicy.beginsCall(request.path)) callSetup.add(peer);
                 String local = peer.getLocalAddress().getHostAddress();
                 DirectCallOwnership.Lease callLease = DirectCallOwnership.capture(local);
                 java.util.Set<String> before = CallRepository.callIDs();
@@ -183,8 +194,6 @@ public final class VoWLANControlGateway implements Closeable {
                 responseStatus = forwarded.status();
                 output = forwarded.payload();
                 if (output.isEmpty()) output = "{}";
-                ownsCall = VoWLANControlPolicy.ownsCallAfterResponse(
-                        request.path, responseStatus, ownsCall);
                 if (responseStatus >= 200 && responseStatus < 300) {
                     if ("/api/calls/dial".equals(request.path)) {
                         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
@@ -194,6 +203,7 @@ public final class VoWLANControlGateway implements Closeable {
                             if (!created.isEmpty()) break;
                             Thread.sleep(50);
                         } while (System.nanoTime() < deadline);
+                        if (!created.isEmpty()) controlledCalls.add(created);
                         DirectCallOwnership.record(local, created, callLease);
                         if (!operationID.isEmpty() && !created.isEmpty()) {
                             // Telecom registration precedes the asynchronous Agent event.
@@ -232,10 +242,12 @@ public final class VoWLANControlGateway implements Closeable {
                             BridgeLog.info("vowlan_owned_dial_receipt_ready");
                         }
                         AirSIMInCallService.refreshAudioPolicy();
-                    } else if ("/api/calls/answer".equals(request.path)
-                            && CallRepository.state(answerTarget) == android.telecom.Call.STATE_ACTIVE) {
-                        DirectCallOwnership.record(local, answerTarget, callLease);
-                        AirSIMInCallService.refreshAudioPolicy();
+                    } else if ("/api/calls/answer".equals(request.path)) {
+                        if (!answerTarget.isEmpty()) controlledCalls.add(answerTarget);
+                        if (CallRepository.state(answerTarget) == android.telecom.Call.STATE_ACTIVE) {
+                            DirectCallOwnership.record(local, answerTarget, callLease);
+                            AirSIMInCallService.refreshAudioPolicy();
+                        }
                     } else if ("/api/calls/hangup".equals(request.path) || "/api/calls/reject".equals(request.path)) {
                         DirectCallOwnership.end(callLease, false);
                         AirSIMInCallService.refreshAudioPolicy();
@@ -321,7 +333,16 @@ public final class VoWLANControlGateway implements Closeable {
         clients.shutdownNow();
     }
 
-    public boolean ownsCall() { return ownsCall; }
+    public boolean ownsCall() {
+        // The far end or Android dialer can hang up without an HTTP command.
+        // A later, unrelated call must never revive an old listener's claim.
+        controlledCalls.removeIf(id -> {
+            int state = CallRepository.state(id);
+            return state < 0 || state == android.telecom.Call.STATE_DISCONNECTED
+                    || state == android.telecom.Call.STATE_DISCONNECTING;
+        });
+        return !callSetup.isEmpty() || !controlledCalls.isEmpty();
+    }
 
     private record Request(String method, String path, Map<String, String> headers, byte[] body) {}
 }

@@ -54,6 +54,12 @@ class MemoryDurableStorage {
   constructor() {
     this.values = new Map();
     this.alarmAt = null;
+    this.transactions = Promise.resolve();
+  }
+  transaction(run) {
+    const result = this.transactions.then(() => run(this));
+    this.transactions = result.catch(() => {});
+    return result;
   }
   async get(key) { return this.values.get(key); }
   async put(key, value) { this.values.set(key, value); }
@@ -2147,5 +2153,122 @@ test("duplicate SMS from alternate endpoints alerts once but distinct deliveries
       assert.equal((await worker.fetch(post("/v1/events/sms", event), env)).status, 202);
     }
     assert.equal(captured.length, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+for (const mode of ["registry", "KV"]) {
+  test(`concurrent SMS never acknowledges an unfinished push (${mode})`, async () => {
+    const env = testEnvironment();
+    if (mode === "registry") env.STATUS = new MemoryStatusNamespace();
+    await worker.fetch(post("/v1/devices/register", registration), env);
+    const message = { event: "incoming_sms", device_id: registration.device_id,
+      device_secret: registration.device_secret, agent_id: "android-A", delivery_id: "sms",
+      e2e: ENVELOPE, timestamp: new Date().toISOString() };
+    const send = () => worker.fetch(post("/v1/events/sms", message), env);
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    let release;
+    try {
+      for (const status of [502, 200]) {
+        const held = new Promise(resolve => { release = resolve; });
+        globalThis.fetch = async () => {
+          calls++;
+          await held;
+          return new Response("", { status });
+        };
+        const requests = [send(), send()];
+        const pending = await Promise.race(requests);
+        assert.equal(pending.status, 503, "only a finished delivery may be acknowledged");
+        release();
+        const responses = await Promise.all(requests);
+        assert.deepEqual(responses.map(r => r.status).sort(), [status === 200 ? 202 : 502, 503]);
+        assert.equal(calls, status === 200 ? 2 : 1, "one APNs attempt per race");
+      }
+      assert.deepEqual(await (await send()).json(), { duplicate: true });
+      assert.equal(calls, 2);
+    } finally {
+      release?.();
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("SMS claim expiry does not let a stale owner release the next attempt", async () => {
+  const status = new MemoryStatusNamespace();
+  const key = "dedupe:sms:recipient:android-A:sms";
+  const change = async (owner, action) => {
+    const response = await status.get().fetch("https://status.internal/sms-delivery", {
+      method: "POST", body: JSON.stringify({ key, owner, action }),
+    });
+    return (await response.json()).status;
+  };
+  assert.equal(await change("old", "claim"), "claimed");
+  const pending = await status.storage.get(key);
+  await status.storage.put(key, { ...pending, expires_at_ms: Date.now() - 1 });
+  assert.equal(await change("new", "claim"), "claimed");
+  assert.equal(await change("old", "release"), "expired");
+  assert.equal(await change("old", "sent"), "expired");
+  assert.equal(await change("third", "claim"), "pending");
+  const now = Date.now();
+  assert.equal(await change("new", "sent"), "sent");
+  const receipt = await status.storage.get(key);
+  assert.equal(receipt.value, "1");
+  assert.ok(receipt.expires_at_ms >= now + 7 * 24 * 60 * 60 * 1000);
+  assert.equal(await change("third", "claim"), "sent");
+  await status.storage.put(key, { ...receipt, expires_at_ms: 1 });
+  assert.equal(await change("third", "claim"), "claimed", "expired receipt is replaced");
+});
+
+test("different SMS with long, common agent and delivery prefixes have independent APNs alerts", async () => {
+  const env = testEnvironment();
+  env.STATUS = new MemoryStatusNamespace();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const originalFetch = globalThis.fetch;
+  const pushed = [];
+  globalThis.fetch = async (_, options) => {
+    pushed.push(options.headers["apns-collapse-id"]);
+    return new Response("", { status: 200 });
+  };
+  const agent = "android-" + "A".repeat(56);
+  const send = delivery => worker.fetch(post("/v1/events/sms", {
+    event: "incoming_sms", device_id: registration.device_id, device_secret: registration.device_secret,
+    agent_id: agent, delivery_id: delivery, sender: "10000", content: "same", timestamp: new Date().toISOString(),
+  }), env);
+  try {
+    await env.DEVICES.put("dedupe:sms:" + registration.device_id + ":" + agent + ":legacy", "1");
+    assert.deepEqual(await (await send("legacy")).json(), { duplicate: true });
+    const prefix = "android-sms-" + "a".repeat(63);
+    const results = await Promise.all([send(prefix + "1"), send(prefix + "2")]);
+    assert.deepEqual(results.map(r => r.status), [202, 202]);
+    assert.equal(pushed.length, 2);
+    assert.notEqual(pushed[0], pushed[1]);
+    assert.ok(pushed.every(id => Buffer.byteLength(id) <= 64));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("an unavailable STATUS cannot bypass a claim and failed telemetry cannot undo a push", async () => {
+  const env = testEnvironment();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return new Response("", { status: 200 }); };
+  const send = () => worker.fetch(post("/v1/events/sms", {
+    event: "incoming_sms", device_id: registration.device_id, device_secret: registration.device_secret,
+    agent_id: "android-A", delivery_id: "sms", e2e: ENVELOPE, timestamp: new Date().toISOString(),
+  }), env);
+  try {
+    env.STATUS = new UnavailableStatusNamespace();
+    assert.equal((await send()).status, 503);
+    assert.equal(calls, 0);
+    env.STATUS = new MemoryStatusNamespace();
+    const store = env.STATUS.storage;
+    const put = store.put.bind(store);
+    store.put = (key, value) => {
+      if (key.startsWith("dashboard:event:")) throw new Error("dashboard offline");
+      return put(key, value);
+    };
+    assert.deepEqual(await (await send()).json(), { pushed: true });
+    assert.deepEqual(await (await send()).json(), { duplicate: true });
+    assert.equal(calls, 1);
   } finally { globalThis.fetch = originalFetch; }
 });

@@ -350,8 +350,11 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkRecoveryGate.java \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANAdvertisementEpoch.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoWLANGatewaySet.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VoWLANGatewaySetTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoWLANNetworkRecoveryTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANNetworkRecoveryTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANGatewaySetTests
 
 # Compile the actual executor against Android; replace only the telephony boundary at runtime.
 ANDROID_JAR="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}/platforms/android-35/android.jar"

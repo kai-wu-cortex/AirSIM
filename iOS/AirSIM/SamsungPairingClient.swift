@@ -48,6 +48,7 @@ struct SamsungPairingService: Identifiable {
     let expiresAt: Date
     /// Standalone accepts an end-to-end encrypted SMS key (TXT `e2e=1`, issue #24).
     var supportsE2ESMS = false
+    var supportsPairingClientID = false
 
     var id: String { sessionID }
     var displayName: String {
@@ -152,7 +153,8 @@ final class SamsungPairingBrowser: ObservableObject {
             sessionID: sessionID,
             serverPublicKey: serverPublicKey,
             expiresAt: Date(timeIntervalSince1970: expiresMillis / 1_000),
-            supportsE2ESMS: record["e2e"] == "1"
+            supportsE2ESMS: record["e2e"] == "1",
+            supportsPairingClientID: record["pcid"] == "1"
         )
     }
 }
@@ -202,6 +204,18 @@ enum SamsungPairingRegistrationPolicy {
     }
 }
 
+/// Installation-scoped, unrelated to push identity. Only sent inside a sealed
+/// claim when Android can consume the field before forwarding the registration.
+enum PairingClientIdentity {
+    static func value(defaults: UserDefaults = .standard) -> String {
+        let key = "airsim.local-pairing-client-id.v1"
+        if let stored = defaults.string(forKey: key), UUID(uuidString: stored) != nil { return stored }
+        let id = UUID().uuidString.lowercased()
+        defaults.set(id, forKey: key)
+        return id
+    }
+}
+
 enum SamsungPairingClient {
     typealias Transport = @Sendable (NWEndpoint, Data, String, String, TimeInterval) async throws -> Data
     static let networkTransport: Transport = { endpoint, body, method, path, timeout in
@@ -225,20 +239,12 @@ enum SamsungPairingClient {
         switch response.statusCode {
         case 200: return response.body
         case 403: throw SamsungPairingClientError.networkNotAllowed
+        case 409: throw SamsungPairingClientError.callInProgress
         case 410: throw SamsungPairingClientError.expired
         case 404 where path == "/pair/v1/info": throw SamsungPairingClientError.manualUnsupported
         default: throw SamsungPairingClientError.rejected
         }
     }
-    struct ManualResult {
-        let message: String
-        let route: VoWLANManualRoute
-        /// Server clock minus local clock, captured while the pairing window is open.
-        let clockOffset: TimeInterval
-        /// The E2E SMS key sealed into the claim, if both sides negotiated one.
-        let e2eKey: SymmetricKey?
-    }
-
     private struct SessionInfo: Decodable {
         let product: String
         let version: Int
@@ -260,11 +266,16 @@ enum SamsungPairingClient {
     private struct SealedRegistration: Encodable {
         let registration: AgentPushRegistration
         let e2eKey: SymmetricKey?
-        enum CodingKeys: String, CodingKey { case e2eKey = "e2e_key" }
+        let pairingClientID: String?
+        enum CodingKeys: String, CodingKey {
+            case e2eKey = "e2e_key"
+            case pairingClientID = "pairing_client_id"
+        }
 
         func encode(to encoder: Encoder) throws {
             try registration.encode(to: encoder)
             var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encodeIfPresent(pairingClientID, forKey: .pairingClientID)
             try values.encodeIfPresent(e2eKey.map { key in E2ESMS.base64URL(key.withUnsafeBytes { Data($0) }) },
                                        forKey: .e2eKey)
         }
@@ -285,9 +296,9 @@ enum SamsungPairingClient {
         }
     }
 
-    private struct Response: Decodable {
+    fileprivate struct Response: Decodable {
         let configured: Bool
-        let deviceIDHint: String?
+        let deviceName: String?
         let agentID: String?
         let controlPort: UInt16?
         let pcmPort: UInt16?
@@ -295,38 +306,62 @@ enum SamsungPairingClient {
         let registrationProof: String?
         enum CodingKeys: String, CodingKey {
             case configured
-            case deviceIDHint = "device_id_hint"
+            case deviceName = "device_name"
             case agentID = "agent_id"
             case controlPort = "control_port", pcmPort = "pcm_port", routeProof = "route_proof"
             case registrationProof = "registration_proof"
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            configured = try fields.decode(Bool.self, forKey: .configured)
+            agentID = try fields.decodeIfPresent(String.self, forKey: .agentID)
+            registrationProof = try fields.decodeIfPresent(String.self, forKey: .registrationProof)
+            // Optional presentation and gateway data cannot invalidate an independent receipt.
+            deviceName = try? fields.decode(String.self, forKey: .deviceName)
+            controlPort = try? fields.decode(UInt16.self, forKey: .controlPort)
+            pcmPort = try? fields.decode(UInt16.self, forKey: .pcmPort)
+            routeProof = try? fields.decode(String.self, forKey: .routeProof)
         }
     }
 
     struct PairedDeviceResult {
         let agentID: String
-        let message: String
-        /// The E2E SMS key sealed into the claim, if both sides negotiated one.
+        let deviceNameHint: String?
+        let registrationConfirmed: Bool
         let e2eKey: SymmetricKey?
-        let smsKeyCommitted: Bool
+        let route: VoWLANManualRoute?
+        let clockOffset: TimeInterval
+
+        fileprivate init(response: Response, e2eKey: SymmetricKey?,
+                         route: VoWLANManualRoute? = nil, clockOffset: TimeInterval = 0) throws {
+            guard let agentID = response.agentID, !agentID.isEmpty else {
+                throw SamsungPairingClientError.directGatewayUnavailable
+            }
+            self.agentID = agentID
+            // claim() has already checked the proof against the exact encrypted registration.
+            registrationConfirmed = response.registrationProof != nil
+            self.e2eKey = e2eKey
+            self.route = route
+            self.clockOffset = clockOffset
+            // Presentation hint only. Never use it as identity, a route, or a verified alias.
+            deviceNameHint = response.deviceName.map {
+                String($0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(64))
+            }
+        }
     }
-    static func pairDevice(service: SamsungPairingService, code: String,
-                           registration: AgentPushRegistration, offerE2E: Bool = false) async throws -> PairedDeviceResult {
+
+    static func pairDevice(service: SamsungPairingService, code: String, registration: AgentPushRegistration,
+                           offerE2E: Bool = false, transport: Transport = networkTransport) async throws -> PairedDeviceResult {
         let e2eKey = offerE2E && service.supportsE2ESMS ? E2ESMS.newKey() : nil
         let (response, _) = try await claim(service: service, code: code, registration: registration,
-                                            e2eKey: e2eKey, direct: false)
-        guard let agentID = response.agentID, !agentID.isEmpty else { throw SamsungPairingClientError.directGatewayUnavailable }
-        PairedAndroidDeviceStore.allowPairing(agentID)
-        return PairedDeviceResult(agentID: agentID,
-            message: response.deviceIDHint.map { "配对成功（设备 …\($0)）" } ?? "配对成功", e2eKey: e2eKey,
-            smsKeyCommitted: response.registrationProof != nil)
-    }
-    static func pair(service: SamsungPairingService, code: String, registration: AgentPushRegistration) async throws -> String {
-        try await pairDevice(service: service, code: code, registration: registration).message
+                                            e2eKey: e2eKey, direct: false, transport: transport)
+        return try PairedDeviceResult(response: response, e2eKey: e2eKey)
     }
 
     static func pairManually(address: SamsungManualPairingAddress, code: String,
                              registration: AgentPushRegistration, offerE2E: Bool = false,
-                             transport: Transport? = nil) async throws -> ManualResult {
+                             transport: Transport? = nil) async throws -> PairedDeviceResult {
         let transport = transport ?? (address.usesTLS ? tlsNetworkTransport : networkTransport)
         let data = try await transport(address.endpoint, Data(), "GET", "/pair/v1/info", 8)
         let info: SessionInfo
@@ -337,17 +372,25 @@ enum SamsungPairingClient {
               info.expiresAt.isFinite else { throw SamsungPairingClientError.manualUnsupported }
         let service = SamsungPairingService(endpoint: address.endpoint, sessionID: info.sessionID,
             serverPublicKey: publicKey, expiresAt: Date(timeIntervalSince1970: info.expiresAt / 1_000),
-            supportsE2ESMS: info.capabilities?.e2eSMS == true)
+            supportsE2ESMS: info.capabilities?.e2eSMS == true,
+            supportsPairingClientID: info.capabilities?.values["pairing_client_id"] == 1)
         let e2eKey = offerE2E && service.supportsE2ESMS ? E2ESMS.newKey() : nil
         let (response, clientKey) = try await claim(service: service, code: code, registration: registration,
                                                     e2eKey: e2eKey, direct: true, transport: transport)
+        let clockOffset = info.serverTime.map { $0 / 1_000 - Date().timeIntervalSince1970 } ?? 0
+        // A signed registration can succeed while PCM is starting. Never install
+        // unverified ports, including a user-supplied external TLS mapping.
+        func withoutRoute() throws -> PairedDeviceResult {
+            guard response.registrationProof != nil else { throw SamsungPairingClientError.directGatewayUnavailable }
+            return try PairedDeviceResult(response: response, e2eKey: e2eKey, clockOffset: clockOffset)
+        }
         guard let agentID = response.agentID, !agentID.isEmpty,
               let controlPort = response.controlPort, let pcmPort = response.pcmPort,
               let proof = response.routeProof, let encodedSecret = registration.vowlanSecret,
               let secret = Data(base64URL: encodedSecret),
               SamsungDirectRouteProof.verify(proof, secret: secret, sessionID: service.sessionID,
                 clientKey: clientKey, agentID: agentID, controlPort: controlPort, pcmPort: pcmPort) else {
-            throw SamsungPairingClientError.directGatewayUnavailable
+            return try withoutRoute()
         }
         // Verify the Android's signed *internal* ports above, then use the
         // explicit external port mapping supplied by the gateway owner. Never
@@ -355,14 +398,8 @@ enum SamsungPairingClient {
         let route = VoWLANManualRoute(agentID: agentID, host: address.host,
             controlPort: address.remoteControlPort ?? controlPort,
             pcmPort: address.remotePCMPort ?? pcmPort, tls: address.usesTLS ? true : nil)
-        guard route.endpoint != nil else { throw SamsungPairingClientError.directGatewayUnavailable }
-        // Server clock lets the signer avoid 401 when the phone and the paired
-        // Android are not time-synchronised (common across Tailscale carriers).
-        let clockOffset = info.serverTime.map { $0 / 1_000 - Date().timeIntervalSince1970 } ?? 0
-        // Do not persist an unverified server response or silently trust an old port.
-        PairedAndroidDeviceStore.allowPairing(agentID)
-        return ManualResult(message: "加密配对成功，正在验证直连通话网关…", route: route,
-                            clockOffset: clockOffset, e2eKey: e2eKey)
+        guard route.endpoint != nil else { return try withoutRoute() }
+        return try PairedDeviceResult(response: response, e2eKey: e2eKey, route: route, clockOffset: clockOffset)
     }
 
     private static func claim(service: SamsungPairingService, code: String,
@@ -372,7 +409,9 @@ enum SamsungPairingClient {
             throw SamsungPairingClientError.invalidCode
         }
         guard service.expiresAt > Date() else { throw SamsungPairingClientError.expired }
-        let registrationData = try JSONEncoder().encode(SealedRegistration(registration: registration, e2eKey: e2eKey))
+        let registrationData = try JSONEncoder().encode(SealedRegistration(
+            registration: registration, e2eKey: e2eKey,
+            pairingClientID: service.supportsPairingClientID ? PairingClientIdentity.value() : nil))
         let sealed = try SamsungPairingCrypto.seal(
             registration: registrationData,
             serverPublicKey: service.serverPublicKey,
@@ -391,10 +430,8 @@ enum SamsungPairingClient {
         if let proof = response.registrationProof {
             guard let agentID = response.agentID, let encodedSecret = registration.vowlanSecret,
                   let secret = Data(base64URL: encodedSecret),
-                  try E2EPairingAcknowledgement.confirm(proof, secret: secret, sessionID: service.sessionID,
-                    clientKey: sealed.clientPublicKey.base64URL, agentID: agentID, registration: registrationData,
-                    change: E2EPairingKeyChange.after(localOnly: registration.localMode,
-                        sentKey: e2eKey, deviceID: registration.deviceID)) else {
+                  E2EPairingAcknowledgement.verify(proof, secret: secret, sessionID: service.sessionID,
+                    clientKey: sealed.clientPublicKey.base64URL, agentID: agentID, registration: registrationData) else {
                 throw SamsungPairingClientError.rejected
             }
         }
@@ -522,6 +559,7 @@ enum SamsungPairingHTTPResponse {
         }
         guard status[1] == "200" else {
             if status[1] == "403" { throw SamsungPairingClientError.networkNotAllowed }
+            if status[1] == "409" { throw SamsungPairingClientError.callInProgress }
             if status[1] == "410" { throw SamsungPairingClientError.expired }
             if status[1] == "404", metadata { throw SamsungPairingClientError.manualUnsupported }
             throw SamsungPairingClientError.rejected
@@ -539,7 +577,7 @@ enum SamsungPairingHTTPResponse {
 }
 
 enum SamsungPairingClientError: LocalizedError, Equatable {
-    case invalidCode, expired, rejected, responseTooLarge, connectionClosed, registrationUnavailable, pairingBusy, invalidAddress
+    case invalidCode, expired, rejected, responseTooLarge, connectionClosed, registrationUnavailable, pairingBusy, callInProgress, invalidAddress
     case manualUnsupported, directGatewayUnavailable, timedOut, networkNotAllowed
     var errorDescription: String? {
         switch self {
@@ -550,6 +588,7 @@ enum SamsungPairingClientError: LocalizedError, Equatable {
         case .responseTooLarge: return "三星返回的数据异常"
         case .connectionClosed: return "与三星的局域网连接已断开"
         case .registrationUnavailable: return "Relay／推送配置未就绪。请先在设置完成云端配置；若只需本地连接，请打开‘本地模式配对’。"
+        case .callInProgress: return "安卓手机正在通话，请在挂断后重新配对。"
         case .pairingBusy: return "另一个配对正在进行，请稍后重试"
         case .invalidAddress: return "请按所选方式填写私网 IPv4 或 HTTPS 域名，以及 1–65535 的端口；域名不含协议、路径或 IP 地址。"
         case .manualUnsupported: return "该地址未返回 AirSIM 配对信息。请更新安卓 App，并填写当前一次性配对端口，而非 ADB、Relay 或通话端口。"

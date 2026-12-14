@@ -1452,21 +1452,140 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         XCTAssertNil(directory.metadata(for: "A")?.phoneNumber)
     }
 
-    func testFailedKeyWriteDoesNotClaimPairingSucceeded() async throws {
-        let id = "e2e-failure-" + UUID().uuidString
+    func testRepairAtSameAddressVerifiesStagedCredentialBeforeRetiringLivePeer() async throws {
+        let id = "repair-" + UUID().uuidString
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer { peer.stop(); VoWLANPairingRecordStore.remove(agentID: id) }
+        let endpoint = try await peer.start()
+        let candidate = VoWLANDiscoveredAgent(id: id, endpoint: endpoint, deviceName: "Untrusted",
+            manufacturer: nil, model: nil, phoneNumber: nil, agentKind: nil)
+        let store = MemoryWLANCredentials(), keys = MemoryE2EKeyStore()
+        let directory = LocalDeviceDirectory(credentials: store, e2eKeys: keys,
+            healthTransport: AuthenticatedHealthPeer.transport)
+        let first = try VoWLANCredential(secret: aSecret)
+        let second = try VoWLANCredential(secret: bSecret)
+        let sms = E2EKeyRecord(key: Data(repeating: 8, count: 32), deviceID: "iphone")
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: first)
+        let epoch = directory.transportEpoch(for: id)
+        directory.stagePairing(agentID: id, credential: second, e2e: .save(sms))
+        await directory.verifyCandidates([candidate])
+        XCTAssertEqual(peer.requests, 2, "An old peer at the same address cannot count as a new proof")
+        XCTAssertTrue(directory.hasPendingPairing(agentID: id))
+        XCTAssertEqual(directory.api(for: id)?.route, .vowlan(endpoint: endpoint, credential: first))
+        XCTAssertEqual(store.load(agentID: id), first)
+        XCTAssertTrue(keys.all.isEmpty)
+
+        // A verified registration can arrive even while the gateway is offline.
+        try await directory.persistPairing(agentID: id, credential: second, endpoint: nil, deviceName: nil)
+        XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+        XCTAssertEqual(store.load(agentID: id), second)
+        XCTAssertEqual(keys.all[id], sms)
+        XCTAssertNil(directory.api(for: id))
+        XCTAssertFalse(directory.isOnlineForDisplay(id))
+        XCTAssertNil(directory.presentationRoute(for: id))
+        let entries = VoWLANPairingRecordStore.records().filter { $0.agentID == id }
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.id, VoWLANPairingRecordStore.pairingID(for: second, agentID: id))
+        XCTAssertEqual(entries.first?.deviceName, "Fixture Android")
+        XCTAssertEqual(entries.first?.endpoints.first?.endpoint, endpoint)
+
+        // Legacy pairing can still rotate back using a new signed health response.
+        directory.stagePairing(agentID: id, credential: first)
+        await directory.verifyCandidates([candidate])
+        XCTAssertEqual(directory.api(for: id)?.route, .vowlan(endpoint: endpoint, credential: first))
+        XCTAssertGreaterThan(directory.transportEpoch(for: id), epoch)
+        XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+        XCTAssertEqual(keys.all[id], sms, "A local-only claim does not change the cloud SMS key")
+    }
+
+    func testDelayedProofCannotOverwriteNewPairingOrResurrectForgottenPhone() async throws {
+        let id = "repair-race-" + UUID().uuidString
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer { peer.stop(); VoWLANPairingRecordStore.remove(agentID: id) }
+        let endpoint = try await peer.start(), boundary = TelemetryHealthBoundary()
+        let store = MemoryWLANCredentials(), keys = MemoryE2EKeyStore()
+        let directory = LocalDeviceDirectory(credentials: store, e2eKeys: keys,
+            healthTransport: { try await boundary.send($0) })
+        let first = try VoWLANCredential(secret: aSecret)
+        let second = try VoWLANCredential(secret: bSecret)
+        let sms = E2EKeyRecord(key: Data(repeating: 9, count: 32), deviceID: "iphone")
+        for forget in [false, true] {
+            let held = expectation(description: "prior signed response in flight"), gate = ResponseGate()
+            boundary.holdNext(held, gate: gate)
+            directory.stagePairing(agentID: id, credential: first, e2e: .remove)
+            let old = Task { try await directory.verify(agentID: id, endpoint: endpoint) }
+            await fulfillment(of: [held], timeout: 2)
+            if forget {
+                try await directory.forget(agentID: id)
+            } else {
+                directory.stagePairing(agentID: id, credential: second, e2e: .save(sms))
+                try await directory.persistPairing(agentID: id, credential: second, endpoint: nil, deviceName: "Redmi")
+            }
+            await gate.release()
+            do { try await old.value; XCTFail("A superseded proof cannot commit") }
+            catch is CancellationError {}
+            XCTAssertNil(directory.api(for: id))
+            XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+            XCTAssertEqual(store.load(agentID: id), forget ? nil : second)
+            XCTAssertEqual(keys.all[id], sms)
+        }
+    }
+
+    func testNewRegistrationSupersedesInFlightCredentialWrite() async throws {
+        let id = "repair-save-" + UUID().uuidString
         defer { VoWLANPairingRecordStore.remove(agentID: id) }
-        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+        let first = try VoWLANCredential(secret: aSecret)
+        let second = try VoWLANCredential(secret: bSecret)
+        let started = expectation(description: "first credential write began")
+        let gate = DispatchSemaphore(value: 0)
+        let store = MemoryWLANCredentials(beforeSave: { credential in
+            guard credential == first else { return }
+            started.fulfill()
+            _ = gate.wait(timeout: .now() + 3)
+        })
+        let keys = MemoryE2EKeyStore()
+        let directory = LocalDeviceDirectory(credentials: store, e2eKeys: keys)
+        directory.stagePairing(agentID: id, credential: first, e2e: .remove)
+        let old = Task {
+            try await directory.persistPairing(agentID: id, credential: first, endpoint: nil, deviceName: "Old")
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let sms = E2EKeyRecord(key: Data(repeating: 9, count: 32), deviceID: "iphone")
+        directory.stagePairing(agentID: id, credential: second, e2e: .save(sms))
+        gate.signal()
+        try await directory.persistPairing(agentID: id, credential: second, endpoint: nil, deviceName: "New")
+        do { try await old.value; XCTFail("The first save cannot complete the second registration") }
+        catch is CancellationError {}
+        XCTAssertEqual(store.load(agentID: id), second)
+        XCTAssertEqual(keys.all[id], sms)
+        XCTAssertEqual(VoWLANPairingRecordStore.records().filter { $0.agentID == id }.map(\.deviceName), ["New"])
+        XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+        XCTAssertFalse(directory.isOnlineForDisplay(id))
+    }
+
+    func testFailedSMSRotationPreservesVerifiedPairingButNeverReportsOldKeyReady() async throws {
+        let id = "e2e-failure-" + UUID().uuidString
+        defer {
+            VoWLANPairingRecordStore.remove(agentID: id)
+            PairingSMSStatus.reset(id)
+        }
+        let credentials = MemoryWLANCredentials()
+        let directory = LocalDeviceDirectory(credentials: credentials,
             e2eKeys: MemoryE2EKeyStore(failure: .unavailable))
         let credential = try VoWLANCredential(secret: aSecret)
-        directory.stagePairing(agentID: id, credential: credential,
-            e2e: .save(.init(key: Data(repeating: 7, count: 32), deviceID: "fixture")))
-        let endpoint = try VoWLANEndpoint(host: "10.0.0.1", controlPort: 39000, pcmPort: 39001)
-        for _ in 0..<2 {
-            do {
-                try await directory.persistPairing(agentID: id, credential: credential, endpoint: endpoint, deviceName: nil)
-                XCTFail("Failed E2E write must remain pending and surface on retry")
-            } catch { XCTAssertEqual(error as? E2EKeyStoreError, .unavailable) }
-        }
+        let change = E2EPairingKeyChange.save(.init(key: Data(repeating: 7, count: 32), deviceID: "fixture"))
+        directory.stagePairing(agentID: id, credential: credential, e2e: change)
+        try await directory.persistPairing(agentID: id, credential: credential, endpoint: nil, deviceName: "Xiaomi")
+        XCTAssertEqual(credentials.load(agentID: id), credential)
+        XCTAssertTrue(VoWLANPairingRecordStore.records().contains { $0.agentID == id })
+        XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+        XCTAssertNil(directory.api(for: id))
+        let keys = MemoryE2EKeyStore([id: .init(key: Data(0..<32), deviceID: "fixture")])
+        XCTAssertTrue(DeviceSMSKeyStatus.status(agentID: id, store: keys, expectedDeviceID: "fixture").contains("失败"))
+        PairingSMSStatus.commit(change, agentID: id, store: keys)
+        XCTAssertEqual(DeviceSMSKeyStatus.status(agentID: id, store: keys, expectedDeviceID: "fixture"), "密钥已就绪")
+        XCTAssertTrue(DeviceSMSKeyStatus.status(agentID: id, store: keys, expectedDeviceID: "other").contains("变更"))
+        XCTAssertEqual(DeviceSMSKeyStatus.status(agentID: id, store: MemoryE2EKeyStore()), "未配置")
     }
 
     func testStagedKeyChangeCommitsWithCredential() async throws {
@@ -1705,9 +1824,16 @@ private final class MemoryWLANCredentials: LocalDeviceCredentialStoring, @unchec
     private let lock = NSLock()
     private var values: [String: VoWLANCredential] = [:]
     private let old: VoWLANCredential?
-    init(legacy: VoWLANCredential? = nil) { old = legacy }
+    private let beforeSave: (@Sendable (VoWLANCredential) -> Void)?
+    init(legacy: VoWLANCredential? = nil, beforeSave: (@Sendable (VoWLANCredential) -> Void)? = nil) {
+        old = legacy
+        self.beforeSave = beforeSave
+    }
     func load(agentID: String) -> VoWLANCredential? { lock.withLock { values[agentID] } }
-    func save(_ credential: VoWLANCredential, agentID: String) throws { lock.withLock { values[agentID] = credential } }
+    func save(_ credential: VoWLANCredential, agentID: String) throws {
+        beforeSave?(credential)
+        lock.withLock { values[agentID] = credential }
+    }
     func remove(agentID: String) { _ = lock.withLock { values.removeValue(forKey: agentID) } }
     func legacy() -> VoWLANCredential? { old }
 }

@@ -40,8 +40,9 @@ final class StandaloneSMSStore {
             boolean correlate = nativeSMS || source.equals("notification");
             String sim = SMSNotificationFallback.slot(event.optString("sim_slot"));
             long receivedAt = event.optLong("sms_received_at", 0);
-            String fingerprint = correlate ? SMSNotificationFallback.fingerprint(
-                    event.optString("sms_address", event.optString("sender")), event.optString("content")) : "";
+            String address = event.optString("sms_address", event.optString("sender"));
+            String content = event.optString("content");
+            String fingerprint = correlate ? SMSNotificationFallback.fingerprint(address, content) : "";
             List<SMSNotificationFallback.Receipt> receipts = receipts(now);
             SMSNotificationFallback.Receipt linked = null;
             List<SMSNotificationFallback.Receipt> exact = new ArrayList<>();
@@ -55,7 +56,8 @@ final class StandaloneSMSStore {
                 else if (sameSlot.isEmpty() && exact.size() == 1
                         && (sim.isEmpty() || exact.get(0).simSlot().isEmpty())) linked = exact.get(0);
                 if (linked == null && exact.isEmpty())
-                    linked = SMSNotificationFallback.match(receipts, nativeSMS, fingerprint, receivedAt, sim);
+                    linked = SMSNotificationFallback.match(receipts, nativeSMS, fingerprint,
+                            receivedAt, sim, address, content);
             }
             SMSRecentDeliveryIDs recent = recentIDs();
             JSONArray records = records();
@@ -88,13 +90,16 @@ final class StandaloneSMSStore {
             boolean known = linked != null || existing != null || recent.contains(canonical) || (!collision && recent.contains(id));
             boolean changed = false;
             JSONObject record = existing;
-            // Only a native SIM enrichment may replay an acknowledged row. It keeps its exact
-            // delivery ID, so iPhone preserves read/deletion state and Relay never alerts twice.
-            if (!known || (record == null && linked != null && nativeSMS && !sim.isEmpty()
-                    && (linked.nativeID().isEmpty() || linked.simSlot().isEmpty()))) {
+            // A late native address or SIM correction reuses the original ID
+            // locally, including after acknowledgement. Never alert again.
+            boolean nativeCorrection = nativeSMS && linked != null && (
+                    (!sim.isEmpty() && (linked.nativeID().isEmpty() || linked.simSlot().isEmpty()))
+                    || (linked.nativeID().isEmpty() && !fingerprint.equals(linked.fingerprint())));
+            if (!known || (record == null && nativeCorrection)) {
                 record = publicMessage(event).put("delivery_id", canonical)
                         .put("local_ack", false)
                         .put("cloud_sent", known || !cloudEnabled || RelayEgressGate.shared.isBlocked());
+                if (nativeCorrection && sim.isEmpty()) record.put("sim_slot", linked.simSlot());
                 records.put(record);
                 changed = true;
             } else if (record != null && nativeSMS) {

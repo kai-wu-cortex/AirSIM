@@ -2253,25 +2253,18 @@ public final class MainActivity extends Activity {
                 });
             }
 
-            @Override public void onSucceeded(String agentResponse) {
-                BridgeLog.info("pairing_completed");
-                boolean localMode = false;
-                try {
-                    localMode = new JSONObject(agentResponse).optBoolean("local_mode", false);
-                } catch (Exception ignored) {
-                    // Older Agent responses do not carry a mode marker.
-                }
-                boolean pairedLocally = localMode;
+            @Override public void onSaved(boolean localMode, boolean smsKeySaved, boolean gatewayListening) {
+                BridgeLog.info("pairing_completed local=" + localMode + " sms_key=" + smsKeySaved
+                        + " gateway_listening=" + gatewayListening);
                 runOnUiThread(() -> {
                     cancelPairingCountdown();
                     if (pairingCodeView != null) {
-                        pairingCodeView.setText("配对成功");
+                        pairingCodeView.setText("本机已保存配对");
                         pairingCodeView.setTextSize(28);
                     }
-                    if (pairingCountdownView != null) pairingCountdownView.setText("VoWLAN 密钥已安全保存");
-                    if (pairingStatus != null) pairingStatus.setText(pairedLocally
-                            ? "本地模式已启用，不使用 Relay 或 Push"
-                            : "iOS Push 身份已写入 Android Agent");
+                    if (pairingCountdownView != null) pairingCountdownView.setText("请在 iPhone 上确认配对结果");
+                    if (pairingStatus != null) pairingStatus.setText(MainScreenPresentation.pairingSummary(
+                            localMode, smsKeySaved, gatewayListening));
                     refreshAgent();
                 });
             }
@@ -2506,19 +2499,21 @@ public final class MainActivity extends Activity {
 
     private String vowlanNetworkLine() {
         String host = localVoWLANAddress();
-        return host.isEmpty() ? "同一 Wi‑Fi / 三星热点" : "同一 Wi‑Fi · " + host;
+        return host.isEmpty() ? "同一 Wi‑Fi / 手机热点" : "局域网 · " + host;
     }
 
     private boolean vowlanReady() {
         String state = VoWLANGatewayService.currentDiagnosticState();
         return (!RuntimeMode.isStandalone(this) || pcmBridgeRunning())
-                && dialerRoleHeld() && VoWLANPairingStore.configured(this) && !localVoWLANAddress().isEmpty()
+                && dialerRoleHeld() && VoWLANPairingStore.configured(this) && !VoWLANGatewayService.localListeners().isEmpty()
                 && state.contains("paired=true") && state.contains("agent_ready=true")
                 && state.contains("pcm_ready=true") && state.contains("dialer_role=true")
                 && !state.contains("avf=missing");
     }
 
     private String localVoWLANAddress() {
+        String live = VoWLANGatewayService.localListeners();
+        if (!live.isEmpty()) return live;
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces.hasMoreElements()) {
