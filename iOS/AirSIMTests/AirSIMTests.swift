@@ -2500,6 +2500,20 @@ final class WatchAgentRoutingTests: XCTestCase {
     }
 }
 
+final class VoWLANReprobeDisplayTests: XCTestCase {
+    func testRediscoveryPreservesVerifiedStateAfterFreshnessWindow() throws {
+        let endpoint = try VoWLANEndpoint(host: "192.168.78.1", controlPort: 8581, pcmPort: 8582)
+        let other = try VoWLANEndpoint(host: "192.168.78.2", controlPort: 8581, pcmPort: 8582)
+        let stale = VoWLANAvailability.verified(endpoint, at: Date().addingTimeInterval(-11))
+        XCTAssertFalse(stale.isReady())
+        XCTAssertTrue(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: other, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: false))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .discovered(endpoint, at: Date()), for: endpoint, identityResolved: true))
+    }
+}
+
 final class VoWLANNetworkRecoveryTests: XCTestCase {
     func testSameStatusNewGatewayNeedsRecoveryButDuplicateDoesNot() {
         var path = VoWLANNetworkPathGate()

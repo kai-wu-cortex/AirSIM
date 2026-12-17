@@ -429,6 +429,16 @@ enum VoWLANAvailability: Equatable, Sendable {
     var allowsCallAttempt: Bool { isOnlineForDisplay }
 }
 
+/// Rediscovery is not a disconnect. A verified endpoint stays online in the
+/// UI while a stale health proof is refreshed; only a failed probe may revoke it.
+enum VoWLANReprobeDisplayPolicy {
+    static func preservesVerified(_ availability: VoWLANAvailability,
+                                  for endpoint: VoWLANEndpoint,
+                                  identityResolved: Bool) -> Bool {
+        availability.endpoint == endpoint && availability.isOnlineForDisplay && identityResolved
+    }
+}
+
 enum ConnectionStatusHeadline {
     static func title(summary: ModuleConnectionSummary, vowlanOnline: Bool) -> String {
         if vowlanOnline { return "VoWLAN 在线" }
@@ -900,8 +910,14 @@ final class VoWLANController: ObservableObject {
                 if let endpoint {
                     self.disappearanceTask?.cancel()
                     self.discoveredEndpoint = endpoint
-                    if self.availability.endpoint == endpoint, self.availability.isReady(),
-                       self.resolvedAgentID(for: endpoint) != nil { return }
+                    if VoWLANReprobeDisplayPolicy.preservesVerified(
+                        self.availability, for: endpoint,
+                        identityResolved: self.resolvedAgentID(for: endpoint) != nil) {
+                        // A repeated Bonjour result is not a disconnect. Preserve
+                        // verified UI state while refreshing an old health proof.
+                        if !self.availability.isReady() { await self.probeNow() }
+                        return
+                    }
                     self.availability = .discovered(endpoint, at: Date())
                     await AgentVerboseTraceRecorder.shared.recordEvent(
                         source: "ios", category: "vowlan", phase: "discovered",
@@ -980,7 +996,11 @@ final class VoWLANController: ObservableObject {
                   self.browserLifecycle.accepts(generation) else { return }
             self.disappearanceTask = nil
             if let endpoint = self.discoveredEndpoint {
-                self.availability = .discovered(endpoint, at: Date())
+                // A transient empty Bonjour result is not evidence that a
+                // previously authenticated endpoint has gone offline.
+                if !self.availability.isOnlineForDisplay {
+                    self.availability = .discovered(endpoint, at: Date())
+                }
                 await self.probeNow()
             }
         }
