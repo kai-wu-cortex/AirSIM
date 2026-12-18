@@ -55,7 +55,7 @@ assert_contains "$S" 'BridgeLog.error("standalone_call_event_drop_failed", aband
   'a failure while closing a dropped call must not escape to the event worker thread'
 assert_contains "$S" 'smsUploader.flush(' \
   'cloud SMS must go through the uploader so one message cannot block the queue'
-assert_contains "$S" 'id -> relay.postJSON(registration, "/v1/events/sms", events.get(id), 12_000,' \
+assert_contains "$S" 'status.observe(events.keySet(), id -> relay.post(registration, "/v1/events/sms", events.get(id), 12_000,' \
   'cloud SMS must be posted by the uploader'"'"'s sender'
 assert_not_contains "$S" 'relay.postJSON(registration, "/v1/events/sms", event, 12_000)' \
   'the old in-loop SMS post (first failure blocks the queue) must be gone'
