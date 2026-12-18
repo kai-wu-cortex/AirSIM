@@ -132,6 +132,7 @@ public final class MainActivity extends Activity {
     private boolean agentOnline;
     private String agentDetail = "待检测";
     private boolean pushConfigured;
+    private TextView cloudSMSStatus;
     private String pushDetail = "尚未检查";
     private String pushDiagnostic = "尚未读取 Agent 的 Push 状态";
 	private boolean cloudEnabled;
@@ -189,6 +190,7 @@ public final class MainActivity extends Activity {
             bridge.refreshBridgeStatus();
             renderAudioCompatibility();
             refreshPrivilegeTile();
+            refreshCloudSMSStatus();
             if (currentPage == Page.SETTINGS) refreshShizukuStatus();
             return bridge.bridgeRunning();
         }, this::renderPCMStatus, new LiveStatusPoller.Scheduler() {
@@ -360,6 +362,7 @@ public final class MainActivity extends Activity {
         voBLEClearCredentialButton = null;
         pcmHealthTile = null;
         privilegeHealthTile = null;
+        cloudSMSStatus = null;
         shizukuStatus = null;
         privilegeChannelGroup = null;
         audioCompatibilityTitle = null;
@@ -446,6 +449,11 @@ public final class MainActivity extends Activity {
         connectionTitle.setTypeface(Typeface.DEFAULT_BOLD);
         connectionCard.addView(connectionTitle, matchWithTop(5));
         connectionCard.addView(label(connectionDetail, 13, MUTED, Gravity.START), matchWithTop(5));
+        if (RuntimeMode.isStandalone(this)) {
+            cloudSMSStatus = label("", 13, MUTED, Gravity.START);
+            connectionCard.addView(cloudSMSStatus, matchWithTop(5));
+            refreshCloudSMSStatus();
+        }
         root.addView(connectionCard, matchWithTop(12));
 
         LinearLayout bluetoothCard = card(SURFACE, 18);
@@ -2086,6 +2094,10 @@ public final class MainActivity extends Activity {
             }
             case PUSH -> {
                 details = "状态：" + pushDetail + "\n" + pushDiagnostic
+                        + (RuntimeMode.isStandalone(this)
+                            ? "\n云端短信（本次检查）：" + StandaloneAgentService.smsSummary().description()
+                                + "\nAPNs 接受推送不代表 iPhone 已收到或解密短信。"
+                            : "")
                         + "\n原因：" + (agentOnline ? "请核对开关、Relay 地址、APNs token 与最近错误"
                             : "Agent 不可达时无法确认云端注册或心跳");
                 keywords = new String[]{"push", "relay", "pairing"};
@@ -2530,6 +2542,20 @@ public final class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         return "";
+    }
+
+    private void refreshCloudSMSStatus() {
+        if (cloudSMSStatus == null) return;
+        var summary = StandaloneAgentService.smsSummary();
+        if (summary.equals(cloudSMSStatus.getTag())) return;
+        cloudSMSStatus.setTag(summary);
+        boolean visible = summary.result() != CloudSMSStatus.Result.NONE;
+        cloudSMSStatus.setVisibility(visible ? View.VISIBLE : View.GONE);
+        cloudSMSStatus.setText(visible ? "云端短信 · " + summary.description() : "");
+        if (visible) {
+            cloudSMSStatus.setTextColor(summary.retrying() > 0 || summary.result() == CloudSMSStatus.Result.REJECTED
+                    ? WARNING : MUTED);
+        }
     }
 
     private void refreshPrivilegeTile() {
