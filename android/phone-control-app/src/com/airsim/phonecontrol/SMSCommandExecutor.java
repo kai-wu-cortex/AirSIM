@@ -12,6 +12,7 @@ import android.os.Build;
 import android.provider.Telephony;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
 
 import java.util.ArrayList;
 import java.util.UUID;
@@ -51,12 +52,23 @@ public final class SMSCommandExecutor {
 
     private SMSCommandExecutor() {}
 
+    @SuppressWarnings("deprecation") // isDeviceSmsCapable() requires API 35.
     static boolean supportsSystemSMS(Context context) {
-        // The split messaging feature was introduced in API 33. Older phones
-        // advertise the umbrella telephony feature even when SMS is supported.
-        String feature = Build.VERSION.SDK_INT >= 33
-                ? PackageManager.FEATURE_TELEPHONY_MESSAGING : PackageManager.FEATURE_TELEPHONY;
-        return context.getPackageManager().hasSystemFeature(feature);
+        PackageManager features = context.getPackageManager();
+        if (Build.VERSION.SDK_INT >= 33
+                && features.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING)) {
+            return true;
+        }
+        // Some API 33+ phones omit the messaging feature. Data-only devices can
+        // also advertise telephony, so confirm SMS support before dispatch.
+        if (!features.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return false;
+        try {
+            TelephonyManager phone = context.getSystemService(TelephonyManager.class);
+            return phone != null && (Build.VERSION.SDK_INT >= 35
+                    ? phone.isDeviceSmsCapable() : phone.isSmsCapable());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     static AgentCommandDispatcher.Result execute(Context context, AgentCommand command) {
