@@ -221,6 +221,92 @@ final class SMSNavigationUITests: XCTestCase {
     }
 
     @MainActor
+    func testComposeKeepsExplicitLineWhenEnteringRecipientAndRotating() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_SMS_SIM"] = "1"
+        app.launch()
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
+
+        app.buttons["sms-compose"].tap()
+        let selector = app.buttons["sms.simSelector"]
+        XCTAssertTrue(selector.waitForExistence(timeout: 5))
+        XCTAssertTrue(selector.label.contains("SIM 2"))
+        selector.tap()
+        app.buttons["SIM 1"].tap()
+        XCTAssertTrue(selector.label.contains("SIM 1"))
+
+        let recipient = app.textFields["sms.recipient"]
+        recipient.tap()
+        recipient.typeText("123")
+        XCTAssertTrue(selector.label.contains("SIM 1"), selector.label)
+        let body = app.descendants(matching: .any)["sms.body"].firstMatch
+        body.tap()
+        body.typeText("draft")
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertTrue(selector.waitForExistence(timeout: 5))
+            XCTAssertEqual(recipient.value as? String, "123")
+            XCTAssertEqual(body.value as? String, "draft")
+            XCTAssertTrue(selector.label.contains("SIM 1"), selector.label)
+        }
+    }
+
+    @MainActor
+    func testCancelledMessageDoesNotPopulateNextDraft() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launch()
+        defer { app.terminate() }
+
+        app.buttons["sms-compose"].tap()
+        let recipient = app.textFields["sms.recipient"]
+        let body = app.descendants(matching: .any)["sms.body"].firstMatch
+        recipient.tap()
+        recipient.typeText("123")
+        body.tap()
+        body.typeText("draft")
+        app.buttons["取消"].tap()
+        app.buttons["sms-compose"].tap()
+        XCTAssertTrue(recipient.waitForExistence(timeout: 5))
+        XCTAssertNotEqual(recipient.value as? String, "123")
+        XCTAssertNotEqual(body.value as? String, "draft")
+    }
+
+    @MainActor
+    func testReplyDraftSurvivesBackOnlyForSameConversation() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_INBOX_EDGES"] = "1"
+        app.launch()
+        defer { app.terminate() }
+
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let reply = app.descendants(matching: .any)["sms.reply"].firstMatch
+        reply.tap()
+        reply.typeText("draft")
+        let back = app.buttons["sms.back"].exists ? app.buttons["sms.back"] : app.navigationBars.buttons.element(boundBy: 0)
+        back.tap()
+        row.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertEqual(reply.value as? String, "draft")
+        back.tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "inbox-edge-0")).firstMatch.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertNotEqual(reply.value as? String, "draft")
+    }
+
+    @MainActor
     func testSMSLineMenuSwitchesInThreadAndCompose() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
