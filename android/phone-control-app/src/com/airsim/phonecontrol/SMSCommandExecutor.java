@@ -34,7 +34,7 @@ public final class SMSCommandExecutor {
     static void setSuccessObserver(SuccessObserver observer){successObserver=observer;}
     private static AgentCommandDispatcher.Result confirmed(AgentCommand command,int subscription,long startedAt,int segments){
         SuccessObserver observer=successObserver;
-        if(observer!=null)try{observer.confirmed(command,subscription,startedAt);}catch(RuntimeException e){BridgeLog.error("local_remote_sms_history_failed",e);}
+        if(observer!=null)try{observer.confirmed(command,subscription,startedAt);}catch(RuntimeException e){BridgeLog.info("local_remote_sms_history_failed");}
         return AgentCommandDispatcher.Result.success(segments);
     }
 
@@ -60,6 +60,13 @@ public final class SMSCommandExecutor {
     }
 
     static AgentCommandDispatcher.Result execute(Context context, AgentCommand command) {
+        return executeBound(context, command, -1, null);
+    }
+
+    interface Handoff { boolean submit(Runnable send); }
+
+    static AgentCommandDispatcher.Result executeBound(Context context, AgentCommand command, int expected,
+                                                       Handoff guard) {
         long startedAt=System.currentTimeMillis();
         String destination = SMSPayloadPolicy.normalizeDestination(command.number);
         if (destination.isEmpty() || !SMSPayloadPolicy.validBody(command.message)) {
@@ -73,7 +80,7 @@ public final class SMSCommandExecutor {
         }
 
         try {
-            int defaultSubscription = defaultSmsSubscription(context);
+            int defaultSubscription = guard == null ? defaultSmsSubscription(context) : SubscriptionManager.INVALID_SUBSCRIPTION_ID;
             int subscriptionID = defaultSubscription;
             if (!command.simAccount.isEmpty()) {
                 try {
@@ -87,10 +94,14 @@ public final class SMSCommandExecutor {
             if (subscriptionID == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
                 return AgentCommandDispatcher.Result.failure("请在安卓 SIM 卡设置中选择默认短信 SIM");
             }
+            if (guard != null && (command.simAccount.isEmpty() || subscriptionID != expected))
+                return AgentCommandDispatcher.Result.failure("sms_line_changed");
             // Arm before every sender path: Shizuku/root may run SmsManager in
             // another process, but the MIUI confirmation window is handled here.
             SmsSendConfirmationGate.arm(SENT_TIMEOUT_MS + 15_000L);
-            RootSender root = rootSender;
+            // Bound requests need a final live SIM check at the system call.
+            // An out-of-process privileged sender cannot provide this check.
+            RootSender root = guard == null ? rootSender : null;
             if (root != null) {
                 String result = root.send(destination, command.message, subscriptionID);
                 if (result != null && result.startsWith("ok:")) {
@@ -107,7 +118,7 @@ public final class SMSCommandExecutor {
                 BridgeLog.info("sms_send_root_fallback result="
                         + (result == null || result.isEmpty() ? "unknown" : result));
             }
-            PrivilegedSender privileged = privilegedSender;
+            PrivilegedSender privileged = guard == null ? privilegedSender : null;
             if (privileged != null) {
                 String result = privileged.send(destination, command.message, subscriptionID);
                 if (result != null && result.startsWith("ok:")) {
@@ -124,7 +135,7 @@ public final class SMSCommandExecutor {
                 BridgeLog.info("sms_send_shizuku_fallback result="
                         + (result == null || result.isEmpty() ? "unknown" : result));
             }
-            BridgeLog.info("sms_send_path=system subscription=" + subscriptionID);
+            if (guard == null) BridgeLog.info("sms_send_path=system subscription=" + subscriptionID);
             SmsManager manager = managerForSubscription(context, subscriptionID);
             if (manager == null) {
                 SmsSendConfirmationGate.disarm();
@@ -141,7 +152,7 @@ public final class SMSCommandExecutor {
             String trace = attemptID.substring(0, 8);
             String action = context.getPackageName() + ".SMS_SENT." + attemptID;
             String defaultSmsPackage = Telephony.Sms.getDefaultSmsPackage(context);
-            BridgeLog.info("sms_send_started trace=" + trace + " segments=" + parts.size()
+            if (guard == null) BridgeLog.info("sms_send_started trace=" + trace + " segments=" + parts.size()
                     + " subscription=" + subscriptionID
                     + " default_subscription=" + defaultSubscription
                     + " default_sms_package=" + (defaultSmsPackage == null ? "none" : defaultSmsPackage));
@@ -152,7 +163,7 @@ public final class SMSCommandExecutor {
                         int resultCode = getResultCode();
                         int modemError = intent.getIntExtra("errorCode", -1);
                         confirmation.record(segment, resultCode);
-                        BridgeLog.info("sms_send_callback trace=" + trace + " segment=" + segment
+                        if (guard == null) BridgeLog.info("sms_send_callback trace=" + trace + " segment=" + segment
                                 + " result=" + resultCode
                                 + " result_text=" + SMSResultCode.describe(resultCode)
                                 + " modem_error=" + modemError);
@@ -173,22 +184,27 @@ public final class SMSCommandExecutor {
                     sentIntents.add(PendingIntent.getBroadcast(context, index, sent,
                             PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE));
                 }
-                if (parts.size() == 1) {
-                    manager.sendTextMessage(destination, null, parts.get(0), sentIntents.get(0), null);
-                } else {
-                    manager.sendMultipartTextMessage(destination, null, parts, sentIntents, null);
-                }
+                Runnable send = () -> {
+                    if (parts.size() == 1) {
+                        manager.sendTextMessage(destination, null, parts.get(0), sentIntents.get(0), null);
+                    } else {
+                        manager.sendMultipartTextMessage(destination, null, parts, sentIntents, null);
+                    }
+                };
+                if (guard == null) send.run();
+                else if (manager.getSubscriptionId() != expected || !guard.submit(send))
+                    return AgentCommandDispatcher.Result.failure("sms_line_changed");
                 SMSConfirmation.Outcome outcome = confirmation.await(SENT_TIMEOUT_MS);
                 if (!outcome.complete()) {
                     SmsSendConfirmationGate.disarm();
-                    BridgeLog.info("sms_send_timeout trace=" + trace + " confirmed="
+                    if (guard == null) BridgeLog.info("sms_send_timeout trace=" + trace + " confirmed="
                             + outcome.confirmedSegments() + " total=" + parts.size());
                     return AgentCommandDispatcher.Result.failure("等待系统短信发送回执超时；请先确认短信是否发出，勿立即重试");
                 }
                 if (!outcome.success()) {
                     SmsSendConfirmationGate.disarm();
                     int errorCode = outcome.errorCode();
-                    BridgeLog.info("sms_send_rejected trace=" + trace + " result=" + errorCode
+                    if (guard == null) BridgeLog.info("sms_send_rejected trace=" + trace + " result=" + errorCode
                             + " result_text=" + SMSResultCode.describe(errorCode));
                     String hint = SMSResultCode.isModemError(errorCode)
                             ? "；请检查默认短信 SIM 和信号，并允许小米的短信发送确认弹窗" : "";
@@ -196,7 +212,7 @@ public final class SMSCommandExecutor {
                             "系统短信发送失败（" + SMSResultCode.describe(errorCode) + hint + "）");
                 }
                 SmsSendConfirmationGate.disarm();
-                BridgeLog.info("sms_send_confirmed trace=" + trace + " segments=" + parts.size());
+                if (guard == null) BridgeLog.info("sms_send_confirmed trace=" + trace + " segments=" + parts.size());
                 return confirmed(command,subscriptionID,startedAt,parts.size());
             } finally {
                 SmsSendConfirmationGate.disarm();
@@ -209,7 +225,7 @@ public final class SMSCommandExecutor {
             return AgentCommandDispatcher.Result.failure("短信发送等待被中断；请先确认短信是否发出，勿立即重试");
         } catch (RuntimeException error) {
             SmsSendConfirmationGate.disarm();
-            BridgeLog.error("sms_send_failed", error);
+            if (guard == null) BridgeLog.error("sms_send_failed", error);
             return AgentCommandDispatcher.Result.failure("Android 短信发送失败：" + error.getClass().getSimpleName());
         }
     }

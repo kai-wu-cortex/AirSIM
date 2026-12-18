@@ -1599,11 +1599,13 @@ final class AppModel: ObservableObject {
     }
 
     func smsSIMSlots(for agentID: String) -> [AndroidSIMSlot] {
-        if ConnectionModePreference.selected() == .cloud,
-           let slots = (cloudAgentDirectory ?? cloudAgentStatus)?.agents
-                .first(where: { $0.agentID == agentID })?.simSlots {
-            SMSSIMPreference.remember(agentID: agentID, slots: slots)
-            return slots
+        let mode = ConnectionModePreference.selected()
+        let bluetoothReady = voble.state == .ready && voble.authenticatedIdentity == agentID
+        if mode == .cloud || (mode == .automatic && localDevices.api(for: agentID) == nil &&
+            !bluetoothReady && verifiedVoWLANAPI() == nil) {
+            let hosts = (cloudAgentDirectory ?? cloudAgentStatus)?.agents.filter { $0.agentID == agentID } ?? []
+            guard hosts.count == 1, let host = hosts.first else { return [] }
+            return VoIPPushController.shared.authenticatedSMSSlots(host)
         }
         let live = simSlotOverrides[agentID]
             ?? vobleHub.retainedBundle(for: agentID)?.central.deviceInformation?.simSlots
@@ -3976,139 +3978,101 @@ final class AppModel: ObservableObject {
         return feedback
     }
 
-    func sendSMS(to phone: String, content: String) async -> Bool {
-        let boundAtStart = boundAgentID
+    func smsLine(for recipient: String) -> SMSLine? {
+        guard let agent = smsFeedbackDeviceID else { return nil }
+        let id = selectedSMSSlotID(for: agent, recipient: Self.validatedNumber(recipient))
+        return SMSLine(agentID: agent, slot: smsSIMSlots(for: agent).first { $0.id == id })
+    }
+
+    func sendSMS(to phone: String, content: String, selection: SMSLine? = nil) async -> Bool {
         let target = Self.validatedNumber(phone)
         let body = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty, !body.isEmpty, body.count <= 2_000 else { return false }
-        var smsRoute = "none"
-        var smsSlotLabel = "-"
-        let selectedFeedbackDeviceID = smsFeedbackDeviceID
-        var feedbackDeviceID = selectedFeedbackDeviceID
-        let submissionStartedAt = Date()
-        if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
+        guard !target.isEmpty, !body.isEmpty, body.unicodeScalars.count <= 2_000 else {
+            errorMessage = CloudSMSError.invalid.localizedDescription
+            return false
+        }
+        guard let line = selection ?? smsLine(for: target), line.agentID == smsFeedbackDeviceID else {
+            errorMessage = CloudSMSError.line.localizedDescription
+            return false
+        }
+        let agent = line.agentID
+        let started = Date()
+        if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: started) > 0 {
             errorMessage = feedback.message
             return false
         }
+        let key = SMSAttempts.key(target, body)
+        guard SMSAttempts.enter(key) else {
+            errorMessage = CloudSMSError.duplicate.localizedDescription
+            return false
+        }
+        defer { SMSAttempts.leave(key) }
         do {
-            // The outgoing SMS selection is independent of the current call's
-            // immutable PCM route and of the legacy default browser's status.
-            let localAPI: AirSIMAPI?
-            if let boundAtStart {
-                localAPI = localDevices.api(for: boundAtStart) ?? verifiedVoWLANAPI()
-            } else {
-                localAPI = verifiedVoWLANAPI()
+            let previous: SMSAttempts.Attempt?
+            do { previous = try SMSAttempts.pending(key) } catch { throw CloudSMSError.storage }
+            if let previous {
+                guard !previous.confirmed else { throw CloudSMSError.duplicate }
+                guard previous.envelope != nil, previous.agent == agent else { throw CloudSMSError.uncertain }
             }
-            // A signed VoWLAN health check is the reachability authority. The global
-            // polling flags can briefly lag during route switches and must not disable SMS.
-            let localReachable = localAPI != nil
-            let smsAgentID = boundAtStart ?? currentAndroidAgent?.id
-            let smsSlot = smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
-            let voBLEReady = voble.state == .ready
-                && (boundAtStart == nil || voble.authenticatedIdentity == boundAtStart)
-            if localReachable {
-                smsRoute = "vowlan"
-            } else if voBLEReady {
-                smsRoute = "voble"
-            } else {
-                smsRoute = CloudModePreference.isEnabled() ? "cloud" : "none"
-            }
-            smsSlotLabel = smsSlot ?? "-"
-            let startRoute = smsRoute
-            let startSlot = smsSlotLabel
-            let startChars = body.count
-            let startBound = boundAtStart != nil
-            Task {
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "sms", phase: "send_start",
-                    title: "发送短信",
-                    fields: ["route": startRoute, "slot": startSlot,
-                             "chars": String(startChars),
-                             "bound": String(startBound)]
-                )
-            }
+            var attempt = previous ?? SMSAttempts.Attempt(id: UUID(), date: started, agent: agent)
+            let mode = ConnectionModePreference.selected()
+            let local = localDevices.api(for: agent) ?? verifiedVoWLANAPI()
+            let slots = smsSIMSlots(for: agent)
+            if previous == nil && !line.matches(slots, strict: false) { throw CloudSMSError.line }
+            let label = slots.first { $0.id == line.account }?.displaySlotTitle
             let result: SMSSendResult
-            if localReachable {
-                feedbackDeviceID = boundAtStart ?? resolvedSourceAgentID(for: localAPI!) ?? smsAgentID
-                result = try await localAPI!.sendSMS(to: target, message: body, simAccount: smsSlot)
-            } else if voBLEReady {
-                let response = try await voble.sendSMS(
-                    to: target, message: body, simAccount: smsSlot)
+            // A pending cloud request can only be queried. Never switch it to a direct transport.
+            if previous == nil, mode != .cloud, mode != .bluetooth, let local {
+                guard resolvedSourceAgentID(for: local) == agent else { throw CloudSMSError.line }
+                try SMSAttempts.save(attempt, key: key)
+                let standalone = pairedAndroidAgents.contains { $0.id == agent && $0.agentKind == "standalone" }
+                result = try await local.sendSMS(to: target, message: body, simAccount: line.account,
+                    requestID: standalone ? attempt.id : nil, line: line)
+            } else if previous == nil, mode != .cloud, mode != .vowlan,
+                      voble.state == .ready, voble.authenticatedIdentity == agent {
+                try SMSAttempts.save(attempt, key: key)
+                let response = try await voble.sendSMS(to: target, message: body, simAccount: line.account,
+                    requestID: attempt.id, line: line)
                 guard response.success else {
-                    throw VoBLECentralError.bluetooth(
-                        response.detail.isEmpty ? response.code : response.detail)
+                    throw VoBLECentralError.bluetooth(response.detail.isEmpty ? response.code : response.detail)
                 }
                 result = SMSSendResult(sent: true, segments: Int(response.detail) ?? 1)
-            } else if CloudModePreference.isEnabled() {
-                let route: CloudCommandTarget
-                if let cached = cloudDialTarget(bound: boundAtStart) {
-                    route = cached
-                    CloudAgentTargetStore.remember(route.agentID)
-                } else {
-                    let status = try await VoIPPushController.shared.fetchCloudAgentStatus()
-                    route = try cloudTarget(status: status, bound: boundAtStart,
-                                            requireOnline: false)
-                    CloudAgentTargetStore.remember(route.agentID)
-                }
-                if smsSlot != nil, route.agentID != smsAgentID {
-                    throw CloudCommandError.failed("短信发送设备已变化，请重新选择发送卡")
-                }
-                feedbackDeviceID = route.agentID
-                result = try await VoIPPushController.shared.sendCloudSMS(to: target, message: body, target: route, simAccount: smsSlot)
             } else {
-                throw CloudCommandError.cloudModeDisabled
-            }
-            guard result.sent else {
-                throw APIError.unreadablePayload("短信发送结果尚未确认，请先核实收件方，避免重复发送。")
-            }
-            let sentPhase = result.sent ? "sent" : "not_sent"
-            let sentTitle = result.sent ? "短信已发送" : "短信未发送"
-            let sentSegments = result.segments ?? 0
-            let sentRoute = smsRoute
-            let sentSlot = smsSlotLabel
-            let sent = result.sent
-            Task {
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "sms",
-                    phase: sentPhase, title: sentTitle,
-                    fields: ["route": sentRoute, "slot": sentSlot,
-                             "segments": String(sentSegments)],
-                    isFailure: !sent
-                )
-            }
-            if result.sent {
-                if let feedbackDeviceID { smsSubmissionFeedbackByDevice.removeValue(forKey: feedbackDeviceID) }
-                if let smsAgentID, let smsSlot {
-                    SMSSIMPreference.select(smsSlot, agentID: smsAgentID, recipient: target)
+                guard (mode == .cloud || mode == .automatic), CloudModePreference.isEnabled()
+                else {
+                    if previous != nil { throw CloudSMSError.uncertain }
+                    throw CloudCommandError.cloudModeDisabled
                 }
-                let slotLabel = smsAgentID.flatMap { id in smsSIMSlots(for: id).first { $0.id == smsSlot }.map { slot in
-                    slot.displaySlotTitle
-                } }
-                saveSentMessage(recipient: target, content: body, agentID: smsAgentID, simSlot: slotLabel)
+                guard boundAgentID != nil || pairedAndroidAgents.count == 1 else { throw CloudSMSError.line }
+                guard PairedAndroidDeviceStore.permits(agent) else { throw CloudSMSError.key }
+                result = try await VoIPPushController.shared.sendCloudSMS(to: target, message: body, line: line,
+                    key: key, attempt: attempt, stillSelected: {
+                        self.smsFeedbackDeviceID == agent && ConnectionModePreference.selected() == mode
+                    }, onProgress: { message in
+                        self.smsSubmissionFeedbackByDevice[agent] = SMSSubmissionFeedback(
+                            kind: .busy, recipient: target, message: message, retryAfter: nil)
+                    })
             }
-            if localReachable { await refreshMessages(silently: true) }
-            return result.sent
+            guard result.sent else { throw CloudSMSError.uncertain }
+            attempt.confirmed = true
+            attempt.date = Date()
+            try? SMSAttempts.save(attempt, key: key)
+            smsSubmissionFeedbackByDevice.removeValue(forKey: agent)
+            if let account = line.account { SMSSIMPreference.select(account, agentID: agent, recipient: target) }
+            saveSentMessage(recipient: target, content: body, agentID: agent, simSlot: label)
+            if previous == nil && local != nil && mode != .cloud { await refreshMessages(silently: true) }
+            return true
         } catch {
-            let failureDetail = error.localizedDescription
-            let feedback = SMSSubmissionFeedback.make(detail: failureDetail, recipient: target,
-                startedAt: submissionStartedAt, now: Date(),
-                previous: feedbackDeviceID.flatMap { smsSubmissionFeedbackByDevice[$0] })
-            if let feedbackDeviceID { smsSubmissionFeedbackByDevice[feedbackDeviceID] = feedback }
-            let failureType = String(describing: type(of: error))
-            let failureRoute = smsRoute
-            let failureSlot = smsSlotLabel
-            Task {
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "sms", phase: feedback.kind == .failed ? "send_failed" : "send_unconfirmed",
-                    title: feedback.kind == .failed ? "短信发送未完成" : "短信发送待确认",
-                    detail: failureDetail,
-                    fields: ["route": failureRoute, "slot": failureSlot,
-                             "error_type": failureType],
-                    isFailure: true
-                )
+            let feedback: SMSSubmissionFeedback
+            if let error = error as? CloudSMSError {
+                feedback = SMSSubmissionFeedback(kind: [.queued, .submitted, .uncertain].contains(error) ? .uncertain : .failed,
+                    recipient: target, message: error.localizedDescription, retryAfter: nil)
+            } else {
+                feedback = SMSSubmissionFeedback.make(detail: error.localizedDescription, recipient: target,
+                    startedAt: started, now: Date(), previous: smsSubmissionFeedbackByDevice[agent])
             }
-            // Keep raw device errors in diagnostics, not the user-facing alert.
-            if selectedFeedbackDeviceID == smsFeedbackDeviceID { errorMessage = feedback.message }
+            smsSubmissionFeedbackByDevice[agent] = feedback
+            if agent == smsFeedbackDeviceID { errorMessage = feedback.message }
             return false
         }
     }

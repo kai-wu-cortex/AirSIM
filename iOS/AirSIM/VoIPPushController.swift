@@ -268,6 +268,13 @@ enum RelayConfiguration {
 }
 
 enum RelayHealthValidation {
+    static func encryptedSMS(statusCode: Int, data: Data) throws {
+        guard version(statusCode: statusCode, data: data) != nil,
+              let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              let flags = payload.capabilities?.values,
+              flags["e2e_sms"] == 1, flags["e2e_sms_out"] == 1,
+              flags["agent_command_routing"] == 1 else { throw CloudSMSError.notAllowed }
+    }
     private struct Payload: Decodable {
         let ok: Bool
         let service: String
@@ -710,6 +717,7 @@ private struct CloudCommandEnqueueResponse: Decodable {
 
 private struct CloudCommandResultResponse: Decodable {
     struct Result: Decodable {
+        let box: String?
         let dialing: Bool?
         let sent: Bool?
         let segments: Int?
@@ -1544,6 +1552,10 @@ final class VoIPPushController: NSObject {
         guard let registration = currentRegistration(allowLocalMode: allowLocalMode) else {
             throw CloudAgentStatusError.unavailable
         }
+        return try await readCloudStatus(registration)
+    }
+
+    private func readCloudStatus(_ registration: AgentPushRegistration) async throws -> CloudAgentStatus {
         guard let url = RelayEndpoint.url(
             base: registration.relayURL,
             path: "v1/devices/status"
@@ -1591,7 +1603,6 @@ final class VoIPPushController: NSObject {
             commandID: commandID,
             type: "dial",
             number: number,
-            message: nil,
             simAccount: simAccount,
             mediaTransport: mediaTransport
         )
@@ -1628,24 +1639,121 @@ final class VoIPPushController: NSObject {
         )
     }
 
-    func sendCloudSMS(to number: String, message: String, target: CloudCommandTarget,
-                      simAccount: String? = nil) async throws -> SMSSendResult {
-        let commandID = UUID()
-        guard let registration = currentRegistration() else { throw CloudCommandError.unavailable }
-        let enqueue = try await enqueueCloudCommand(
-            target: target, registration: registration,
-            commandID: commandID,
-            type: "send_sms",
-            number: number,
-            message: message,
-            simAccount: simAccount
-        )
-        guard enqueue.accepted else { throw CloudCommandError.invalidResponse }
-        let outcome = try await waitForCloudCommand(commandID: commandID, target: target, registration: registration, timeout: 5 * 60)
-        guard outcome.status == "completed", outcome.result?.sent == true else {
-            throw CloudCommandError.failed(outcome.error ?? "模块发送短信失败")
+    // Never include a recipient, body or registration secret in the preflight.
+    func checkCloudSMSPolicy(address: String) async throws {
+        guard let url = RelayEndpoint.url(base: address, path: "healthz") else { throw CloudSMSError.unknown }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        guard let (data, response) = try? await RelayEgressGate.shared.send(request),
+              let http = response as? HTTPURLResponse else { throw CloudSMSError.unknown }
+        try RelayHealthValidation.encryptedSMS(statusCode: http.statusCode, data: data)
+    }
+
+    private func smsChannel(agent: String, registration: AgentPushRegistration) throws -> SealedSMS {
+        guard CloudModePreference.isEnabled(), configuredRelayURL() == registration.relayURL,
+              PairedAndroidDeviceStore.permits(agent), registration.deviceSecret.utf8.count >= 16,
+              registration.deviceSecret.utf8.count <= 512,
+              let current = currentRegistration(), current.deviceID == registration.deviceID,
+              current.deviceSecret == registration.deviceSecret,
+              let record = try? KeychainE2EKeyStore.shared.record(agentID: agent),
+              record.deviceID == registration.deviceID,
+              let credential = VoWLANCredentialStore.load(agentID: agent) else { throw CloudSMSError.key }
+        return try SealedSMS(deviceID: record.deviceID, agentID: agent,
+                             smsKey: record.key, localKey: credential.secret)
+    }
+
+    func authenticatedSMSSlots(_ host: CloudAndroidAgent) -> [AndroidSIMSlot] {
+        guard let registration = currentRegistration(), let box = host.sealedRoster,
+              let channel = try? smsChannel(agent: host.agentID, registration: registration),
+              let slots = try? channel.roster(box, as: AndroidSIMSlot.self, now: Int64(Date().timeIntervalSince1970))
+        else { return [] }
+        return slots
+    }
+
+    func sendCloudSMS(to number: String, message: String, line: SMSLine, key: String,
+                      attempt: SMSAttempts.Attempt, stillSelected: () -> Bool,
+                      onProgress: (String) -> Void) async throws -> SMSSendResult {
+        guard let registration = currentRegistration() else { throw CloudSMSError.key }
+        return try await submitCloudSMS(to: number, message: message, line: line, key: key,
+            attempt: attempt, registration: registration, onProgress: onProgress) {
+                guard stillSelected() else { throw CloudSMSError.line }
+                return try self.smsChannel(agent: line.agentID, registration: registration)
+            }
+    }
+
+    func submitCloudSMS(to number: String, message: String, line: SMSLine, key: String,
+                        attempt: SMSAttempts.Attempt, registration: AgentPushRegistration,
+                        onProgress: (String) -> Void, channel: () throws -> SealedSMS) async throws -> SMSSendResult {
+        let agent = line.agentID
+        let address = registration.relayURL
+        let target = CloudCommandTarget(agentID: agent, routingVersion: 1)
+        guard CloudAgentRouting.validID(agent), let url = RelayEndpoint.url(base: address, path: "v2/commands/enqueue"),
+              attempt.agent == agent, !attempt.confirmed else { throw CloudSMSError.uncertain }
+        let envelope: SealedSMS.Envelope
+        var accepted = false
+        if let previous = attempt.envelope {
+            // Even if LAN/BLE has returned, only query this exact ID. Never enqueue again.
+            guard previous.id == attempt.id, attempt.line == line.identity else { throw CloudSMSError.uncertain }
+            _ = try channel()
+            envelope = previous
+        } else {
+            _ = try channel()
+            try await checkCloudSMSPolicy(address: address)
+            _ = try channel()
+            guard let status = try? await readCloudStatus(registration), status.commandRoutingVersion == 1,
+                  status.agents.filter({ $0.agentID == agent }).count == 1,
+                  let host = status.agents.first(where: { $0.agentID == agent }), host.cloudOnline,
+                  host.commandRoutingVersion == 1, let box = host.sealedRoster else { throw CloudSMSError.host }
+            try Task.checkCancellation()
+            let channel = try channel()
+            let time = Int64(Date().timeIntervalSince1970)
+            guard let slots = try? channel.roster(box, as: AndroidSIMSlot.self, now: time) else {
+                throw CloudSMSError.host
+            }
+            guard line.matches(slots, strict: true), let account = line.account, let slot = line.index,
+                  let subscription = line.subscription else { throw CloudSMSError.line }
+            let intent = SealedSMS.Intent(number: number, body: message, account: account, slot: slot,
+                                          subscription: subscription, time: time)
+            guard let sealed = try? channel.seal(intent, id: attempt.id) else { throw CloudSMSError.invalid }
+            envelope = sealed
+            var reserved = attempt
+            reserved.envelope = sealed
+            reserved.line = line.identity
+            do { try SMSAttempts.save(reserved, key: key) } catch { throw CloudSMSError.storage }
+            var body = sealed.command(agent: agent)
+            body["device_id"] = registration.deviceID
+            body["device_secret"] = registration.deviceSecret
+            let response = try? await relayRequest(url: url, body: body, as: CloudCommandEnqueueResponse.self)
+            accepted = response?.accepted == true && response?.commandID == attempt.id.uuidString.lowercased()
+            if accepted { onProgress("中继已受理，正在等待安卓回执。") }
         }
-        return SMSSendResult(sent: true, segments: outcome.result?.segments)
+        var submitted = false
+        guard let outcome = try? await waitForCloudCommand(commandID: attempt.id, target: target,
+                registration: registration, timeout: attempt.envelope == nil ? 125 : 8, progress: { update in
+                    guard !submitted, update.commandID == attempt.id.uuidString.lowercased(),
+                          let box = update.result?.box,
+                          let receipt = try? channel().receipt(box, for: envelope),
+                          receipt.code == "submitted" else { return }
+                    submitted = true
+                    onProgress("安卓已提交系统，正在等待各段发送结果。")
+                }),
+              outcome.commandID == attempt.id.uuidString.lowercased(), outcome.status == "completed",
+              let box = outcome.result?.box,
+              let receipt = try? channel().receipt(box, for: envelope)
+        else {
+            if submitted { throw CloudSMSError.submitted }
+            throw accepted ? CloudSMSError.queued : CloudSMSError.uncertain
+        }
+        switch receipt.code {
+        case "sent": return SMSSendResult(sent: true, segments: receipt.segments)
+        case "failed": throw CloudSMSError.failed
+        case "line", "permission", "unavailable":
+            // Only authenticated pre-dispatch failures permit a new submission.
+            try? SMSAttempts.save(nil, key: key)
+            if receipt.code == "permission" { throw CloudSMSError.permission }
+            if receipt.code == "line" { throw CloudSMSError.line }
+            throw CloudSMSError.unavailable
+        default: throw submitted ? CloudSMSError.submitted : CloudSMSError.uncertain
+        }
     }
 
     func sendCloudDTMF(_ digit: String, call: IncomingVoIPCall) async throws {
@@ -1658,7 +1766,6 @@ final class VoIPPushController: NSObject {
             commandID: commandID,
             type: "dtmf",
             number: digit,
-            message: nil,
             call: call
         )
         guard enqueue.accepted else { throw CloudCommandError.invalidResponse }
@@ -1674,7 +1781,6 @@ final class VoIPPushController: NSObject {
         commandID: UUID,
         type: String,
         number: String,
-        message: String?,
         simAccount: String? = nil,
         mediaTransport: CloudMediaTransport? = nil,
         call: IncomingVoIPCall? = nil
@@ -1696,13 +1802,14 @@ final class VoIPPushController: NSObject {
         if let call {
             body.merge(CloudAgentRouting.callIdentity(call)) { _, new in new }
         }
-        if let message { body["message"] = message }
         if let simAccount, !simAccount.isEmpty { body["sim_account"] = simAccount }
         if let mediaTransport { body["media_transport"] = mediaTransport.rawValue }
         return try await relayRequest(url: url, body: body, as: CloudCommandEnqueueResponse.self)
     }
 
-    private func waitForCloudCommand(commandID: UUID, target: CloudCommandTarget, registration: AgentPushRegistration, timeout: TimeInterval) async throws -> CloudCommandResultResponse {
+    private func waitForCloudCommand(commandID: UUID, target: CloudCommandTarget, registration: AgentPushRegistration,
+                                     timeout: TimeInterval, progress: (CloudCommandResultResponse) -> Void = { _ in }
+    ) async throws -> CloudCommandResultResponse {
         guard let url = RelayEndpoint.url(base: registration.relayURL, path: "v2/commands/result") else {
             throw CloudCommandError.unavailable
         }
@@ -1717,7 +1824,10 @@ final class VoIPPushController: NSObject {
                 ],
                 as: CloudCommandResultResponse.self
             )
-        }, isTerminal: { $0.status == "completed" || $0.status == "failed" })
+        }, isTerminal: { response in
+            progress(response)
+            return ["completed", "failed", "expired"].contains(response.status)
+        })
     }
 
     private func relayRequest<Response: Decodable>(

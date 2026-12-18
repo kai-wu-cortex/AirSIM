@@ -1357,25 +1357,30 @@ struct MessagesView: View {
 private struct SMSAccountPicker: View {
     @EnvironmentObject private var model: AppModel
     let recipient: String
+    @Binding var selection: SMSLine?
     var body: some View {
-        if let agentID = model.currentAndroidAgent?.id ?? AndroidAgentBindingPreference.selected() {
-            let slots = model.smsSIMSlots(for: agentID)
+        if let agent = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id {
+            let slots = model.smsSIMSlots(for: agent)
+            let line = selection ?? model.smsLine(for: recipient)
+            let valid = line?.agentID == agent && line?.matches(slots, strict: false) == true
+            let label = slots.first(where: { valid && $0.id == line?.account })?.label ?? "请重新选卡"
             if !slots.isEmpty {
-                CompactSIMPicker(slots: slots,
-                    selectedID: model.selectedSMSSlotID(for: agentID, recipient: recipient),
-                    select: { slot in model.selectSMSSlot(slot.id, for: agentID, recipient: recipient) }) {
+                CompactSIMPicker(slots: slots, selectedID: valid ? line?.account : nil, select: { slot in
+                    selection = SMSLine(agentID: agent, slot: slot)
+                    model.selectSMSSlot(slot.id, for: agent, recipient: recipient)
+                }) {
                     HStack(spacing: 4) {
-                        Text(slots.first(where: { $0.id == model.selectedSMSSlotID(for: agentID, recipient: recipient) })?.label ?? "发送卡")
-                            .lineLimit(1)
-                        if slots.count > 1 { Image(systemName: "chevron.down").font(.caption2.weight(.semibold)) }
+                        Text(label).lineLimit(1)
+                        if slots.count > 1 || !valid { Image(systemName: "chevron.down").font(.caption2.weight(.semibold)) }
                     }
                     .font(.caption)
                 }
-                .disabled(slots.count < 2)
-                .accessibilityLabel("发送线路，\(slots.first(where: { $0.id == model.selectedSMSSlotID(for: agentID, recipient: recipient) })?.label ?? "安卓默认短信卡")")
+                .disabled(slots.count < 2 && valid)
+                .accessibilityLabel("发送线路，\(label)")
                 .accessibilityIdentifier("sms.simSelector")
             } else {
-                Label("安卓默认短信卡", systemImage: "simcard").font(.caption).foregroundStyle(.secondary)
+                Label(ConnectionModePreference.selected() == .cloud ? "未验证发送卡" : "安卓默认短信卡",
+                      systemImage: "simcard").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1400,6 +1405,7 @@ struct MessageThreadView: View {
     @State private var bottomOverlayHeight: CGFloat = 64
     @StateObject private var scrollEdges = SMSScrollEdgeSource()
     @State private var reply = ""
+    @State private var replyLine: SMSLine?
     @State private var sendingReply = false
     @State private var feedbackClock = Date()
     @State private var pendingDeletion: Set<String> = []
@@ -1561,7 +1567,7 @@ struct MessageThreadView: View {
                     LabeledContent("号码", value: sender)
                         .textSelection(.enabled)
                 }
-                Section("发送线路") { SMSAccountPicker(recipient: sender) }
+                Section("发送线路") { SMSAccountPicker(recipient: sender, selection: $replyLine).disabled(sendingReply) }
             }
             .navigationTitle("联系人与发送线路")
             .navigationBarTitleDisplayMode(.inline)
@@ -1580,16 +1586,27 @@ struct MessageThreadView: View {
         guard !body.isEmpty, !sendingReply,
               (replyFeedback?.remainingSeconds(at: Date()) ?? 0) == 0 else { return }
         let draft = reply
+        let recipient = sender
+        guard let line = replyLine ?? model.smsLine(for: recipient) else {
+            model.errorMessage = CloudSMSError.line.localizedDescription
+            return
+        }
         sendingReply = true
         Task {
-            let sent = await model.sendSMS(to: sender, content: body)
-            if sent, reply == draft { reply = "" }
+            let sent = await model.sendSMS(to: recipient, content: body, selection: line)
+            if sent, sender == recipient, reply == draft {
+                reply = ""
+                replyLine = nil
+            }
             sendingReply = false
         }
     }
 
     var body: some View {
         conversationChrome(timeline)
+        .onChange(of: reply) { text in
+            if !text.isEmpty, replyLine == nil { replyLine = model.smsLine(for: sender) }
+        }
         .overlay(alignment: .top) {
             // Align the avatar with the native back control without fitting it into the toolbar.
             conversationHeader.padding(.top, -40)
@@ -1868,6 +1885,7 @@ private struct MessageComposer: View {
     @EnvironmentObject private var model: AppModel
     @State private var recipient: String
     @State private var content = ""
+    @State private var sendLine: SMSLine?
     @State private var sending = false
     @State private var feedbackClock = Date()
     @State private var showingContacts = false
@@ -1906,7 +1924,7 @@ private struct MessageComposer: View {
                 recipientBar
                 HStack(spacing: 8) {
                     Text("发件线路：").font(.subheadline).foregroundStyle(.secondary)
-                    SMSAccountPicker(recipient: recipient).disabled(sending)
+                    SMSAccountPicker(recipient: recipient, selection: $sendLine).disabled(sending)
                     Spacer()
                 }
                 .padding(.horizontal, 16).padding(.vertical, 8)
@@ -1925,6 +1943,9 @@ private struct MessageComposer: View {
                 messageInputBar
             }
             .background(PhoneBackdrop())
+            .onChange(of: content) { text in
+                if !text.isEmpty, sendLine == nil { sendLine = model.smsLine(for: recipient) }
+            }
             .navigationTitle(L10n.t("新信息"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2059,9 +2080,13 @@ private struct MessageComposer: View {
         guard canSend else { return }
         let submittedRecipient = recipient
         let submittedContent = content
+        guard let line = sendLine ?? model.smsLine(for: submittedRecipient) else {
+            model.errorMessage = CloudSMSError.line.localizedDescription
+            return
+        }
         sending = true
         Task {
-            if await model.sendSMS(to: submittedRecipient, content: submittedContent),
+            if await model.sendSMS(to: submittedRecipient, content: submittedContent, selection: line),
                recipient == submittedRecipient, content == submittedContent { dismiss() }
             sending = false
         }

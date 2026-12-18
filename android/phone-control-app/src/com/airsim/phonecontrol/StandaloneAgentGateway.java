@@ -224,8 +224,15 @@ final class StandaloneAgentGateway {
             case "/api/calls/reject" -> command("reject", localCallTarget("reject", input), "", "");
             case "/api/calls/hangup" -> command("end", localCallTarget("end", input), "", "");
             case "/api/calls/dtmf" -> command("dtmf", localCallTarget("dtmf", input), input.optString("digit", ""), "");
-            case "/api/sms/send" -> command("send_sms", "", input.optString("phone", ""),
-                    input.optString("message", ""), input.optString("sim_account", ""));
+            case "/api/sms/send" -> {
+                if (input.has("request_id")) {
+                    var result = StandaloneSMSOut.local(context, input);
+                    yield result.success() ? ok(new JSONObject().put("sent", true)
+                            .put("segments", result.segments()).toString()) : error(502, result.error());
+                }
+                yield command("send_sms", "", input.optString("phone", ""),
+                        input.optString("message", ""), input.optString("sim_account", ""));
+            }
             case "/api/calls/history/ack" -> {
                 JSONArray ids = input.optJSONArray("ids") == null ? new JSONArray() : input.getJSONArray("ids");
                 synchronized (callsLock) {
@@ -264,11 +271,16 @@ final class StandaloneAgentGateway {
         agentEvents.advance();
     }
 
-    synchronized JSONObject executeCloudCommand(JSONObject command) throws Exception {
+    JSONObject executeCloudCommand(JSONObject command) throws Exception {
         return executeCloudCommand(command,()->true);
     }
 
-    synchronized JSONObject executeCloudCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent) throws Exception {
+    JSONObject executeCloudCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent) throws Exception {
+        return executeCloudCommand(command, stillCurrent, ignored -> {});
+    }
+
+    JSONObject executeCloudCommand(JSONObject command, java.util.function.BooleanSupplier stillCurrent,
+                                   StandaloneSMSOut.Progress progress) throws Exception {
         RelayEgressGate.Lease lease;
         try { lease = RelayEgressGate.shared.acquire(() -> {}); }
         catch (java.io.IOException denied) {
@@ -278,7 +290,11 @@ final class StandaloneAgentGateway {
         // Track the action as well as its HTTP/socket: an already dispatched operation
         // must finish before Android can acknowledge that the old generation drained.
         try (lease) {
-            return executeAdmittedCloudCommand(command, () -> lease.isCurrent() && stillCurrent.getAsBoolean());
+            java.util.function.BooleanSupplier current = () -> lease.isCurrent() && stillCurrent.getAsBoolean();
+            // Do not hold the call-control monitor while awaiting per-segment SENT callbacks.
+            if ("sms_out_v1".equals(command.optString("type")))
+                return StandaloneSMSOut.cloud(context, command, current, progress);
+            synchronized (this) { return executeAdmittedCloudCommand(command, current); }
         }
     }
 
@@ -316,15 +332,17 @@ final class StandaloneAgentGateway {
         String type = command.optString("type", "");
         String action = switch (type) {
             case "dial" -> "dial";
-            case "send_sms" -> "send_sms";
             case "dtmf" -> "dtmf";
             case "call_control" -> "rescue_hangup".equals(command.optString("action"))
                     ? "end" : command.optString("action", "");
             default -> "";
         };
+        // Even a malicious relay must not smuggle plaintext via call_control.action.
+        if ("send_sms".equals(action) || "send_sms".equals(type))
+            return answerFailure(commandID, "plaintext_sms_disabled");
         String callID = CloudCallTarget.requiresIdentity(type)
                 ? StandaloneCloudMediaManager.get(context).androidCallIDFor(command.optJSONObject("call"))
-                : "dial".equals(action) || "send_sms".equals(action)
+                : "dial".equals(action)
                     ? "" : CallRepository.idForAction(action);
         if (CloudCallTarget.requiresIdentity(type) && callID.isBlank()) {
             return rememberCommand(commandKey,new JSONObject().put("command_id",commandID)
@@ -343,8 +361,7 @@ final class StandaloneAgentGateway {
                     .put("status", result.success() ? "completed" : "failed");
             if (result.success()) {
                 JSONObject detail = new JSONObject();
-                if ("send_sms".equals(action)) detail.put("sent", true).put("segments", result.segments());
-                else if ("dial".equals(action)) {
+                if ("dial".equals(action)) {
                     detail.put("dialing", true).put("android_confirmed", true);
                     // This uncached path runs once per command. Replayed completions must not
                     // restart media, replace its ownership observation, or resurrect ended calls.

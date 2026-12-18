@@ -554,8 +554,16 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
 
     /// SMS over the authenticated BLE control channel. Used by local-only
     /// modes where no VoWLAN HTTP endpoint exists but VoBLE is ready.
-    func sendSMS(to number: String, message: String, simAccount: String?) async throws -> VoBLEControlResponse {
+    func sendSMS(to number: String, message: String, simAccount: String?,
+                 requestID: UUID? = nil, line: SMSLine? = nil) async throws -> VoBLEControlResponse {
         var fields: [String: Any] = ["number": number, "message": message]
+        if let requestID {
+            fields["sms_request_id"] = requestID.uuidString.lowercased()
+            if let index = line?.index, let sub = line?.subscription, index >= 0, sub >= 0 {
+                fields["slot"] = index
+                fields["subscription"] = sub
+            }
+        }
         if let simAccount, !simAccount.isEmpty { fields["sim_account"] = simAccount }
         return try await send(command: "sms_send", callID: "",
                               generation: 0, fields: fields,
