@@ -112,7 +112,10 @@ public final class VoWLANNetworkPolicy {
         if (name == null) return false;
         boolean custom = PrivateNetworkPolicy.contains(customPrefixes, host);
         if (!isPrivateIPv4(host) && !custom) return false;
-        return custom || isHotspotInterface(name, host) || name.startsWith("wlan");
+        // Custom ranges extend the address policy, never the set of physical carriers.
+        // In particular an rmnet or internal AVF address must not become a listener.
+        return isHotspotInterface(name, host) || name.startsWith("wlan")
+                || (custom && (name.startsWith("eth") || name.startsWith("tun") || name.startsWith("tailscale")));
     }
 
     private static boolean isPrivateIPv4(String host) {

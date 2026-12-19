@@ -13,6 +13,27 @@ func withStore(_ body: (LocalHistoryStore, URL) -> Void) {
     defer { try? FileManager.default.removeItem(at: url) }
     body(LocalHistoryStore(directoryURL: url), url)
 }
+withStore { store, path in
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let response = #"[{"sender":"fixture","content":"test\u0000","timestamp":"2026-12-15T11:00:00Z","delivery_id":"backfill","received_at_ms":1797332400000},{"sender":"fixture","content":"new","timestamp":"2026-12-14T11:00:00Z","delivery_id":"fresh","received_at_ms":1797465600000}]"#
+    let batch = try! decoder.decode([SMSMessage].self, from: Data(response.utf8))
+    let stored = store.ingestMessages(batch)!
+    check(stored.acceptedMessageIDs == Set(batch.map(\.id)), "quiet backfill can be acknowledged after saving")
+    check(stored.messages.first?.content == "test", "history remains in carrier time order and trims NUL padding")
+    let alerts = stored.newMessages.filter {
+        SMSAlertFreshness.shouldAlert(timestamp: $0.timestamp, receivedAtMS: $0.receivedAtMS,
+                                      now: Date(timeIntervalSince1970: 1_797_465_601))
+    }
+    check(alerts.map(\.deliveryID) == ["fresh"], "backfill stays in history and the late carrier receipt alerts")
+    var repeatPush = batch[0]
+    repeatPush.receivedAtMS = nil
+    check(store.ingestMessages([repeatPush])?.newMessages.isEmpty == true, "a second transport remains silent")
+    let reloaded = LocalHistoryStore(directoryURL: path).loadMessages()
+    check(reloaded.map(\.receivedAtMS) == batch.map(\.receivedAtMS), "receipt survives padding cleanup, legacy push and restart")
+    check(reloaded.sorted { $0.receiptDate > $1.receiptDate }.first?.deliveryID == "fresh",
+          "an old send time cannot crowd a new SMS out of a limited alert batch")
+}
 for order in [[sms("A", sim: "SIM 2"), sms("A")], [sms("A"), sms("A", sim: "SIM 2")]] {
     withStore { store, path in
         for message in order { check(store.saveMessages([message]), "write") }
@@ -165,4 +186,87 @@ withStore { store, path in
     check(afterDelete.messages.isEmpty && afterDelete.newMessages.isEmpty, "repost/enrichment cannot resurrect deleted SMS")
     check(afterDelete.acceptedMessageIDs.contains(native.id), "deleted enrichment can still be acknowledged")
 }
+
+// Xiaomi can deliver both a padded modem SMS and a notification named after the carrier.
+let replyBody = "小知还在成长中。。"
+let carrierSMS = SMSMessage(sender: "10000", content: replyBody + String(repeating: "\0", count: 9),
+    code: nil, timestamp: Date(timeIntervalSince1970: 100), deliveryID: "native",
+    direction: .incoming, sourceAgentID: "A", simSlot: "SIM 2")
+func carrierNotice(_ content: String = "[6条]" + replyBody, delay: TimeInterval = 2) -> SMSMessage {
+    SMSMessage(sender: "中国电信", content: content, code: nil,
+        timestamp: carrierSMS.timestamp.addingTimeInterval(delay), deliveryID: "notification",
+        direction: .incoming, sourceAgentID: "A")
+}
+func checkCarrierReply(_ rows: [SMSMessage]) {
+    check(rows.count == 1 && rows[0].id == carrierSMS.id, "show only the original delivery")
+    check(rows[0].sender == "10000" && rows[0].simSlot == "SIM 2", "keep reply address and receiving line")
+    check(rows[0].timestamp == carrierSMS.timestamp && rows[0].content == replyBody, "drop padding and preserve punctuation")
+}
+withStore { store, path in
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let oldHistory = try! encoder.encode([carrierNotice(), carrierSMS])
+    try! oldHistory.write(to: path.appendingPathComponent("messages.json"))
+    checkCarrierReply(store.loadMessages()) // Upgrade must work offline, before any new delivery.
+}
+for notice in [carrierNotice(), carrierNotice(replyBody, delay: 6)] {
+    let wireIDs: Set<String> = [carrierSMS.id, notice.id]
+    for order in [[carrierSMS, notice], [notice, carrierSMS]] {
+        withStore { store, path in
+            let both = store.ingestMessages(order)!
+            checkCarrierReply(both.messages)
+            checkCarrierReply(both.newMessages)
+            check(both.acceptedMessageIDs == wireIDs, "acknowledge both wire deliveries")
+            check(store.unreadMessageIDs(in: both.messages) == [carrierSMS.id], "one unread badge for one reply")
+            let reopened = LocalHistoryStore(directoryURL: path)
+            checkCarrierReply(reopened.loadMessages())
+            check(reopened.messageForNotification(id: notice.id) == both.messages.first, "old notification opens numeric thread")
+            check(reopened.deleteMessages(ids: [carrierSMS.id], from: both.messages), "delete resolved message")
+            let retry = LocalHistoryStore(directoryURL: path).ingestMessages(order)!
+            check(retry.messages.isEmpty && retry.newMessages.isEmpty, "neither copy returns after deletion")
+            check(retry.acceptedMessageIDs == wireIDs, "acknowledge both tombstoned IDs")
+        }
+        withStore { store, path in
+            let first = store.ingestMessages([order[0]])!
+            check(first.newMessages.count == 1 && first.acceptedMessageIDs == [order[0].id], "first copy notifies")
+            check(store.markMessagesRead(first.messages), "read before the other copy arrives")
+            let second = LocalHistoryStore(directoryURL: path).ingestMessages([order[1]])!
+            checkCarrierReply(second.messages)
+            check(second.newMessages.isEmpty && second.acceptedMessageIDs == [order[1].id], "late copy only receives ACK")
+            check(store.unreadMessageIDs(in: store.loadMessages()).isEmpty, "carry read state across either delivery order")
+        }
+    }
+}
+withStore { store, _ in
+    var notice = carrierNotice()
+    notice.deliveryID = carrierSMS.deliveryID
+    _ = store.ingestMessages([notice])
+    checkCarrierReply(store.ingestMessages([carrierSMS])!.messages)
+    checkCarrierReply(store.ingestMessages([notice])!.messages)
+}
+func checkDistinct(_ messages: [SMSMessage], _ reason: String) {
+    withStore { store, _ in
+        let result = store.ingestMessages(messages)!
+        check(Set(result.messages.map(\.id)) == Set(messages.map(\.id)), reason)
+    }
+}
+var otherAgent = carrierNotice()
+otherAgent.sourceAgentID = "B"
+checkDistinct([carrierSMS, otherAgent], "never collapse across devices")
+var unknownAgent = carrierNotice()
+unknownAgent.sourceAgentID = nil
+var unknownSMS = carrierSMS
+unknownSMS.sourceAgentID = nil
+checkDistinct([unknownSMS, unknownAgent], "missing producers are not a match")
+var otherLine = carrierNotice()
+otherLine.simSlot = "SIM 1"
+checkDistinct([carrierSMS, otherLine], "never collapse across SIMs")
+var sent = carrierSMS
+sent.direction = .outgoing
+checkDistinct([sent, carrierNotice()], "outbound message is not a reply")
+checkDistinct([carrierSMS, carrierNotice(delay: 7)], "outside the notification window")
+checkDistinct([carrierSMS, carrierNotice("[6条]" + replyBody + "。")], "different content stays separate")
+var repeated = carrierSMS
+repeated.deliveryID = "another-native"
+checkDistinct([carrierSMS, repeated, carrierNotice()], "multiple matching deliveries are ambiguous")
 print("SMS identity checks passed: \(checks)")

@@ -15,6 +15,7 @@ import { RoutingError, parseAgentID, agentSocketKey, matchesTarget, resolveTarge
 import {
   authenticateAndReadAgentHeartbeats,
   authenticateAndWriteAgentHeartbeat,
+  claimSMSDelivery,
   deleteRelayState,
   readAgentHeartbeat,
   readAgentHeartbeats,
@@ -30,6 +31,7 @@ export { AgentStatusRegistry } from "./status-store.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_APNS_PAYLOAD_BYTES = 4096;
+const SMS_ALERT_WINDOW_MS = 15 * 60_000;
 const TOKEN_PATTERN = /^[0-9a-f]{16,512}$/i;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const encoder = new TextEncoder();
@@ -918,10 +920,34 @@ async function connectCallMedia(request, env, callUUID) {
   return stub.fetch(forwarded);
 }
 
+// One 20 ms PCM frame is 320 bytes. V1 carries an extra 20-byte ASPM header.
+// Observe framing only, never retain samples or change what is forwarded.
+function mediaFrameCount(message) {
+  if (message.byteLength % 320 === 0) return message.byteLength / 320;
+  if (message.byteLength !== 340) return 0;
+  const header = new Uint8Array(message.buffer ?? message, message.byteOffset ?? 0, 8);
+  return header[0] === 65 && header[1] === 83 && header[2] === 80 && header[3] === 77
+    && header[4] === 1 && header[6] === 0 && header[7] === 20 ? 1 : 0;
+}
+
+function mediaCounters() {
+  return {
+    packets: 0, wire_bytes: 0, rx_frames: 0, rx_bytes: 0, tx_frames: 0, tx_bytes: 0,
+    invalid: 0, no_owner: 0, wrong_owner: 0, no_peer: 0, write_failed: 0,
+  };
+}
+
+function mediaTraceTag(id) {
+  return typeof id === "string" && UUID_PATTERN.test(id) ? id.slice(0, 8).toLowerCase() : "";
+}
+
 export class CallMediaSession {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    // A Durable Object is scoped to a single call. Counters are best effort
+    // across hibernation; keep the media path free of timers and storage writes.
+    this.mediaWindow = null;
   }
 
   async fetch(request) {
@@ -953,6 +979,7 @@ export class CallMediaSession {
       generation: Number(request.headers.get("x-airsim-generation")) || 1,
     });
     this.state.acceptWebSocket(server, [role]);
+    if (inheritsOwnership) this.mediaStats(server.deserializeAttachment(), role).inherited++;
     if (role === "agent") this.flushPendingControls(server);
     this.broadcastStatus("peer_connected", role);
     return new Response(null, { status: 101, webSocket: client });
@@ -965,38 +992,43 @@ export class CallMediaSession {
       socket.close(1008, "missing media role");
       return;
     }
-    const size = typeof message === "string"
-      ? encoder.encode(message).byteLength
-      : message.byteLength;
+    const binary = typeof message !== "string";
+    const size = binary ? message.byteLength : encoder.encode(message).byteLength;
     if (size <= 0 || size > 64 * 1024) {
+      if (binary) this.recordBinary(attachment, this.ownerRole(), message, 0, 0, true);
       socket.close(1009, "media frame too large");
       return;
     }
-    if (role !== "agent" && !this.acceptClientMessage(socket, role, message)) return;
+    const owner = this.ownerRole();
+    if (role !== "agent" && !this.acceptClientMessage(socket, role, message, owner)) {
+      if (binary) this.recordBinary(attachment, owner, message, 0, 0);
+      return;
+    }
     const outbound = role === "agent" ? message : bindMediaOwner(message, role);
     const control = role === "agent" ? null : callControlMetadata(outbound);
-    if (control) this.logControl("received", role, control);
-    const peers = this.mediaPeers(role);
+    if (control) this.logControl("received", attachment, control);
+    const peers = this.mediaPeers(role, owner);
     if (role !== "agent" && peers.length === 0 && this.isControlMessage(outbound)) {
       const current = socket.deserializeAttachment() || {};
       socket.serializeAttachment({ ...current, role, pendingControl: outbound });
-      this.logControl("queued", role, control);
+      this.logControl("queued", attachment, control);
       try { socket.send(callControlReceipt("action_queued", control)); } catch {}
       return;
     }
+    let failed = 0;
     for (const peer of peers) {
-      try { peer.send(outbound); } catch {}
+      try { peer.send(outbound); } catch { failed++; }
     }
+    if (binary) this.recordBinary(attachment, owner, message, peers.length, failed);
     if (role !== "agent" && peers.length > 0 && this.isControlMessage(outbound)) {
       const current = socket.deserializeAttachment() || {};
       socket.serializeAttachment({ ...current, role, pendingControl: "" });
-      this.logControl("forwarded", role, control);
+      this.logControl("forwarded", attachment, control);
       try { socket.send(callControlReceipt("action_forwarded", control)); } catch {}
     }
   }
 
-  acceptClientMessage(socket, role, message) {
-    const owner = this.ownerRole();
+  acceptClientMessage(socket, role, message, owner = this.ownerRole()) {
     if (owner && owner !== role) {
       try { socket.send(JSON.stringify({ status: "ownership_lost", owner })); } catch {}
       return false;
@@ -1017,6 +1049,7 @@ export class CallMediaSession {
   claimOwner(socket, role) {
     const current = socket.deserializeAttachment() || {};
     socket.serializeAttachment({ ...current, role, owner: true });
+    this.mediaStats(current, role).claimed++;
     for (const peer of this.state.getWebSockets()) {
       if (peer === socket) continue;
       const attachment = peer.deserializeAttachment() || {};
@@ -1042,7 +1075,7 @@ export class CallMediaSession {
           agentSocket.send(attachment.pendingControl);
           client.serializeAttachment({ ...attachment, pendingControl: "" });
           const control = callControlMetadata(attachment.pendingControl);
-          this.logControl("forwarded_after_reconnect", attachment.role, control);
+          this.logControl("forwarded_after_reconnect", attachment, control);
           client.send(callControlReceipt("action_forwarded", control));
         } catch {}
       }
@@ -1059,30 +1092,78 @@ export class CallMediaSession {
     return "";
   }
 
-  mediaPeers(role) {
+  mediaPeers(role, owner = this.ownerRole()) {
     if (role !== "agent") return this.state.getWebSockets("agent");
-    const owner = this.ownerRole();
     if (owner) return this.state.getWebSockets(owner);
     return [...this.state.getWebSockets("watch"), ...this.state.getWebSockets("iphone")];
   }
 
+  mediaStats(attachment, owner) {
+    if (this.mediaWindow && this.mediaWindow.owner !== owner) this.flushMediaStats("owner_changed");
+    if (!this.mediaWindow) {
+      this.mediaWindow = {
+        started: Date.now(), call_tag: mediaTraceTag(attachment.callUUID),
+        owner, claimed: 0, inherited: 0, uplink: mediaCounters(), downlink: mediaCounters(),
+      };
+    }
+    return this.mediaWindow;
+  }
+
+  recordBinary(attachment, owner, message, peers, failed, rejectedSize = false) {
+    const stats = this.mediaStats(attachment, owner);
+    const up = attachment.role !== "agent";
+    const direction = up ? stats.uplink : stats.downlink;
+    const frames = rejectedSize ? 0 : mediaFrameCount(message);
+    direction.packets++;
+    direction.wire_bytes += message.byteLength;
+    if (!frames) direction.invalid++;
+    direction.rx_frames += frames;
+    direction.rx_bytes += frames * 320;
+    if (!rejectedSize) {
+      if (up && !owner) direction.no_owner++;
+      else if (up && owner !== attachment.role) direction.wrong_owner++;
+      else if (!peers) direction.no_peer++;
+      // A successful send is evidence of local enqueue only. Before an owner
+      // exists, one Agent packet can legitimately fan out to multiple peers.
+      direction.write_failed += failed;
+      direction.tx_frames += frames * (peers - failed);
+      direction.tx_bytes += frames * 320 * (peers - failed);
+    }
+    if (rejectedSize) this.flushMediaStats("invalid_size", attachment.role);
+    else if (Date.now() - stats.started >= 5000) this.flushMediaStats("interval");
+  }
+
+  flushMediaStats(stage, disconnectedRole) {
+    if (!this.mediaWindow) return;
+    const { started, ...summary } = this.mediaWindow;
+    this.mediaWindow = null;
+    console.log(JSON.stringify({
+      event: "call_media_stats", stage, ...summary, owner: summary.owner || "none",
+      disconnected_role: disconnectedRole, elapsed_ms: Math.max(0, Date.now() - started),
+    }));
+  }
+
   webSocketClose(socket, code, reason) {
     const role = socket.deserializeAttachment()?.role || "unknown";
+    this.flushMediaStats("close", role);
     try { socket.close(code, reason); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }
 
-  logControl(stage, role, control) {
+  logControl(stage, attachment, control) {
     if (!control) return;
+    // Keep receipts intact, but correlate server logs with the authenticated
+    // call instead of logging arbitrary client-supplied IDs or trace strings.
     console.log(JSON.stringify({
-      event: "call_control_trace", stage, role,
-      action: control.action, call_id: control.call_id, call_uuid: control.call_uuid,
-      generation: control.generation, command_id: control.command_id, trace_id: control.trace_id,
+      event: "call_control_trace", stage, role: attachment.role, action: control.action,
+      generation: attachment.generation,
+      call_tag: mediaTraceTag(attachment.callUUID), command_tag: mediaTraceTag(control.command_id),
     }));
   }
 
   webSocketError(socket) {
     const role = socket.deserializeAttachment()?.role || "unknown";
+    this.flushMediaStats("error", role);
     try { socket.close(1011, "media relay error"); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }
@@ -1469,15 +1550,16 @@ async function receiveSMS(request, env) {
   const sender = nonEmpty(message.sender) ? message.sender.trim() : "未知号码";
   const simSlot = /^SIM [1-9][0-9]?$/.test(stringValue(message.sim_slot).trim())
     ? stringValue(message.sim_slot).trim() : "";
-  // Android's carrier timestamp can be old when the inbox provider restores a message,
-  // or when an offline Agent flushes its durable queue after a long Relay outage.
-  // Preserve the delivery ID for deduplication, but show the arrival time on iPhone.
-  const deliveryTimestamp = timestamp < now - 7 * 24 * 60 * 60 * 1000
-    ? new Date(now).toISOString()
-    : message.timestamp;
+  // A carrier may deliver a newly received SMS hours after sending it.
+  // Legacy agents have only the carrier time. A retry is never a new receipt.
+  const receipt = message.received_at_ms;
+  const hasReceipt = Number.isSafeInteger(receipt) && receipt > 0 && receipt <= now + 300_000;
+  const history = (hasReceipt ? receipt : timestamp) < now - SMS_ALERT_WINDOW_MS;
+  const channel = history ? "background" : "alert";
+  const timing = { timestamp: message.timestamp, ...(hasReceipt ? { received_at_ms: receipt } : {}) };
   const encryptedPayload = envelope && encryptedSMSPayload({
     agentID: stringValue(message.agent_id), deliveryID: message.delivery_id,
-    timestamp: deliveryTimestamp, envelope,
+    timing, envelope, history,
   });
   // The Relay cannot shorten ciphertext, so an envelope that can never fit is rejected here,
   // before its delivery ID is marked as seen. Android drops an SMS only on the Relay's exact
@@ -1487,14 +1569,8 @@ async function receiveSMS(request, env) {
     return jsonResponse(400, { error: "encrypted SMS too large" });
   }
 
-  const dedupeKey = `dedupe:sms:${authenticated.device.device_id}:${stringValue(message.agent_id)}:${message.delivery_id}`;
-  if (await bestEffortReadRelayState(env, dedupeKey)) {
-    return jsonResponse(202, { duplicate: true });
-  }
-  await bestEffortWriteRelayState(env, dedupeKey, "1", 7 * 24 * 60 * 60);
-
   const payload = encryptedPayload || fittedSMSPayload(message.content, (content, truncated) => ({
-    aps: {
+    aps: history ? { "content-available": 1 } : {
       alert: { title: sender, subtitle: simSlot ? `接收于 ${simSlot}` : "SIM 未知", body: content },
       sound: "default",
       "thread-id": `airsim-sms-${sender}`.slice(0, 64),
@@ -1509,31 +1585,40 @@ async function receiveSMS(request, env) {
     content,
     content_truncated: truncated,
     code: stringValue(message.code),
-    timestamp: deliveryTimestamp,
+    ...timing,
   }));
+  const dedupeKey = `dedupe:sms:${authenticated.device.device_id}:${stringValue(message.agent_id)}:${message.delivery_id}`;
+  const delivery = await claimSMSDelivery(env, dedupeKey);
+  if (delivery.status === "sent") return jsonResponse(202, { duplicate: true });
+  // The original may still fail. Let Android retry instead of acknowledging it early.
+  if (delivery.status !== "claimed") {
+    return jsonResponse(503, { error: delivery.status === "pending"
+      ? "SMS delivery in progress" : "SMS delivery status unavailable" });
+  }
   try {
     await sendAPNs(env, authenticated.device, authenticated.device.alert_token, {
       topic: authenticated.device.bundle_id,
-      pushType: "alert",
-      priority: "10",
+      pushType: channel,
+      priority: history ? "5" : "10",
       expiration: Math.floor(now / 1000) + 24 * 60 * 60,
-      collapseID: `${stringValue(message.agent_id)}:${message.delivery_id}`.slice(0, 64),
+      collapseID: `${stringValue(message.agent_id)}:${message.delivery_id}`,
       payload,
     });
-    await recordDashboardEvent(env, {
-      type: "sms", device_id: authenticated.device.device_id, status: "delivered",
-      channel: "alert", environment: authenticated.device.environment,
-    });
-    return jsonResponse(202, { pushed: true });
   } catch (error) {
-    await bestEffortDeleteRelayState(env, dedupeKey);
+    await delivery.finish(false);
     await recordDashboardEvent(env, {
       type: "sms", device_id: authenticated.device.device_id, status: "failed",
-      channel: "alert", environment: authenticated.device.environment,
+      channel, environment: authenticated.device.environment,
     });
     console.error("APNs SMS delivery failed", safeError(error));
     return jsonResponse(502, { error: "APNs delivery failed" });
   }
+  await delivery.finish(true);
+  await recordDashboardEvent(env, {
+    type: "sms", device_id: authenticated.device.device_id, status: "delivered",
+    channel, environment: authenticated.device.environment,
+  });
+  return jsonResponse(202, { pushed: true });
 }
 
 async function receiveAgentHeartbeat(request, env) {
@@ -2146,9 +2231,9 @@ function parseE2EEnvelope(value) {
 }
 
 /** Placeholder text for the iPhone's Notification Service Extension to replace after decrypting. */
-function encryptedSMSPayload({ agentID, deliveryID, timestamp, envelope }) {
+function encryptedSMSPayload({ agentID, deliveryID, timing, envelope, history }) {
   return {
-    aps: {
+    aps: history ? { "content-available": 1 } : {
       alert: { title: "AirSIM", body: "新短信" },
       sound: "default",
       "thread-id": `airsim-sms-agent-${agentID}`.slice(0, 64),
@@ -2158,7 +2243,7 @@ function encryptedSMSPayload({ agentID, deliveryID, timestamp, envelope }) {
     event: "incoming_sms",
     delivery_id: deliveryID,
     agent_id: agentID,
-    timestamp,
+    ...timing,
     e2e: envelope,
   };
 }

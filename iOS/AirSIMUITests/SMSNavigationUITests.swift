@@ -16,6 +16,22 @@ final class SMSNavigationUITests: XCTestCase {
         XCTFail("Settings preferences must remain reachable")
     }
 
+    @MainActor func testCallRecordingsOpenFromRecents() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_RECENTS"] = "1"
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["最近"].waitForExistence(timeout: 10))
+        app.buttons["最近"].tap()
+        let recordings = app.buttons["recents.recordings"]
+        XCTAssertTrue(recordings.waitForExistence(timeout: 5))
+        recordings.tap()
+        XCTAssertTrue(app.navigationBars["通话录音"].waitForExistence(timeout: 5))
+    }
+
     @MainActor func testGroupedRecentsDetailsAndSettingsReturn() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

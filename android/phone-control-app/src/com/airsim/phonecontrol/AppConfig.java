@@ -61,12 +61,36 @@ public final class AppConfig {
     }
 
     static void setLocalIsolation(Context context, LocalOutputMuteController.Isolation mode) {
-        preferences(context).edit().putString(LOCAL_ISOLATION, mode.key).apply();
+        var editor = preferences(context).edit().putString(LOCAL_ISOLATION, mode.key);
+        if (mode != LocalOutputMuteController.Isolation.FULL) editor.putBoolean(MIXED_UPLINK, false);
+        editor.apply();
     }
 
     static String callAudioVolumePolicy(Context context) {
         return localIsolation(context).policy(callAudioVolumeSelection(context),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL);
+    }
+
+    private static final String MIXED_UPLINK = "virtual_handsfree_mixed_uplink_v1";
+
+    static boolean supportsMixedUplink(Context context) {
+        boolean debug = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        return HandsfreeHello.Route.supportsMixed(android.os.Build.VERSION.SDK_INT,
+                RuntimeMode.isStandalone(context), android.os.Build.MODEL, debug);
+    }
+
+    static HandsfreeHello.Route handsfreeRoute(Context context) {
+        // Fix3 used a separate opt-in. Only honor it with explicit full isolation.
+        var prefs = preferences(context);
+        boolean optedIn = prefs.getBoolean(MIXED_UPLINK,
+                prefs.getBoolean("rmx3888_handsfree_standard_tx", false));
+        return HandsfreeHello.Route.select(supportsMixedUplink(context),
+                localIsolation(context).permitsMixed(virtualHandsfree(context)), optedIn);
+    }
+
+    static void mixedUplink(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean(MIXED_UPLINK,
+                enabled && localIsolation(context).permitsMixed(virtualHandsfree(context)) && supportsMixedUplink(context)).apply();
     }
 
     static boolean virtualHandsfree(Context context) {
@@ -75,15 +99,9 @@ public final class AppConfig {
     }
 
     static void virtualHandsfree(Context context, boolean enabled) {
-        preferences(context).edit().putBoolean("virtual_handsfree", enabled).apply();
-    }
-
-    static boolean compatibleUplink(Context context) {
-        return preferences(context).getBoolean("rmx3888_handsfree_standard_tx", false);
-    }
-
-    static void compatibleUplink(Context context, boolean enabled) {
-        preferences(context).edit().putBoolean("rmx3888_handsfree_standard_tx", enabled).apply();
+        var editor = preferences(context).edit().putBoolean("virtual_handsfree", enabled);
+        if (!enabled) editor.putBoolean(MIXED_UPLINK, false);
+        editor.apply();
     }
 
     public static String mode(Context context) {

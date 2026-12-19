@@ -151,6 +151,45 @@ final class SIMAccountSelectionConsistencyTests: XCTestCase {
 }
 
 final class RecentCallSIMPresentationTests: XCTestCase {
+    func testCompactRowsNeverShowCurrentSIMsForMissingHistoricalSlots() throws {
+        let roster = try slots(#"[{"id":"a","label":"SIM 1","slot_index":0,"number":"2025550101"},{"id":"b","label":"SIM 未知","slot_index":-1}]"#)
+        for missing: Int? in [nil, -1, 99] {
+            let view = RecentCallSIMPresentation(call: record(slot: missing), deviceID: "phone-A", deviceName: "Redmi", slots: roster)
+            let compact = view.listLines(hideUnknownSIM: true, region: "上海市")
+            XCTAssertNil(compact.sim)
+            XCTAssertEqual(compact.origin, "Redmi · 上海市")
+            let expanded = view.listLines(hideUnknownSIM: false, region: nil)
+            XCTAssertEqual(expanded.sim, view.title)
+            XCTAssertTrue(view.title.contains("当前可用"))
+            XCTAssertTrue(view.title.contains("2025550101"))
+            XCTAssertEqual(expanded.origin, "Redmi")
+        }
+    }
+
+    func testCompactRowsOmitMissingFieldsWithoutBlankRowsOrDanglingSeparators() {
+        let view = RecentCallSIMPresentation(call: record(source: nil, slot: nil), deviceID: nil, deviceName: nil, slots: nil)
+        let compact = view.listLines(hideUnknownSIM: true, region: nil)
+        XCTAssertNil(compact.sim)
+        XCTAssertNil(compact.origin)
+        XCTAssertEqual(view.listLines(hideUnknownSIM: true, region: "北京市").origin, "北京市")
+        let expanded = view.listLines(hideUnknownSIM: false, region: nil)
+        XCTAssertEqual(expanded.sim, "SIM 未记录 · 号码未提供")
+        XCTAssertEqual(expanded.origin, "来源设备未记录")
+    }
+
+    func testCompactRowsPreserveKnownSlotAndOnlyItsMatchingPhoneNumber() throws {
+        let roster = try slots(#"[{"id":"a","label":"SIM 1","slot_index":0},{"id":"b","label":"SIM 2","slot_index":1,"number":"2025550102"}]"#)
+        let first = RecentCallSIMPresentation(call: record(), deviceID: "phone-A", deviceName: "Redmi", slots: roster)
+        XCTAssertEqual(first.listLines(hideUnknownSIM: true, region: nil).sim, "SIM 1")
+        XCTAssertEqual(first.listLines(hideUnknownSIM: false, region: nil).sim, "SIM 1 · 号码未提供")
+        let second = RecentCallSIMPresentation(call: record(slot: 1), deviceID: "phone-A", deviceName: "Redmi", slots: roster)
+        XCTAssertEqual(second.listLines(hideUnknownSIM: true, region: nil).sim, "SIM 2 · 2025550102")
+        let other = RecentCallSIMPresentation(call: record(slot: 1), deviceID: "phone-B", deviceName: "Samsung", slots: roster)
+        let compact = other.listLines(hideUnknownSIM: true, region: nil)
+        XCTAssertEqual(compact.sim, "SIM 2")
+        XCTAssertNil(compact.origin)
+    }
+
     func testUnknownHistoryShowsAvailableLinesWithoutInventingHistoricalSIM() throws {
         let roster = try slots(#"[{"id":"a","label":"SIM 1","slot_index":0,"number":"2025550101"},{"id":"b","label":"SIM 2","slot_index":1,"number":"2025550102"}]"#)
         let view = RecentCallSIMPresentation(call: record(slot: nil), deviceID: "phone-A", deviceName: "Redmi", slots: roster)

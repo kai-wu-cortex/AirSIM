@@ -120,8 +120,20 @@ final class LocalHistoryStore {
 
     /// nil denotes unreadable storage; an empty array is a valid empty inbox.
     func messageSnapshot() -> [SMSMessage]? {
+        guard let messages = notificationDeliveries() else { return nil }
+        return SMSCarrierCopies(messages).visible(messages)
+    }
+
+    /// Notifications issued before the upgrade can reference either wire ID.
+    func notificationDeliveries() -> [SMSMessage]? {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         return readMessageState()?.messages
+    }
+
+    func messageForNotification(id: String) -> SMSMessage? {
+        guard let messages = notificationDeliveries(),
+              let record = messages.first(where: { $0.id == id && !$0.isOutgoing }) else { return nil }
+        return (SMSCarrierCopies(messages).originals[id] ?? record).withoutSMSPadding
     }
 
     @discardableResult
@@ -207,8 +219,11 @@ final class LocalHistoryStore {
         })
         guard writeMessageState(state) else { return nil }
         let delivered = Set(normalized.map(\.id))
-        return SMSIngestion(messages: state.messages,
-            newMessages: state.messages.filter { delivered.contains($0.id) && !oldIDs.contains($0.id) },
+        let copies = SMSCarrierCopies(state.messages)
+        let visible = copies.visible(state.messages)
+        let previous = copies.relatedIDs(oldIDs)
+        return SMSIngestion(messages: visible,
+            newMessages: visible.filter { delivered.contains($0.id) && !previous.contains($0.id) },
             acceptedMessageIDs: accepted, changed: before != state.messages)
     }
 
@@ -218,7 +233,7 @@ final class LocalHistoryStore {
     func visibleMessages(_ records: [SMSMessage]) -> [SMSMessage] {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         guard let state = readMessageState() else { return [] }
-        return records.filter { Self.isVisible($0, in: state) }
+        return SMSCarrierCopies(state.messages).visible(records.filter { Self.isVisible($0, in: state) })
     }
 
     @discardableResult
@@ -226,7 +241,7 @@ final class LocalHistoryStore {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         guard var state = readMessageState() else { return false }
         let requested = (records + state.messages).filter { ids.contains($0.id) }
-        for message in requested + Self.migratedActionTargets(requested, in: state) {
+        for message in Self.actionTargets(requested, in: state) {
             state.deletedKeys.formUnion(Self.deletionKeys(message))
             if message.deliveryID?.isEmpty != false {
                 state.legacyDeletedKeys = (state.legacyDeletedKeys ?? []).union(Self.deletionKeys(message))
@@ -235,6 +250,14 @@ final class LocalHistoryStore {
         state.messages = state.messages.filter { Self.isVisible($0, in: state) }
             .sorted { $0.timestamp > $1.timestamp }
         return writeMessageState(state)
+    }
+
+    private static func actionTargets(_ records: [SMSMessage], in state: MessageState) -> [SMSMessage] {
+        let targets = records + migratedActionTargets(records, in: state)
+        let ids = Set(targets.map(\.id))
+        let related = SMSCarrierCopies(state.messages).relatedIDs(ids).subtracting(ids)
+        guard !related.isEmpty else { return targets }
+        return targets + state.messages.filter { related.contains($0.id) }
     }
 
     /// A UI action may have captured the legacy row before a background migration.
@@ -287,8 +310,14 @@ final class LocalHistoryStore {
     func unreadMessageIDs(in records: [SMSMessage]) -> Set<String> {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         guard let state = readAttentionState() else { return [] }
-        let readKeys = state.readMessages.union(readMessageState()?.migratedReadKeys ?? [])
-        return Set(SMSHistoryPolicy.deduplicated(records).filter {
+        let history = readMessageState()
+        let copies = SMSCarrierCopies(history?.messages ?? records)
+        var readKeys = state.readMessages.union(history?.migratedReadKeys ?? [])
+        // The user may already have read the preview before the PDU arrived.
+        for (noticeID, original) in copies.originals where readKeys.contains(Self.deliveryKey(noticeID)) {
+            readKeys.formUnion(Self.visibilityKeys(original))
+        }
+        return Set(copies.visible(SMSHistoryPolicy.deduplicated(records)).filter {
             !$0.isOutgoing && Self.visibilityKeys($0).isDisjoint(with: readKeys)
                 && Self.deletionKeys($0).isDisjoint(with: state.legacyReadMessages)
         }.map(\.id))
@@ -307,8 +336,8 @@ final class LocalHistoryStore {
     func markMessagesRead(_ records: [SMSMessage]) -> Bool {
         Self.messageLock.lock(); defer { Self.messageLock.unlock() }
         guard var state = readAttentionState() else { return false }
-        state.read(records)
-        if let messages = readMessageState() { state.read(Self.migratedActionTargets(records, in: messages)) }
+        if let messages = readMessageState() { state.read(Self.actionTargets(records, in: messages)) }
+        else { state.read(records) }
         return writeAttentionState(state)
     }
 
@@ -320,10 +349,14 @@ final class LocalHistoryStore {
         return writeAttentionState(state)
     }
 
+    private static func deliveryKey(_ id: String) -> String {
+        SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func visibilityKeys(_ message: SMSMessage) -> Set<String> {
         if let id = message.deliveryID, !id.isEmpty {
             // A different stable delivery ID always denotes a different SMS, even for identical OTPs.
-            return [SHA256.hash(data: Data(message.id.utf8)).map { String(format: "%02x", $0) }.joined()]
+            return [deliveryKey(message.id)]
         }
         return deletionKeys(message)
     }

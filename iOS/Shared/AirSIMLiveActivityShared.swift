@@ -315,7 +315,27 @@ enum LiveActivityAgentPaging {
     static func capacity(showNumbers: Bool, signals: [[SIMSignalSummary]]) -> Int {
         // Two rows: three columns for signals, two columns for readable numbers.
         let hasNumbers = signals.contains { $0.contains { $0.phoneNumber?.isEmpty == false } }
-        return showNumbers && hasNumbers ? 4 : 6
+        let preferred = showNumbers && hasNumbers ? 4 : 6
+        guard signals.contains(where: { $0.count > 3 }) else { return preferred }
+
+        // Dense multi-SIM rosters can exceed ActivityKit's 4 KiB limit. Use
+        // one page size for the entire directory so changing the current
+        // device never skips rows. An off-page selection carries its own SIMs.
+        let encoder = JSONEncoder()
+        let sizes = signals.map { rows in
+            let visible = showNumbers ? rows : rows.map { row in
+                var copy = row
+                copy.phoneNumber = nil
+                return copy
+            }
+            return (try? encoder.encode(visible).count) ?? 4096
+        }.sorted(by: >)
+        // Reserve space for the activity metadata and per-device labels.
+        for size in stride(from: preferred, through: 4, by: -2) {
+            let rows = sizes.prefix(size + 1).reduce(0, +)
+            if rows + 650 + 250 * min(size, sizes.count) < 4096 { return size }
+        }
+        return 2
     }
 
     static func normalizedSize(_ size: Int?) -> Int {

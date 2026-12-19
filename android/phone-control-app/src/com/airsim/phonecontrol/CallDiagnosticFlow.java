@@ -29,7 +29,46 @@ final class CallDiagnosticFlow {
         boolean ended;
         String direction, carrier;
         String transport = "未建立远端媒体";
+        CloudUplink cloud;
         Node[] nodes = new Node[TITLES.length];
+    }
+    // A missing send from the remote side and a stalled local AudioTrack
+    // require different remediation. Track *progress*, not non-zero totals.
+    private static final class CloudUplink {
+        static final long STALL_MS = 4_000;
+        long receivedAt = -1, receivedBytes, writtenAt = -1, writtenBytes;
+        PCMRelayTelemetry.CloudIngress baseline;
+        boolean stalled;
+
+        void observe(PCMRelayTelemetry.Sample relay, long now) {
+            if (receivedAt < 0 || relay.upBytes() != receivedBytes) {
+                receivedAt = now;
+                receivedBytes = relay.upBytes();
+                baseline = relay.ingress();
+            }
+            stalled = now - receivedAt >= STALL_MS;
+            if (stalled || receivedBytes == 0) writtenAt = -1;
+        }
+
+        boolean writeStalled(long up, long measurementAt) {
+            if (up < 0 || receivedBytes == 0 || stalled) return false;
+            if (writtenAt < 0 || up != writtenBytes) {
+                writtenAt = measurementAt;
+                writtenBytes = up;
+            }
+            return measurementAt - writtenAt >= STALL_MS;
+        }
+
+        String evidence(PCMRelayTelemetry.CloudIngress ingress, long now) {
+            String summary = "云端连续 " + (now - receivedAt) / 1000 + " 秒无有效上行 PCM，累计 " + receivedBytes + " B";
+            if (ingress == null || baseline == null) return summary + "；缺少 WebSocket 收包计数";
+            String detail = "；当前连接收包 " + ingress.received() + "，无效 " + ingress.invalid()
+                    + "，切换丢弃 " + ingress.transitionDrop();
+            if (ingress.received() == baseline.received()) return summary + "；期间未收到二进制包，核对 iPhone 发送和 Relay 转发" + detail;
+            if (ingress.invalid() > baseline.invalid()) return summary + "；收到无效包，检查媒体帧格式" + detail;
+            if (ingress.transitionDrop() > baseline.transitionDrop()) return summary + "；切换时丢弃上行包，检查双工状态" + detail;
+            return summary + "；已收到二进制包，检查音频帧处理" + detail;
+        }
     }
     CallDiagnosticFlow(Consumer<String> log) { this.log = log; }
 
@@ -114,12 +153,21 @@ final class CallDiagnosticFlow {
             s.relayGeneration = generation;
             s.hadStats = false;
         }
+        if (ready && relay.ingress() != null && relay.ingress().receiveOnly()) {
+            // Telecom may become active before the early-media pump is torn down.
+            resetRates(s);
+            node(s,3,State.RUNNING,"接通前音频仍在切换，等待双工握手",now);
+            for (int i=4; i<8; i++) node(s,i,State.WAITING,"等待双工媒体会话",now);
+            return;
+        }
         // Transport counters are bound to this call. Keep them independent of
         // the privileged bridge's delayed (or missing) statistics.
         if (ready) {
             s.hadMedia = true;
             sampleRelay(s, relay, now);
         } else {
+            s.cloud = null;
+            s.forwardAt = s.forwardRate = s.receiveRate = -1;
             node(s,5,State.WAITING,"尚无本通道发送计数；不推断远端已播放",now);
             node(s,6,State.WAITING,"尚无本通道接收计数；不以补帧推断收到远端音频",now);
         }
@@ -131,7 +179,9 @@ final class CallDiagnosticFlow {
                     handshake?s.transport+" · PCM 握手完成":"媒体已归属，等待本次 PCM 初始化证据",now);
             String pending = "本次统计尚未提供或已过期；不复用上次通话数据";
             node(s,4,State.WAITING,pending,now);
-            node(s,7,State.WAITING,pending,now);
+            if (s.cloud != null) s.cloud.writtenAt = -1;
+            if (s.cloud != null && s.cloud.stalled) missingInput(s,now);
+            else node(s,7,State.WAITING,pending,now);
             if (s.hadStats && !failure.equals("none") && !f.isEmpty()) {
                 int target=code.equals("permission_denied")?0:
                     code.startsWith("capture_")||failure.equals("downlink_error")?4:
@@ -143,6 +193,7 @@ final class CallDiagnosticFlow {
         }
         s.hadMedia = s.hadStats = true;
         String hf = f.getOrDefault("pcm_handsfree","off");
+        boolean mixed = "redirect_rx_standard_tx".equals(f.get("pcm_profile"));
         if (!hf.equals("off") && !hf.equals("active")) {
             String cause = switch(hf) {
                 case "permission" -> "系统未授权";
@@ -152,10 +203,8 @@ final class CallDiagnosticFlow {
                 default -> "端点不可用";
             };
             node(s,3,State.WARNING,s.transport+" · 虚拟免提"+cause+"，已回退 PCM",now);
-        } else if ("call_redirect_bound".equals(f.get("pcm_profile")))
-            node(s,3,State.OK,s.transport+" · 双向重定向，已指定电话发送端口，请双向听测",now);
-        else if ("redirect_rx_standard_tx".equals(f.get("pcm_profile")))
-            node(s,3,State.OK,s.transport+" · 兼容上行，重定向接收、普通通话发送，请双向听测",now);
+        } else if (mixed)
+            node(s,3,State.OK,s.transport+" · 兼容上行，系统重定向接收、普通通话端口发送，请双向听测",now);
         else if ("call_redirect".equals(f.get("pcm_profile")))
             node(s,3,State.OK,s.transport+" · 系统通话重定向已启动",now);
         else node(s,3,State.OK,s.transport+" · PCM 握手完成",now);
@@ -176,8 +225,15 @@ final class CallDiagnosticFlow {
         rateNode(s,4,s.captureRate,down,age,"桥内采集",now);
         if("yes".equals(f.get("pcm_capture_silenced"))) node(s,4,State.WARNING,"系统将下行采集静音；检查录音占用和 ROM 策略",now);
         else if("other".equals(f.get("pcm_capture_route"))) node(s,4,State.ERROR,"实际输入不是运营商音频端口，需要路由适配",now);
-        if(!"call_redirect".equals(f.get("pcm_profile")) && "missing".equals(f.get("pcm_cap_tx"))) node(s,7,State.ERROR,"系统未提供 Telephony Tx / 厂商发送端口，需要适配",now);
+        boolean liveMixedTx = mixed && "verified".equals(f.get("pcm_route")) && up>0
+                && "telephony".equals(f.get("pcm_route_observed"));
+        if(!"call_redirect".equals(f.get("pcm_profile")) && !liveMixedTx && "missing".equals(f.get("pcm_cap_tx"))) node(s,7,State.ERROR,"系统未提供 Telephony Tx / 厂商发送端口，需要适配",now);
         else if("other".equals(f.get("pcm_route_observed"))) node(s,7,State.ERROR,"实际输出不是运营商发送端口，需要路由适配",now);
+        else if(s.cloud != null && s.cloud.stalled) missingInput(s,now);
+        else if(s.cloud != null && s.cloud.receivedBytes == 0)
+            node(s,7,State.WAITING,"等待 N7 收到本次双工会话的上行音频",now);
+        else if(s.cloud != null && s.cloud.writeStalled(up, measurementAt))
+            node(s,7,State.ERROR,"N7 已收到上行 PCM，桥内写入持续未增加，检查播放队列、AudioTrack 和通话路由",now);
         else node(s,7,"verified".equals(f.get("pcm_route"))&&up>0?State.OK:State.WAITING,
                     "verified".equals(f.get("pcm_route"))&&up>0?"已观察到上行写入及通话路由；对端听音仍需确认":"等待上行写入和路由证据",now);
         if(now-s.lastSampleLog>=5000) {
@@ -186,8 +242,13 @@ final class CallDiagnosticFlow {
                     +" forward_bps="+s.forwardRate+" received_bps="+s.receiveRate+" bridge_uplink_bps="+s.upstreamRate+" transport="+s.transport);
         }
     }
+    private void missingInput(Session s, long now) {
+        node(s,7,State.WARNING,"N7 无有效上行音频，先恢复接收，再验证运营商写入",now);
+    }
+
     private void sampleRelay(Session s, PCMRelayTelemetry.Sample relay, long now) {
         if (s.forwardAt < 0 || relay.downBytes() < s.relayDown || relay.upBytes() < s.relayUp) {
+            s.cloud = "云端".equals(relay.transport()) ? new CloudUplink() : null;
             s.forwardAt = now;
             s.relayDown = relay.downBytes();
             s.relayUp = relay.upBytes();
@@ -203,6 +264,15 @@ final class CallDiagnosticFlow {
         long age = now - s.activeAt;
         rateNode(s,5,s.forwardRate,relay.downBytes(),age,
                 s.transport + (s.transport.equals("VoBLE") ? " GATT 队列接收（折算 PCM）" : " 中转发送"),now);
+        if (s.cloud != null) {
+            boolean wasStalled = s.cloud.stalled;
+            s.cloud.observe(relay, now);
+            if (s.cloud.stalled) {
+                node(s,6,State.ERROR,s.cloud.evidence(relay.ingress(), now),now);
+                return;
+            }
+            if (wasStalled) s.receiveRate = -1; // discard the old zero-throughput window
+        }
         rateNode(s,6,s.receiveRate,relay.upBytes(),age,s.transport+" 收到远端音频（PCM）",now);
     }
     private void rateNode(Session s,int index,long rate,long bytes,long age,String name,long now) {
@@ -213,10 +283,12 @@ final class CallDiagnosticFlow {
         node(s,index,state,name+"："+(rate<0?"速率采样中":rate+" B/s，参考 16000 B/s")
                 +"；累计 "+Math.max(0,bytes)+" B"+(state==State.WARNING?"；吞吐不足，排查该段阻塞／积压":""),now);
     }
-    private static void resetRates(Session s) { s.rateAt=s.forwardAt=-1; s.captureRate=s.upstreamRate=s.forwardRate=s.receiveRate=-1; }
+    private static void resetRates(Session s) { s.rateAt=s.forwardAt=-1; s.captureRate=s.upstreamRate=s.forwardRate=s.receiveRate=-1; s.cloud=null; }
     private void node(Session s,int index,State state,String evidence,long now) {
         Node old=s.nodes[index];String issue=old.previousIssue;
-        if(state==State.ERROR||state==State.WARNING) issue=evidence;
+        // A later throughput / teardown warning should not erase the cloud failure evidence.
+        boolean preserve = (index==6 || index==7) && "云端".equals(s.transport) && !issue.isEmpty();
+        if(state==State.ERROR || (state==State.WARNING && !preserve)) issue=evidence;
         boolean changed=old.state!=state;
         s.nodes[index]=new Node(id(index),TITLES[index],state,evidence,issue,changed?now-s.started:old.changedAt);
         if(changed) log.accept("call_flow session="+s.sequence+" node="+id(index)+" state="+state
@@ -286,7 +358,7 @@ final class CallDiagnosticFlow {
                 .append(" transport=").append(s.transport).append(" elapsed_ms=").append(s.elapsed).append('\n');
             for(var n:s.nodes) text.append(n.id).append(' ').append(n.title).append(' ').append(n.state)
                 .append(" at_ms=").append(n.changedAt).append(' ').append(n.evidence)
-                .append(n.previousIssue.isEmpty()?"":" | 曾异常："+n.previousIssue).append('\n');
+                .append(n.previousIssue.isEmpty() || n.previousIssue.equals(n.evidence)?"":" | 曾异常："+n.previousIssue).append('\n');
         }
         return text.toString();
     }

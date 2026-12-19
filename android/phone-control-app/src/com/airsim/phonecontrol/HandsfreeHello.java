@@ -11,13 +11,17 @@ public final class HandsfreeHello {
     }
     interface Issuer { String issue(String call, int localPort) throws Exception; }
     enum Route {
-        SYSTEM("AIRSIMHF01\n"), BOUND("AIRSIMHF02\n"), MIXED("AIRSIMHF03\n");
+        SYSTEM("AIRSIMHF01\n"), MIXED("AIRSIMHF03\n");
         final String header;
         Route(String header) { this.header = header; }
 
-        static Route select(String model, boolean fullIsolation, boolean compatibleTx) {
-            if (!"RMX3888".equalsIgnoreCase(model) || !fullIsolation) return SYSTEM;
-            return compatibleTx ? MIXED : BOUND;
+        static boolean supportsMixed(int sdk, boolean standalone, String model, boolean debug) {
+            return standalone && sdk >= 33 && ("RMX3888".equalsIgnoreCase(model)
+                    || (debug && "SM-F766U".equalsIgnoreCase(model)));
+        }
+
+        static Route select(boolean supported, boolean handsfree, boolean optedIn) {
+            return supported && handsfree && optedIn ? MIXED : SYSTEM;
         }
     }
     private record Config(Issuer issuer, java.util.function.Supplier<Route> route) {}

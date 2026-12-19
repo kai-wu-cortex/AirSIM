@@ -60,7 +60,7 @@ final class PCMHealthEvidence {
         }
         if (next.equals("audio_profile")) {
             profile = choice(fields.get("profile"), "standard", "redmi9_mtk_experimental", "adaptive_tx",
-                    "call_redirect", "call_redirect_bound", "redirect_rx_standard_tx");
+                    "call_redirect", "redirect_rx_standard_tx");
             rxRate = choice(fields.get("capture_rate"), "8000", "16000", "24000", "32000", "48000");
             txRate = choice(fields.get("playback_rate"), "8000", "16000", "24000", "32000", "44100", "48000");
             txChannels = choice(fields.get("playback_channels"), "1", "2");

@@ -474,7 +474,7 @@ public final class StandaloneAgentService extends Service {
         JSONObject registration = snapshot.configuration().registration();
         var generation = snapshot.generation();
         StandaloneSMSStore smsStore = new StandaloneSMSStore(this);
-        JSONArray smsPending = smsStore.cloudPending();
+        JSONArray smsPending = smsStore.cloudPending(registration.getString("device_id"), System.currentTimeMillis());
         Map<String, JSONObject> events = new LinkedHashMap<>();
         // With an E2E key for this registration every SMS goes up sealed (issue #24), never in plaintext.
         byte[] e2eKey = E2EKeyStore.forRegistration(this, registration);

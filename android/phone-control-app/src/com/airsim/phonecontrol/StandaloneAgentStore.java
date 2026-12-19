@@ -88,18 +88,25 @@ final class StandaloneAgentStore {
         }
     }
 
-    boolean configured() {
-        JSONObject value = registration();
+    boolean configured() { return configured(registration()); }
+
+    private static boolean configured(JSONObject value) {
         if (value != null && value.optBoolean("local_mode", false)) return true;
         return value != null && !value.optString("device_id", "").isBlank()
                 && !value.optString("device_secret", "").isBlank()
                 && !value.optString("relay_url", "").isBlank();
     }
 
-    boolean cloudEnabled() {
-        if (RelayEgressGate.shared.isBlocked()) return false;
+    boolean cloudEnabled() { return cloudEnabled(registration()); }
+
+    // Resolve eligibility and recipient from the same snapshot during re-pairing.
+    String smsCloudRecipient() {
         JSONObject value = registration();
-        return value != null && !value.optBoolean("local_mode", false)
+        return configured(value) && cloudEnabled(value) ? value.optString("device_id") : "";
+    }
+
+    private static boolean cloudEnabled(JSONObject value) {
+        return !RelayEgressGate.shared.isBlocked() && value != null && !value.optBoolean("local_mode", false)
                 && value.optBoolean("cloud_enabled", true);
     }
 
@@ -163,8 +170,9 @@ final class StandaloneAgentStore {
     }
 
     static void validateRegistration(JSONObject value) throws Exception {
-        // The E2E SMS key arrives only in the sealed pairing claim, never in a stored registration.
+        // Local claim metadata never belongs in the stored or relayed registration.
         value.remove("e2e_key");
+        value.remove("pairing_client_id");
         if (value.optBoolean("local_mode", false)) {
             if (value.optBoolean("cloud_enabled", false)) {
                 throw new IllegalArgumentException("本地模式不能启用云端模式");

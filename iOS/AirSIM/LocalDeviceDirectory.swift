@@ -54,6 +54,32 @@ enum LocalDeviceDisplayPolicy {
     }
 }
 
+/// A stale key can remain readable after a failed rotation. Store only a
+/// failure flag here, never the key or the push identifier.
+enum PairingSMSStatus {
+    private static func failureKey(_ id: String) -> String { "airsim.pairing.sms-write-failed." + id }
+    static func writeFailed(_ id: String) -> Bool { UserDefaults.standard.bool(forKey: failureKey(id)) }
+    static func reset(_ id: String) { UserDefaults.standard.removeObject(forKey: failureKey(id)) }
+
+    static func commit(_ change: E2EPairingKeyChange, agentID: String, store: any E2EKeyStoring) {
+        do {
+            switch change {
+            case .save(let record): try store.save(record, agentID: agentID)
+            case .remove:
+                store.remove(agentID: agentID)
+                do {
+                    if try store.record(agentID: agentID) != nil { throw E2EKeyStoreError.unavailable }
+                } catch E2EKeyStoreError.unconfigured {
+                    // This build has no shared keychain and never offered SMS encryption.
+                }
+            }
+            reset(agentID)
+        } catch {
+            UserDefaults.standard.set(true, forKey: failureKey(agentID))
+        }
+    }
+}
+
 @MainActor
 final class LocalDeviceDirectory: ObservableObject {
     typealias HealthTransport = @Sendable (URLRequest) async throws -> WiredHTTPResponse
@@ -89,9 +115,15 @@ final class LocalDeviceDirectory: ObservableObject {
     }
     private var peers: [String: Peer] = [:]
     private var verification: [String: UUID] = [:]
-    private var pendingCredentials: [String: VoWLANCredential] = [:]
-    /// The E2E SMS key change of a claim, committed with the credential it arrived with.
-    private var pendingE2E: [String: (credential: VoWLANCredential, change: E2EPairingKeyChange)] = [:]
+    private struct PendingPairing {
+        let credential: VoWLANCredential
+        let e2e: E2EPairingKeyChange?
+        var savingProof: UUID?
+    }
+    private var pendingPairings: [String: PendingPairing] = [:]
+    // A late Keychain update cannot be undone by dropping its callback. Queue
+    // reads, writes and deletions in the order they were issued by the main actor.
+    private let credentialQueue = DispatchQueue(label: "com.airsim.local-device.credentials")
     private var epoch: UInt64 = 0
     private var enabled = false
     private var forgotten = Set<String>()
@@ -142,56 +174,84 @@ final class LocalDeviceDirectory: ObservableObject {
             bluetoothReady: bluetooth)
     }
     func api(for agentID: String) -> AirSIMAPI? { peers[agentID]?.verified == true ? peers[agentID]?.api : nil }
+    private func accessCredentials<T: Sendable>(
+        _ operation: @escaping @Sendable (any LocalDeviceCredentialStoring) throws -> T
+    ) async throws -> T {
+        let store = credentials
+        return try await withCheckedThrowingContinuation { continuation in
+            credentialQueue.async {
+                continuation.resume(with: Result { try operation(store) })
+            }
+        }
+    }
+
+    func hasPendingPairing(agentID: String) -> Bool { pendingPairings[agentID] != nil }
+
     func stagePairing(agentID: String, credential: VoWLANCredential, e2e: E2EPairingKeyChange? = nil) {
         forgotten.remove(agentID)
-        pendingCredentials[agentID] = credential
-        pendingE2E[agentID] = e2e.map { (credential, $0) }
+        verification[agentID] = UUID()
+        pendingPairings[agentID] = PendingPairing(credential: credential, e2e: e2e)
     }
 
-    /// The claim reply is not authenticated, so its E2E SMS key change waits until the credential
-    /// it arrived with is proven (route proof or signed health), like the credential itself.
-    /// Synchronous on purpose: verifyPairing must not suspend between its token check and the
-    /// peer update.
-    private func commitStagedE2E(agentID: String, credential: VoWLANCredential) throws {
-        guard let staged = pendingE2E[agentID], staged.credential == credential else { return }
-        switch staged.change {
-        case .save(let record): try e2eKeys.save(record, agentID: agentID)
-        case .remove: e2eKeys.remove(agentID: agentID)
+    // Legacy claims cannot change an SMS key until the route or signed health
+    // proves the credential. A confirmed registration may already have committed it.
+    private func finishPairing(agentID: String, credential: VoWLANCredential) throws {
+        guard let staged = pendingPairings[agentID] else { return }
+        guard staged.credential == credential else { throw CancellationError() }
+        if let change = staged.e2e {
+            PairingSMSStatus.commit(change, agentID: agentID, store: e2eKeys)
         }
-        pendingE2E.removeValue(forKey: agentID)
+        pendingPairings.removeValue(forKey: agentID)
     }
 
-    /// Persists a pairing whose encrypted route proof already verified. A
-    /// transient Tailscale health timeout must not discard the pairing before a
-    /// later probe can authenticate it.
+    /// Called only after a verified registration acknowledgement or direct
+    /// route proof. Neither proves that the call gateway is online.
     func persistPairing(
         agentID: String,
         credential: VoWLANCredential,
-        endpoint: VoWLANEndpoint,
+        endpoint: VoWLANEndpoint?,
         deviceName: String?
     ) async throws {
         guard !agentID.isEmpty, PairedAndroidDeviceStore.permits(agentID) else {
             throw VoWLANControllerError.notPaired
         }
-        let store = credentials
-        try await Task.detached { try store.save(credential, agentID: agentID) }.value
+        guard pendingPairings[agentID]?.credential == credential else { throw CancellationError() }
+        let token = UUID()
+        verification[agentID] = token
+        pendingPairings[agentID]?.savingProof = token
+        defer {
+            if pendingPairings[agentID]?.savingProof == token { pendingPairings[agentID]?.savingProof = nil }
+        }
+        // A new credential retires the old API and poll even at the same IP.
+        // Merely staging an unproven claim must never disconnect a live phone.
+        if let old = peers.removeValue(forKey: agentID) {
+            old.cancelPolling()
+            objectWillChange.send()
+        }
+        try await accessCredentials { try $0.save(credential, agentID: agentID) }
+        guard pendingPairings[agentID]?.savingProof == token,
+              PairedAndroidDeviceStore.permits(agentID) else { throw CancellationError() }
+        try finishPairing(agentID: agentID, credential: credential)
         VoWLANPairingRecordStore.remember(
             agentID: agentID, credential: credential, endpoint: endpoint,
             deviceName: deviceName)
-        try commitStagedE2E(agentID: agentID, credential: credential)
-        pendingCredentials.removeValue(forKey: agentID)
     }
+
     func verify(agentID: String, endpoint: VoWLANEndpoint) async throws {
         guard !forgotten.contains(agentID) else { throw VoWLANControllerError.notPaired }
-        let store = credentials
+        guard pendingPairings[agentID]?.savingProof == nil else { throw CancellationError() }
+        let token = UUID()
+        verification[agentID] = token
         let binding = legacyBinding()
         // Upgrades can have a valid legacy pairing but no explicit default
         // device. The nonce-bound proof below, not the advertisement, binds it.
         let mayMigrate = binding == nil || binding == agentID
-        let staged = pendingCredentials[agentID]
-        let credential = await Task.detached {
+        let staged = pendingPairings[agentID]?.credential
+        let credential = try await accessCredentials { store in
             staged ?? store.load(agentID: agentID) ?? (mayMigrate && !endpoint.usesTLS ? store.legacy() : nil)
-        }.value
+        }
+        try Task.checkCancellation()
+        guard verification[agentID] == token else { throw CancellationError() }
         guard let credential else { throw VoWLANControllerError.notPaired }
         // A directory refresh may still hold an old candidate after the user
         // disabled/replaced its remote route while Keychain loading was in flight.
@@ -206,7 +266,8 @@ final class LocalDeviceDirectory: ObservableObject {
     func verifyCandidates(_ candidates: [VoWLANDiscoveredAgent]) async {
         await withTaskGroup(of: Void.self) { group in
             for candidate in candidates where PairedAndroidDeviceStore.permits(candidate.id) {
-                if routes(for: candidate.id)?.vowlan == candidate.endpoint { continue }
+                if !hasPendingPairing(agentID: candidate.id),
+                   routes(for: candidate.id)?.vowlan == candidate.endpoint { continue }
                 group.addTask { [self] in
                     guard !Task.isCancelled else { return }
                     try? await verify(agentID: candidate.id, endpoint: candidate.endpoint)
@@ -215,14 +276,21 @@ final class LocalDeviceDirectory: ObservableObject {
         }
     }
     func verifyPairing(agentID: String, endpoint: VoWLANEndpoint, credential: VoWLANCredential) async throws {
-        guard !agentID.isEmpty, PairedAndroidDeviceStore.permits(agentID),
+        guard !agentID.isEmpty, !forgotten.contains(agentID), PairedAndroidDeviceStore.permits(agentID),
               !VoWLANPairingRecordStore.isExcluded(agentID: agentID, endpoint: endpoint) else { throw VoWLANControllerError.notPaired }
+        if let staged = pendingPairings[agentID], staged.savingProof != nil || staged.credential != credential {
+            throw CancellationError()
+        }
         let token = UUID()
         verification[agentID] = token
         let identity: VoWLANHealthIdentity
         do { identity = try await authenticatedHealth(agentID: agentID, endpoint: endpoint, credential: credential) }
         catch {
-            if !Task.isCancelled, verification[agentID] == token, peers[agentID]?.endpoint == endpoint {
+            // An unproven rotation must not evict the working peer. For normal
+            // revalidation, any failure on the current endpoint starts recovery,
+            // including a rejected credential. The token rejects stale attempts.
+            if !Task.isCancelled, verification[agentID] == token, pendingPairings[agentID] == nil,
+               peers[agentID]?.endpoint == endpoint {
                 peers[agentID]?.verified = false
                 peers[agentID]?.displayTrustRevoked = (peers[agentID]?.displayTrustRevoked ?? false) || !LocalDeviceDisplayPolicy.isTransient(error)
                 objectWillChange.send()
@@ -231,16 +299,15 @@ final class LocalDeviceDirectory: ObservableObject {
         }
         try Task.checkCancellation()
         guard verification[agentID] == token, PairedAndroidDeviceStore.permits(agentID) else { throw CancellationError() }
-        let store = credentials
-        try await Task.detached { try store.save(credential, agentID: agentID) }.value
-        guard verification[agentID] == token,
+        try await accessCredentials { try $0.save(credential, agentID: agentID) }
+        guard verification[agentID] == token, PairedAndroidDeviceStore.permits(agentID),
               !VoWLANPairingRecordStore.isExcluded(agentID: agentID, endpoint: endpoint) else { throw CancellationError() }
+        let newlyPaired = hasPendingPairing(agentID: agentID)
+        try finishPairing(agentID: agentID, credential: credential)
         VoWLANPairingRecordStore.remember(
             agentID: agentID, credential: credential, endpoint: endpoint,
             deviceName: identity.deviceName, replaceSameHost: true)
-        try commitStagedE2E(agentID: agentID, credential: credential)
-        pendingCredentials.removeValue(forKey: agentID)
-        if let old = peers[agentID], old.endpoint == endpoint, old.credential == credential {
+        if !newlyPaired, let old = peers[agentID], old.endpoint == endpoint, old.credential == credential {
             // The address can stay identical across VPN -> Wi-Fi. A successful
             // new proof must supersede the old path's long poll as well, or its
             // delayed failure can mark this freshly verified peer offline.
@@ -277,12 +344,11 @@ final class LocalDeviceDirectory: ObservableObject {
 
     func forget(agentID: String) async throws {
         forgotten.insert(agentID)
+        PairingSMSStatus.reset(agentID)
         verification[agentID] = UUID()
         peers.removeValue(forKey: agentID)?.cancelPolling()
-        pendingCredentials.removeValue(forKey: agentID)
-        pendingE2E.removeValue(forKey: agentID)
-        let store = credentials
-        await Task.detached { store.remove(agentID: agentID) }.value
+        pendingPairings.removeValue(forKey: agentID)
+        try await accessCredentials { $0.remove(agentID: agentID) }
         objectWillChange.send()
     }
     func start() {

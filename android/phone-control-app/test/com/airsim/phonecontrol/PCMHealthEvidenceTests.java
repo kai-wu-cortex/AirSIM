@@ -2,15 +2,6 @@ package com.airsim.phonecontrol;
 
 public final class PCMHealthEvidenceTests {
     public static void main(String[] args) {
-        for (String route : new String[]{"call_redirect_bound","redirect_rx_standard_tx"}) {
-            var current = new PCMHealthEvidence();
-            current.observe("{\"event\":\"audio_profile\",\"profile\":\""+route+"\"}");
-            check(current.snapshot().contains("pcm_profile="+route), "isolation route missing");
-            current.observe("{\"event\":\"handsfree\",\"result\":\"tx_route\"}");
-            check(current.snapshot().contains("pcm_handsfree=tx_route"), "route refusal missing");
-            current.reset();
-            check(!current.snapshot().contains("pcm_profile="+route), "stale mixed route");
-        }
         startupFailureSurvivesCloseAndRetryUntilReady();
         var profiles = new PCMHealthEvidence();
         profiles.observe("{\"event\":\"handsfree\",\"result\":\"permission\"}");
@@ -21,6 +12,13 @@ public final class PCMHealthEvidenceTests {
         profiles.observe("{\"event\":\"handsfree\",\"result\":\"active\"}");
         profiles.observe("{\"event\":\"audio_profile\",\"profile\":\"call_redirect\"}");
         check(profiles.snapshot().contains("pcm_profile=call_redirect"), "redirection not observed");
+        profiles.observe("{\"event\":\"audio_profile\",\"profile\":\"redirect_rx_standard_tx\",\"capture_rate\":8000,\"playback_rate\":48000,\"playback_channels\":2}");
+        check(profiles.snapshot().contains("pcm_rx_rate=8000 pcm_tx_rate=48000 pcm_tx_channels=2 pcm_profile=redirect_rx_standard_tx"),
+                "mixed route and negotiated Tx format missing");
+        profiles.observe("{\"event\":\"handsfree\",\"result\":\"tx_route\"}");
+        profiles.observe("{\"event\":\"audio_initializing\"}");
+        check(profiles.snapshot().contains("pcm_handsfree=tx_route") && profiles.snapshot().contains("pcm_profile=unknown"),
+                "failed Tx binding must survive fallback without reporting active mixed audio");
         profiles.reset();
         check(profiles.snapshot().contains("pcm_handsfree=off"), "stale redirect evidence");
         profiles.observe("{\"event\":\"audio_profile\",\"profile\":\"adaptive_tx\",\"capture_rate\":16000,\"playback_rate\":44100,\"playback_channels\":2}");

@@ -22,14 +22,16 @@ struct VoWLANEndpoint: Equatable {
 w=(root/'Shared/AirSIMWidgetSnapshot.swift').read_text()
 models=w[:w.index('struct AirSIMWidgetStore')]
 s=(root/'Shared/AirSIMLiveActivityShared.swift').read_text()
-models+=section(s,'struct AirSIMCallActivityAttributes:', 'extension AirSIMCallActivityAttributes.ContentState').replace(': ActivityAttributes {','{',1)
-models+=section(s,'enum LiveActivityAgentPaging {','enum LiveActivityVisualPolicy')
+models+=section(s,'struct AirSIMCallActivityAttributes:', 'enum LiveActivityVisualPolicy').replace(': ActivityAttributes {','{',1)
+models+=section(s,'enum LiveActivitySIMNumberPreference {','enum LiveActivitySIMSignalPreference {')
 s=(root/'AirSIM/APIModels.swift').read_text()
+models+=section(s,'struct CallRecord:', 'struct CallStatus:')
+models+=section(s,'struct ModemStatus:', 'struct NetworkTrafficSnapshot:')
 models+=section(s,'struct AndroidAgentPresentation:', 'enum ModuleConnectionSummary:')
 p=(root/'AirSIM/ConnectionModePreference.swift').read_text()
 models+=section(p,'struct PairedAndroidDeviceRecord:', 'enum PairedAndroidDeviceStore')
 s=(root/'AirSIM/LiveActivityController.swift').read_text()
-models+=section(s,'struct LiveActivityAgentSnapshot:', 'enum LiveActivityStateBuilder')
+models+=section(s,'struct LiveActivityAgentSnapshot:', 'struct LiveActivityEntry {')
 (out/'Models.swift').write_text(models)
 (out/'main.swift').write_text(r'''
 import Foundation
@@ -90,32 +92,62 @@ for _ in 0..<agents.count {
  cycled.insert(currentID!)
 }
 precondition(cycled == Set(agents.map(\.id)))
-var visited: [String] = []
-for page in 0..<LiveActivityAgentPaging.pageCount(for: agents.count) {
- let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents, currentID:"agent-99", page:page,
- signals:["agent-99":[.init(id:0,title:"SIM 1",signal:nil,phoneNumber:"13800000000")]])
- precondition((snapshot.currentSIMSignals ?? snapshot.agents.first(where: \.isCurrent)?.simSignals)?.first?.phoneNumber == "13800000000")
- precondition(snapshot.agents.count <= LiveActivityAgentPaging.pageSize)
- precondition(snapshot.pairedAgentCount == 100 && snapshot.deviceName == "Phone 99")
- visited += snapshot.agents.map(\.id)
- let state = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"",phase:.standby,
- startedAt:epoch,pairedAgentCount:100,agents:snapshot.agents,agentPage:snapshot.page,agentsArePage:true,agentSIMSignals:snapshot.currentSIMSignals)
- let data = try JSONEncoder().encode(state)
- precondition(data.count < 4096, "100 paired devices must not expand each ActivityKit update")
- let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from:data)
- precondition(decoded.agentsArePage == true && decoded.agents?.map(\.id) == snapshot.agents.map(\.id))
+let currentSignals = ["agent-99":[SIMSignalSummary(id:0,title:"SIM 1",signal:nil,phoneNumber:"13800000000")]]
+func published(_ snapshot: LiveActivityAgentSnapshot, showNumbers: Bool, privacy: Bool) -> AirSIMCallActivityAttributes.ContentState {
+    LiveActivityStateBuilder.make(call:nil, callerName:nil, moduleOnline:true, radio:nil,
+                                  agent:snapshot, idleStartedAt:epoch)
+        .applyingSIMVisibility(showNumbers:showNumbers, showSignals:true, privacyMode:privacy)
+}
+for showNumbers in [true, false] {
+ var visited: [String] = []
+ let size = LiveActivityAgentPaging.capacity(showNumbers:showNumbers, signals:Array(currentSignals.values))
+ precondition(size == (showNumbers ? 4 : 6))
+ for page in 0..<LiveActivityAgentPaging.pageCount(for: agents.count, pageSize:size) {
+    let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents, currentID:"agent-99",
+                                             page:page, signals:currentSignals, showNumbers:showNumbers)
+    precondition((snapshot.currentSIMSignals ?? snapshot.agents.first(where: \.isCurrent)?.simSignals)?.first?.phoneNumber == "13800000000")
+    precondition(snapshot.page == page && snapshot.pageSize == size)
+    precondition(snapshot.agents.count == min(size, agents.count - page * size))
+    precondition(snapshot.pairedAgentCount == 100 && snapshot.deviceName == "Phone 99")
+    visited += snapshot.agents.map(\.id)
+    let data = try JSONEncoder().encode(published(snapshot, showNumbers:showNumbers, privacy:false))
+    precondition(data.count < 4096, "100 paired devices must not expand each ActivityKit update")
+    let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from:data)
+    precondition(decoded.agentsArePage == true && decoded.agents?.map(\.id) == snapshot.agents.map(\.id))
+    precondition(decoded.agentPageSize == size)
+ }
+ precondition(visited == agents.map(\.id), "every device must be reachable through paging")
 }
 // Every visible device receives its own SIM numbers, even when not selected.
 let dualSignals = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, (0..<2).map { SIMSignalSummary(id:$0,title:"SIM \($0+1)",signal:nil,phoneNumber:"1380000000\($0)") }) })
 let multi = LiveActivityAgentSnapshot(agent:nil,pairedAgentCount:agents.count,agents:agents,currentID:"agent-99",page:0,signals:dualSignals)
-precondition(multi.agents.allSatisfy { $0.simSignals?.count == 2 })
+precondition(multi.pageSize == 4 && multi.agents.allSatisfy { $0.simSignals?.count == 2 })
+let triple = dualSignals.values.map { $0 + [SIMSignalSummary(id:2,title:"SIM 3",signal:nil,phoneNumber:"13800000002")] }
+precondition(LiveActivityAgentPaging.capacity(showNumbers:true, signals:triple) == 4)
+precondition(LiveActivityAgentPaging.capacity(showNumbers:false, signals:triple) == 6)
 let largestSignals = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, (0..<8).map { SIMSignalSummary(id:$0,title:"SIM \($0+1)",signal:.init(level:4,observedAtMS:Date().timeIntervalSince1970*1000),phoneNumber:String(repeating:"1",count:32)) }) })
-let largest = LiveActivityAgentSnapshot(agent:nil,pairedAgentCount:agents.count,agents:agents,currentID:"agent-99",page:0,signals:largestSignals)
-let largestState = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"",phase:.standby,startedAt:epoch,pairedAgentCount:100,agents:largest.agents,agentPage:largest.page,agentsArePage:true,agentSIMSignals:largest.currentSIMSignals)
-print("Multi-SIM ActivityKit bytes:", try JSONEncoder().encode(largestState).count)
-let largestData = try JSONEncoder().encode(largestState)
-precondition(largestData.count < 4096)
-precondition(visited == agents.map(\.id), "every device must be reachable through paging")
+for (showNumbers, privacy) in [(true,false),(true,true),(false,false)] {
+    let size = LiveActivityAgentPaging.capacity(showNumbers:showNumbers, signals:Array(largestSignals.values))
+    var visited: [String] = []
+    var maxBytes = 0
+    for page in 0..<LiveActivityAgentPaging.pageCount(for:agents.count, pageSize:size) {
+        let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents,
+                                                 currentID:"agent-99", page:page, signals:largestSignals, showNumbers:showNumbers)
+        let state = published(snapshot, showNumbers:showNumbers, privacy:privacy)
+        let data = try JSONEncoder().encode(state)
+        maxBytes = max(maxBytes, data.count)
+        precondition(data.count + 100 < 4096, "multi-SIM state exceeds ActivityKit budget at \(data.count) bytes")
+        precondition(state.agentPage == page && state.agentPageSize == size)
+        let visible = state.agents ?? []
+        visited += visible.map(\.id)
+        let selected = state.agentSIMSignals ?? visible.first(where: \.isCurrent)?.simSignals
+        precondition(selected?.count == 8 && visible.allSatisfy { $0.simSignals?.count == 8 })
+        let expected = showNumbers ? (privacy ? "•••• 1111" : String(repeating:"1",count:32)) : nil
+        precondition(selected?.allSatisfy { $0.phoneNumber == expected } == true)
+    }
+    precondition(visited == agents.map(\.id), "dense paging must preserve all device identities in order")
+    print("Max multi-SIM ActivityKit bytes:", maxBytes, "page size:", size)
+}
 let legacy = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"",phase:.standby,startedAt:epoch)
 let decodedLegacy = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from: JSONEncoder().encode(legacy))
 precondition(decodedLegacy.agentsArePage == nil)
@@ -126,5 +158,5 @@ precondition(decodedWidget.devices.count == 100)
 print("Device capacity checks passed: 100 pairings, reload, rotation/removal, concurrent updates, complete paging, legacy decoding, widget roundtrip")
 ''')
 PYCODE
-xcrun swiftc "$OUT/Auth.swift" "$OUT/Endpoint.swift" "$OUT/Models.swift" "$OUT/main.swift" -o "$OUT/checks"
+xcrun swiftc "$ROOT/Shared/CallerNumber.swift" "$OUT/Auth.swift" "$OUT/Endpoint.swift" "$OUT/Models.swift" "$OUT/main.swift" -o "$OUT/checks"
 "$OUT/checks"

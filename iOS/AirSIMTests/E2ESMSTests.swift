@@ -131,6 +131,35 @@ final class E2ESMSTests: XCTestCase {
                        "SIM 未知")
     }
 
+    func testCarrierCopiesUseAuthenticatedSMSFieldsOnly() throws {
+        let store = E2ESMSFixture.store()
+        func openCarrier(_ plaintext: String, id: String) throws -> SMSCarrierDelivery {
+            var info = try E2ESMSFixture.push()
+            info["delivery_id"] = id
+            info["e2e"] = try JSONSerialization.jsonObject(with:
+                Data(E2ESMSFixture.sealedEnvelopeJSON(plaintext, deliveryID: id).utf8))
+            info["sender"] = "untrusted"
+            info["sim_slot"] = "SIM 1"
+            let outcome = E2ESMSPush.open(info, store: store)
+            return try XCTUnwrap(SMSCarrierDelivery(info: info, outcome: outcome))
+        }
+        let incoming = try openCarrier(
+            #"{"sender":"10000","content":"账单。。\u0000","timestamp":"2026-12-13T18:13:01Z","truncated":false,"sim_slot":"SIM 2"}"#,
+            id: "native")
+        let notice = try openCarrier(
+            #"{"sender":"中国电信","content":"[6条]账单。。","timestamp":"2026-12-13T18:13:03Z","truncated":false}"#,
+            id: "preview")
+        XCTAssertEqual(notice.counterpart(in: [incoming])?.deliveryID, "native")
+        let later = try openCarrier(
+            #"{"sender":"中国电信","content":"账单。。","timestamp":"2026-12-13T18:13:08Z","truncated":false}"#,
+            id: "late")
+        XCTAssertNil(later.counterpart(in: [incoming]))
+        let info = E2ESMSFixture.plaintextPush(agentID: "android-A")
+        XCTAssertNil(SMSCarrierDelivery(info: info, outcome: .locked(encrypted: true)))
+        XCTAssertNil(SMSCarrierDelivery(info: info, outcome: .undecryptable))
+        XCTAssertNil(SMSCarrierDelivery(info: info, outcome: .unencryptedFromEncryptedAgent))
+    }
+
     func testThreadIdentifierCutsAt64UTF16Units() throws {
         // The Relay cuts "airsim-sms-<sender>" to 64 UTF-16 units for plaintext pushes.
         let cases = [(String(repeating: "9", count: 60), "airsim-sms-" + String(repeating: "9", count: 53)),

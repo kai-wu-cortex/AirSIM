@@ -4,10 +4,12 @@ package android.media;
 public class AudioTrack {
     public static int live, released;
     public static volatile byte[] received;
+    public static boolean stallWrites;
     public static boolean rejectSink, wrongRoute;
     public static int bindings;
     public AudioDeviceInfo getRoutedDevice() { return new AudioDeviceInfo(wrongRoute); }
     public int write(byte[] frame, int offset, int count, int mode) {
+        if (stallWrites) return 0;
         received = java.util.Arrays.copyOfRange(frame, offset, offset+count);
         return count;
     }

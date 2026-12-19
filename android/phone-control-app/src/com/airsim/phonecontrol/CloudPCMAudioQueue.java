@@ -105,8 +105,12 @@ final class CloudPCMAudioQueue {
     synchronized long underruns() { return underruns; }
     synchronized long concealedFrames() { return concealed; }
     synchronized void clear() { frames.clear(); primed = false; lastGood = null; missingFrames = 0; }
-    static long nextTickNanos(long previous, long now) {
+    static long nextTickNanos(long previous, long startedAt, long now) {
+        // A 21 ms write already used the entire frame. Do not turn it into a
+        // 41 ms cycle. After a full missed frame, restart without a burst.
         long next = previous + 20_000_000L;
-        return next < now ? now + 20_000_000L : next;
+        if (now - next >= 20_000_000L) return now + 20_000_000L;
+        // Allow ordinary wakeup jitter, but never send back-to-back after a late wakeup.
+        return Math.max(Math.max(next, now), startedAt + 18_000_000L);
     }
 }

@@ -24,6 +24,7 @@ test "$(shasum -a 256 "$JSON_JAR" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e
   "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
   "$ROOT"/src/com/airsim/phonecontrol/StandaloneCloudMediaManager.java \
   "$ROOT"/src/com/airsim/phonecontrol/AndroidEarlyMedia.java \
+  "$ROOT"/src/com/airsim/phonecontrol/CloudPCMAudioQueue.java \
   "$ROOT"/src/com/airsim/phonecontrol/CloudPCMMediaPump.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallerNumber.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallRepository.java \

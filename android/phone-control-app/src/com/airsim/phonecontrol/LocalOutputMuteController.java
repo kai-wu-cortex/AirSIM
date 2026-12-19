@@ -25,6 +25,8 @@ final class LocalOutputMuteController {
             };
         }
 
+        boolean permitsMixed(boolean virtualHandsfree) { return this == FULL && virtualHandsfree; }
+
         // Never start or increase isolation during a call. Allow restoring audio immediately.
         boolean canSelect(boolean hasCall) { return !hasCall || this == OFF; }
     }

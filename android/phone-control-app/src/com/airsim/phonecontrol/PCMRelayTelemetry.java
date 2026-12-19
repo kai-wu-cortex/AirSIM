@@ -5,7 +5,19 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Samples existing byte counters; no logging, locks or new work on PCM frame threads. */
 public final class PCMRelayTelemetry {
-    record Sample(long generation, boolean active, long upBytes, long downBytes, String phase, String transport) {
+    // Counts cover this WebSocket, including the receive-only stage. upBytes
+    // counts only valid PCM accepted by the current playback pump.
+    record CloudIngress(long received, long invalid, long transitionDrop, boolean receiveOnly) {}
+    private record CloudCounters(AtomicLong received, AtomicLong invalid, AtomicLong transitionDrop, boolean receiveOnly) {
+        CloudIngress snapshot() {
+            return new CloudIngress(received.get(), invalid.get(), transitionDrop.get(), receiveOnly);
+        }
+    }
+    record Sample(long generation, boolean active, long upBytes, long downBytes, String phase, String transport,
+                  CloudIngress ingress) {
+        Sample(long generation, boolean active, long upBytes, long downBytes, String phase, String transport) {
+            this(generation, active, upBytes, downBytes, phase, transport, null);
+        }
         Sample(long generation, boolean active, long upBytes, long downBytes, String phase) {
             this(generation,active,upBytes,downBytes,phase,"VoWLAN");
         }
@@ -21,9 +33,14 @@ public final class PCMRelayTelemetry {
         final String transport;
         volatile boolean active = true;
         volatile String phase = "connecting";
+        private volatile CloudCounters cloud;
         Session(long generation, AtomicLong up, AtomicLong down, String transport) {
             this.generation = generation; this.up = up; this.down = down; this.transport = transport;
         }
+    }
+    static void observeCloud(Session session, AtomicLong received, AtomicLong invalid, AtomicLong transitionDrop,
+                             boolean receiveOnly) {
+        session.cloud = new CloudCounters(received, invalid, transitionDrop, receiveOnly);
     }
     static synchronized Session begin(String call, AtomicLong up, AtomicLong down) {
         return begin(call,up,down,"VoWLAN");
@@ -47,6 +64,10 @@ public final class PCMRelayTelemetry {
     }
     static synchronized Sample sample(String call) {
         Session session = sessions.get(call);
-        return session == null ? null : new Sample(session.generation, session.active, session.up.get(), session.down.get(), session.phase, session.transport);
+        if (session == null) return null;
+        String phase = session.phase;
+        CloudCounters cloud = session.cloud;
+        return new Sample(session.generation, session.active, session.up.get(), session.down.get(), phase,
+                session.transport, cloud == null ? null : cloud.snapshot());
     }
 }

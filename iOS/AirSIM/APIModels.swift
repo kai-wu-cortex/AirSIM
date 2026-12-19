@@ -499,8 +499,23 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
     var sourceAgentID: String? = nil
     /// Android subscription slot label ("SIM 1"/"SIM 2"); absent on legacy records.
     var simSlot: String? = nil
+    /// Actual Android arrival time. It does not participate in identity or timeline ordering.
+    var receivedAtMS: Int64? = nil
+
+    var receiptDate: Date {
+        SMSAlertFreshness.receiptDate(timestamp: timestamp, receivedAtMS: receivedAtMS)
+    }
 
     var isOutgoing: Bool { direction == .outgoing }
+
+    /// Carrier PDUs can contain trailing NUL padding. Legacy IDs depend on
+    /// the original body, so only clean the presentation of stable deliveries.
+    var withoutSMSPadding: Self {
+        guard !isOutgoing, deliveryID?.isEmpty == false, content.last == "\0" else { return self }
+        return Self(sender: sender, content: SMSCarrierDelivery.unpadded(content), code: code, timestamp: timestamp,
+                    deliveryID: deliveryID, direction: direction, sourceAgentID: sourceAgentID, simSlot: simSlot,
+                    receivedAtMS: receivedAtMS)
+    }
 
     var simDeliveryLabel: String {
         let line = E2ESMSPush.simSlot(simSlot) ?? "SIM 未知"
@@ -523,6 +538,46 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
         case deliveryID = "delivery_id"
         case sourceAgentID = "source_agent_id"
         case simSlot = "sim_slot"
+        case receivedAtMS = "received_at_ms"
+    }
+}
+
+/// Older MIUI relays forwarded both a modem delivery and the Messages
+/// notification. Preserve both wire IDs for ACK and deletion. A display
+/// name alone must never become a destination number.
+struct SMSCarrierCopies {
+    private(set) var originals: [String: SMSMessage] = [:] // notification ID -> modem record
+
+    init(_ messages: [SMSMessage]) {
+        var byID: [String: SMSMessage] = [:]
+        var byKey: [SMSCarrierDelivery.Key: [SMSCarrierDelivery]] = [:]
+        for message in messages where !message.isOutgoing && message.deliveryID?.isEmpty == false {
+            guard let item = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.id,
+                sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
+            else { continue }
+            byID[message.id] = message
+            byKey[item.key, default: []].append(item)
+        }
+        for items in byKey.values {
+            for notice in items where notice.isPreview {
+                if let original = notice.counterpart(in: items) {
+                    originals[notice.deliveryID] = byID[original.deliveryID]
+                }
+            }
+        }
+    }
+
+    func visible(_ records: [SMSMessage]) -> [SMSMessage] {
+        records.compactMap { originals[$0.id] == nil ? $0.withoutSMSPadding : nil }
+    }
+
+    func relatedIDs(_ ids: Set<String>) -> Set<String> {
+        var result = ids
+        for (noticeID, original) in originals where ids.contains(noticeID) || ids.contains(original.id) {
+            result.insert(noticeID)
+            result.insert(original.id)
+        }
+        return result
     }
 }
 
@@ -534,7 +589,12 @@ enum SMSHistoryPolicy {
             message.scopedIdentity("\(message.sender)\u{0}\(Int64(message.timestamp.timeIntervalSince1970.rounded(.down)))\u{0}\(message.content)\u{0}\(message.direction?.rawValue ?? "incoming")")
         }
         func preservingSIMLine(_ incoming: SMSMessage, _ existing: SMSMessage?) -> SMSMessage {
+            // A corrected native row can be replayed under the notification's
+            // ID. A late copy of the old push must not undo its reply address.
+            if let existing, !existing.isOutgoing, !incoming.isOutgoing,
+               SMSCarrierDelivery.isPreview(incoming.sender, of: existing.sender) { return existing }
             var merged = incoming
+            if (merged.receivedAtMS ?? 0) <= 0 { merged.receivedAtMS = existing?.receivedAtMS }
             let incomingLine = incoming.simSlot?.trimmingCharacters(in: .whitespacesAndNewlines)
             if incomingLine?.isEmpty != false,
                let existingLine = existing?.simSlot?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1587,29 +1647,42 @@ enum SMSSIMPreference {
 /// Display metadata only: never use the selected/default phone to identify a
 /// historical call. Slot IDs in the call protocol are zero-based slot indexes.
 struct RecentCallSIMPresentation: Equatable {
-    let slotTitle: String
+    private let recordedSlotTitle: String?
+    private let sourceDeviceName: String?
     let phoneNumber: String?
-    let deviceName: String
     private(set) var availableLines: [String] = []
+
+    var slotTitle: String { recordedSlotTitle ?? "SIM 未记录" }
+    var deviceName: String { sourceDeviceName ?? "来源设备未记录" }
 
     var title: String {
         if !availableLines.isEmpty { return "通话未记录卡槽 · 当前可用：" + availableLines.joined(separator: "；") }
         return "\(slotTitle) · \(phoneNumber ?? "号码未提供")"
     }
 
+    /// Keep current alternatives in the detail view. A compact row must never
+    /// imply that a currently available SIM was used for an unknown past call.
+    func listLines(hideUnknownSIM: Bool, region: String?) -> (sim: String?, origin: String?) {
+        let sim = hideUnknownSIM ? recordedSlotTitle.map { slot in
+            phoneNumber.map { "\(slot) · \($0)" } ?? slot
+        } : title
+        let device = hideUnknownSIM ? sourceDeviceName : deviceName
+        let origin = [device, region].compactMap { $0 }.joined(separator: " · ")
+        return (sim, origin.isEmpty ? nil : origin)
+    }
+
     init(call: CallRecord, deviceID: String?, deviceName: String?,
          slots: [AndroidSIMSlot]?, cachedSignals: [SIMSignalSummary]? = nil) {
         let slot = call.physicalSIMSlotIndex
-        let title = slot.map { "SIM \($0 + 1)" } ?? "SIM 未记录"
-        slotTitle = title
+        recordedSlotTitle = slot.map { "SIM \($0 + 1)" }
         guard let source = call.sourceAgentID, !source.isEmpty, deviceID == source else {
             phoneNumber = nil
-            self.deviceName = "来源设备未记录"
+            sourceDeviceName = nil
             return
         }
         let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.deviceName = name.isEmpty ? "设备 · \(source.suffix(8))" : name
-        guard let slot else {
+        sourceDeviceName = name.isEmpty ? "设备 · \(source.suffix(8))" : name
+        guard let slot, let title = recordedSlotTitle else {
             // Current lines are useful for an old record, but must not be
             // presented as evidence of which SIM received that historical call.
             availableLines = (slots ?? []).map { "\($0.displaySlotTitle) · \($0.displayNumber ?? "号码未提供")" }

@@ -6,11 +6,13 @@ import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * Stores paired VoWLAN clients. The old implementation had one global
@@ -30,12 +32,14 @@ public final class VoWLANPairingStore {
 
     public static final class Record {
         private final String id;
+        private final String clientHash;
         private final byte[] secret;
         private final long createdAtMillis;
         private final long lastSeenMillis;
 
-        private Record(String id, byte[] secret, long createdAtMillis, long lastSeenMillis) {
+        private Record(String id, String clientHash, byte[] secret, long createdAtMillis, long lastSeenMillis) {
             this.id = id;
+            this.clientHash = clientHash;
             this.secret = secret;
             this.createdAtMillis = createdAtMillis;
             this.lastSeenMillis = lastSeenMillis;
@@ -47,15 +51,40 @@ public final class VoWLANPairingStore {
         public byte[] secretCopy() { return secret.clone(); }
     }
 
-    /** Adds or refreshes one paired client; never replaces other clients. */
-    public static synchronized void saveEncoded(Context context, String encoded) {
+    /** Only the authenticated local claim may supply this installation ID. Never forward it. */
+    static String takeClientHash(JSONObject registration) {
+        Object value = registration.remove("pairing_client_id");
+        if (!(value instanceof String text) || text.length() != 36) return "";
+        try {
+            UUID id = UUID.fromString(text);
+            if (id.version() != 4 || id.variant() != 2 || !id.toString().equalsIgnoreCase(text)) return "";
+            return fingerprint(id.toString().getBytes(StandardCharsets.US_ASCII));
+        } catch (IllegalArgumentException malformed) {
+            return "";
+        }
+    }
+
+    public static void saveEncoded(Context context, String encoded) {
+        saveEncoded(context, encoded, "");
+    }
+
+    /** Rotate just this installation. Legacy clients lack an ID and remain independent. */
+    static synchronized void saveEncoded(Context context, String encoded, String clientHash) {
         byte[] decoded = decode(encoded);
         try {
             List<Record> values = records(context);
             String id = fingerprint(decoded);
             long now = System.currentTimeMillis();
-            values.removeIf(record -> record.id.equals(id));
-            values.add(new Record(id, decoded.clone(), now, now));
+            String owner = clientHash;
+            if (owner.isEmpty()) {
+                for (Record record : values) {
+                    if (record.id.equals(id)) owner = record.clientHash;
+                }
+            }
+            values.removeIf(record -> record.id.equals(id)
+                    || (!clientHash.isEmpty() && clientHash.equals(record.clientHash)));
+            // Keep the new record first even when multiple claims share the same clock tick.
+            values.add(0, new Record(id, owner, decoded.clone(), now, now));
             values.sort(Comparator.comparingLong(Record::lastSeenMillis).reversed());
             if (values.size() > MAX_RECORDS) {
                 values = new ArrayList<>(values.subList(0, MAX_RECORDS));
@@ -76,7 +105,7 @@ public final class VoWLANPairingStore {
                 String id = fingerprint(legacy);
                 if (values.stream().noneMatch(record -> record.id.equals(id))) {
                     long now = System.currentTimeMillis();
-                    values.add(new Record(id, legacy.clone(), now, now));
+                    values.add(new Record(id, "", legacy.clone(), now, now));
                     values.sort(Comparator.comparingLong(Record::lastSeenMillis).reversed());
                 }
             }
@@ -153,7 +182,7 @@ public final class VoWLANPairingStore {
                     Arrays.fill(secret, (byte) 0);
                     continue;
                 }
-                values.add(new Record(id, secret,
+                values.add(new Record(id, item.optString("client_hash", ""), secret,
                         item.optLong("created_at", 0), item.optLong("last_seen", 0)));
             }
         } catch (Exception ignored) {
@@ -168,6 +197,7 @@ public final class VoWLANPairingStore {
             try {
                 array.put(new JSONObject()
                         .put("id", record.id)
+                        .put("client_hash", record.clientHash.isEmpty() ? null : record.clientHash)
                         .put("secret", Base64.encodeToString(record.secret,
                                 Base64.NO_WRAP | Base64.URL_SAFE | Base64.NO_PADDING))
                         .put("created_at", record.createdAtMillis)

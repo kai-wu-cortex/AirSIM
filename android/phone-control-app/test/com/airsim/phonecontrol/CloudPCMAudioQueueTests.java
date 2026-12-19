@@ -34,9 +34,16 @@ public final class CloudPCMAudioQueueTests {
         check(sample(send.poll(600)) == 1000, "queue owns its captured PCM");
         send.offer(new byte[319], 700);
         check(send.size() == 0, "reject partial PCM frames");
-        check(CloudPCMAudioQueue.nextTickNanos(0, 1_000_000) == 20_000_000, "regular 20 ms cadence");
-        check(CloudPCMAudioQueue.nextTickNanos(0, 500_000_000) == 520_000_000,
+        check(CloudPCMAudioQueue.nextTickNanos(0, 0, 1_000_000) == 20_000_000, "regular 20 ms cadence");
+        check(CloudPCMAudioQueue.nextTickNanos(0, 0, 500_000_000) == 520_000_000,
                 "blocked socket must not cause catch-up bursts");
+        check(CloudPCMAudioQueue.nextTickNanos(0, 19_000_000, 21_000_000) >= 37_000_000,
+                "a late wakeup cannot cause two adjacent sends");
+        long tick = 0;
+        for (int i = 0; i < 100; i++) {
+            tick = CloudPCMAudioQueue.nextTickNanos(tick, tick, tick + 21_000_000L);
+        }
+        check(tick == 2_100_000_000L, "slow writes must not incur a second frame of delay");
         bufferPreferences();
         System.out.println("CloudPCMAudioQueueTests passed");
     }

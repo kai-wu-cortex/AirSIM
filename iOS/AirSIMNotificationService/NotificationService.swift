@@ -61,11 +61,33 @@ final class NotificationService: UNNotificationServiceExtension {
             finish(content)
             return
         }
+        // An alert accepted earlier can reach an offline iPhone long after receipt.
+        // Preserve its payload for history, without ringing for a backlog.
+        if !SMSAlertFreshness.shouldAlert(userInfo: content.userInfo) {
+            content.sound = nil
+            content.interruptionLevel = .passive
+        }
+        let carrier = SMSCarrierDelivery(info: content.userInfo, outcome: outcome)
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
-            let stale = delivered.filter {
+            var stale = delivered.filter {
                 SMSNotificationIdentity.matches(content.userInfo, other: $0.request.content.userInfo,
                     identifier: $0.request.identifier)
             }.map { $0.request.identifier }
+            if let carrier, let prior = Self.carrierCopy(of: carrier, in: delivered) {
+                stale.append(prior.identifier)
+                if carrier.isPreview {
+                    // The host might never have saved the original. Keep its
+                    // entire verified payload (including the E2E delivery ID)
+                    // so tapping the replacement still opens the numeric thread.
+                    content.userInfo = prior.content.userInfo
+                    content.title = prior.content.title
+                    content.subtitle = prior.content.subtitle
+                    content.body = SMSCarrierDelivery.unpadded(prior.content.body)
+                    content.threadIdentifier = prior.content.threadIdentifier
+                }
+                // Do not pair this notification again with another real SMS.
+                content.userInfo["airsim_carrier_pair"] = true
+            }
             if !stale.isEmpty {
                 // A delayed APNs replaces the local fallback (or an APNs retry)
                 // without a second sound/banner, even while the host is suspended.
@@ -75,5 +97,28 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             self.finish(content)
         }
+    }
+
+    /// The app can be suspended. Resolve a second transport from validated
+    /// push payloads only, never from the displayed title or a guessed number.
+    private static func carrierCopy(of current: SMSCarrierDelivery,
+                                    in delivered: [UNNotification]) -> UNNotificationRequest? {
+        var candidates: [(SMSCarrierDelivery, UNNotificationRequest)] = []
+        let cutoff = Date().addingTimeInterval(-90)
+        for previous in delivered where previous.date >= cutoff {
+            let request = previous.request
+            let info = request.content.userInfo
+            guard request.trigger is UNPushNotificationTrigger,
+                  info["event"] as? String == "incoming_sms",
+                  info["agent_id"] as? String == current.key.agent,
+                  info["delivery_id"] as? String != current.deliveryID,
+                  info["airsim_carrier_pair"] as? Bool != true else { continue }
+            let outcome = E2ESMSPush.open(info, store: KeychainE2EKeyStore.shared)
+            if let item = SMSCarrierDelivery(info: info, outcome: outcome) {
+                candidates.append((item, request))
+            }
+        }
+        guard let match = current.counterpart(in: candidates.map({ $0.0 })) else { return nil }
+        return candidates.first { $0.0.deliveryID == match.deliveryID }?.1
     }
 }

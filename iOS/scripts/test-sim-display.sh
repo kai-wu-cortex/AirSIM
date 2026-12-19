@@ -15,6 +15,7 @@ s=s[s.index('struct AndroidSIMSlot:'):s.index('\nstruct ',s.index('struct Androi
 w=(root/'Shared/AirSIMWidgetSnapshot.swift').read_text()
 shared=(root/'Shared/AirSIMLiveActivityShared.swift').read_text()
 activity=shared[shared.index('struct AirSIMCallActivityAttributes:'):shared.index('enum LiveActivityAgentPaging')].replace(': ActivityAttributes {','{',1)
+activity+=shared[shared.index('enum LiveActivitySIMNumberPreference {'):shared.index('enum LiveActivitySIMSignalPreference {')]
 (out/'Snapshot.swift').write_text(w[:w.index('struct AirSIMWidgetStore')]+activity)
 (out/'main.swift').write_text(r'''
 import Foundation
@@ -25,7 +26,9 @@ var cloud = try JSONDecoder().decode(CloudAndroidAgent.self, from: Data(cloudJSO
 let moduleRows = cloud.signalSummaries(at: now)!
 precondition(moduleRows.first?.signal?.level == 4 && moduleRows.first?.title == "蜂窝")
 precondition(moduleRows.first?.phoneNumber == "13800000001")
-precondition(cloud.signalSummaries(at: now.addingTimeInterval(300))?.first?.signal == nil)
+let staleTime = now.addingTimeInterval(300)
+let oldReading = cloud.signalSummaries(at: staleTime)?.first?.signal
+precondition(oldReading?.lastKnownLevel(at: staleTime) == 4 && oldReading?.freshLevel(at: staleTime) == nil)
 precondition(cloud.signalSummaries(at: now.addingTimeInterval(-61))?.first?.signal == nil)
 cloud.signalObservedAtMS = nil
 precondition(cloud.signalSummaries(at: now) == nil, "legacy un-timestamped samples must not be made fresh")
@@ -70,14 +73,20 @@ let noSignal = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"i
 precondition(AndroidSIMSlot.signalSummaries(noSignal).map(\.phoneNumber) == rows.map(\.phoneNumber))
 let many = try JSONDecoder().decode([AndroidSIMSlot].self, from: JSONSerialization.data(withJSONObject:(0..<8).map { ["id":"card-\($0)","label":"SIM","slot_index":$0,"number":"1380000000\($0)"] }))
 precondition(AndroidSIMSlot.signalSummaries(many).count == 8, "show all reported SIMs, not only the first four")
-precondition(AndroidSIMSlot.signalSummaries([blank])[0].title == "卡槽未知")
+precondition(AndroidSIMSlot.signalSummaries([blank])[0].title == "SIM 未知")
+precondition(AndroidSIMSlot.signalSummaries([blank])[0].slotBadge == nil)
+let labeled = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"id":"ax","label":"SIM 2","slot_index":-1},{"id":"bx","label":"SIM 0","slot_index":-1}]"#.utf8))
+precondition(AndroidSIMSlot.signalSummaries(labeled).map(\.slotBadge) == ["2",nil])
 let agent = AirSIMCallActivityAttributes.ContentState.AgentSummary(id:"device",name:"Phone",phoneNumber:nil,agentKind:nil,vowlanOnline:true,bluetoothOnline:false,cloudOnline:false,isCurrent:true,simSignals:rows)
 let state = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"Phone",phase:.standby,startedAt:now,agents:[agent],agentSIMSignals:rows)
 let stale = state.liveActivityDisplayState(isStale: true, at: now.addingTimeInterval(300))
 precondition(stale.agents?.first?.simSignals?.map(\.phoneNumber) == rows.map(\.phoneNumber))
 precondition(stale.agentSIMSignals?.map(\.phoneNumber) == rows.map(\.phoneNumber))
-precondition(stale.agentSIMSignals?.allSatisfy { $0.signal == nil } == true)
-precondition(stale.agents?.first?.simSignals?.allSatisfy { $0.signal == nil } == true)
+// Expiry dims the last valid sample. Neither the current card nor its page is fresh.
+for retained in [stale.agentSIMSignals, stale.agents?.first?.simSignals] {
+    precondition(retained?.map { $0.signal?.lastKnownLevel(at: staleTime) } == [4, 1])
+    precondition(retained?.allSatisfy { $0.signal?.freshLevel(at: staleTime) == nil } == true)
+}
 let renewed = SIMSignalSummary(id: 1, title: "SIM 2",
     signal: .init(level: 0, observedAtMS: now.addingTimeInterval(100).timeIntervalSince1970 * 1000),
     phoneNumber: "13900000002")
@@ -89,7 +98,9 @@ mixed.agentSIMSignals = [rows[0], renewed]
 precondition(mixed.simSignalExpirationDate == now.addingTimeInterval(300), "include the current SIM when it is off-page")
 let expired = mixed.liveActivityDisplayState(isStale: true, at: now.addingTimeInterval(300))
 precondition(expired.phase == .standby && expired.agents?.first?.vowlanOnline == true)
-precondition(expired.agentSIMSignals?[0].signal == nil && expired.agentSIMSignals?[1].signal?.level == 0)
+precondition(expired.agentSIMSignals?[0].signal?.lastKnownLevel(at: staleTime) == 4)
+precondition(expired.agentSIMSignals?[0].signal?.freshLevel(at: staleTime) == nil)
+precondition(expired.agentSIMSignals?[1].signal?.freshLevel(at: staleTime) == 0)
 precondition(expired.agents?.first?.simSignals?.first?.signal?.level == 0)
 let hidden = mixed.hidingPhoneNumbers()
 let hiddenPayload = String(decoding: try JSONEncoder().encode(hidden), as: UTF8.self)
@@ -101,7 +112,8 @@ let radio = AirSIMCallActivityAttributes.ContentState(callID:"", number:"", disp
     phase:.standby, startedAt:now, transport:.vowlan, signalDBM:-80, signalObservedAt:now)
 precondition(radio.simSignalExpirationDate == now.addingTimeInterval(60))
 precondition(radio.freshSignalDBM(at:now.addingTimeInterval(59)) == -80)
-precondition(radio.liveActivityDisplayState(isStale:false,at:now.addingTimeInterval(60)).signalDBM == nil)
+let agedRadio = radio.liveActivityDisplayState(isStale:false,at:now.addingTimeInterval(60))
+precondition(agedRadio.signalDBM == -80 && agedRadio.freshSignalDBM(at:now.addingTimeInterval(60)) == nil)
 precondition(radio.liveActivityDisplayState(isStale:true,at:now.addingTimeInterval(60)).phase == .standby)
 precondition(radio.freshSignalDBM(at:now.addingTimeInterval(-1)) == nil)
 precondition(radio.hidingPhoneNumbers().signalObservedAt == now)
@@ -135,11 +147,16 @@ for numbers in [false, true] {
     }
 }
 precondition(visibility.agentSIMSignals == rows, "presentation must not erase source telemetry")
+let masked = visibility.applyingSIMVisibility(showNumbers:true, showSignals:true, privacyMode:true)
+precondition(masked.agentPhoneNumber == "•••• 0001")
+precondition(masked.agentSIMSignals?.map(\.phoneNumber) == ["•••• 0001", "•••• 0002"])
+precondition(masked.agents?.first?.simSignals?.map(\.phoneNumber) == masked.agentSIMSignals?.map(\.phoneNumber))
 let data = String(decoding: try JSONEncoder().encode(rows), as: UTF8.self)
 precondition(!data.contains("sub_id") && !data.contains("subscription"))
 print("SIM display checks passed: dual-SIM identity/number/signal, snapshot roundtrip, old snapshots, empty roster, per-card expiry, off-page signal, independent number/signal visibility (4 combinations), legacy modem expiry and zero/unknown")
 ''')
 
 PY
-xcrun swiftc "$OUT/Cloud.swift" "$OUT/Slot.swift" "$OUT/Snapshot.swift" "$OUT/main.swift" -o "$OUT/checks"
+xcrun swiftc "$OUT/Cloud.swift" "$OUT/Slot.swift" "$OUT/Snapshot.swift" "$OUT/main.swift" \
+  "$ROOT/AirSIM/E2ESMS.swift" "$ROOT/AirSIM/E2EKeyStore.swift" "$ROOT/AirSIM/E2ESMSPush.swift" -o "$OUT/checks"
 "$OUT/checks"

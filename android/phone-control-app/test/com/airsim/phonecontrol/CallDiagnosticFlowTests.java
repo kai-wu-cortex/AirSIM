@@ -13,7 +13,102 @@ public final class CallDiagnosticFlowTests {
             new PCMRelayTelemetry.Sample(generation,true,up,forwarded));
     }
     static CallDiagnosticFlow.Node node(CallDiagnosticFlow f,int n,long now){return f.snapshots(now).get(0).nodes().get(n-1);}
+    static void cloudSample(CallDiagnosticFlow flow,String id,long now,long written) {
+        var relay = PCMRelayTelemetry.sample(id);
+        var report = probe(Math.max(0,now-12000), now*16, written, relay.downBytes(), relay.generation()).report();
+        flow.sample(id, new CallDiagnosticFlow.Probe(true,true,true,"云端",report,relay), now);
+    }
+    static void testCloudUplink() throws Exception {
+        var log = new ArrayList<String>();
+        var flow = new CallDiagnosticFlow(log::add);
+        var packets = new AtomicLong(2);
+        var invalid = new AtomicLong();
+        var switching = new AtomicLong(2);
+        var accepted = new AtomicLong();
+        var down = new AtomicLong();
+        String id = "cloud-call-test";
+        flow.state(id,"outgoing","dialing",0);
+        var early = PCMRelayTelemetry.begin(id, new AtomicLong(), down, "云端");
+        PCMRelayTelemetry.observeCloud(early,packets,invalid,switching,true);
+        PCMRelayTelemetry.ready(early);
+        cloudSample(flow,id,5000,0);
+        flow.state(id,"outgoing","active",6000);
+        cloudSample(flow,id,6000,0);
+        cloudSample(flow,id,11000,0);
+        check(node(flow,7,11000).state() == CallDiagnosticFlow.State.WAITING,"no uplink required from receive-only media");
+        PCMRelayTelemetry.end(early);
+        var session = PCMRelayTelemetry.begin(id,accepted,down,"云端");
+        PCMRelayTelemetry.observeCloud(session,packets,invalid,switching,false);
+        cloudSample(flow,id,11500,0);
+        PCMRelayTelemetry.ready(session);
+        cloudSample(flow,id,12000,0);
+        down.set(64000);
+        cloudSample(flow,id,15999,0);
+        check(node(flow,7,15999).state()!=CallDiagnosticFlow.State.ERROR,"grace starts on duplex readiness");
+        cloudSample(flow,id,16000,0);
+        check(node(flow,7,16000).state()==CallDiagnosticFlow.State.ERROR && node(flow,7,16000).evidence().contains("未收到二进制包"),
+              "pre-duplex drops do not mask later absence of WebSocket data");
+        check(node(flow,8,16000).state()==CallDiagnosticFlow.State.WARNING && node(flow,8,16000).evidence().contains("N7"),
+              "missing input is not proof of a bad phone route");
+        switching.incrementAndGet();packets.incrementAndGet();
+        cloudSample(flow,id,16500,0);
+        check(node(flow,7,16500).evidence().contains("切换时丢弃"),"identify dropped transition frames");
+        invalid.incrementAndGet();packets.incrementAndGet();
+        cloudSample(flow,id,17000,0);
+        check(node(flow,7,17000).evidence().contains("无效包") && node(flow,7,17000).evidence().contains("收包 4"),
+              "distinguish invalid frames from zero socket ingress");
+        check(log.stream().filter(l -> l.contains("node=N7 state=ERROR")).count()==1,"no error churn on each sample");
+        accepted.set(16000);packets.addAndGet(50);
+        cloudSample(flow,id,18000,0);
+        check(node(flow,7,18000).state()==CallDiagnosticFlow.State.OK && node(flow,7,18000).previousIssue().contains("无效包"),
+              "recovered frames immediately clear live stall and preserve evidence");
+        accepted.addAndGet(64000);packets.addAndGet(200);
+        cloudSample(flow,id,22000,0);
+        check(node(flow,7,22000).state()==CallDiagnosticFlow.State.OK && node(flow,8,22000).state()==CallDiagnosticFlow.State.ERROR
+              && node(flow,8,22000).evidence().contains("写入持续未增加"),"valid inbound data with stalled write faults N8 only");
+        accepted.addAndGet(16000);
+        cloudSample(flow,id,23000,16000);
+        check(node(flow,8,23000).state()==CallDiagnosticFlow.State.OK && !node(flow,8,23000).previousIssue().isEmpty(),
+              "write recovery retains previous issue");
+        cloudSample(flow,id,27000,16000);
+        check(node(flow,7,27000).state()==CallDiagnosticFlow.State.ERROR && node(flow,8,27000).state()==CallDiagnosticFlow.State.WARNING,
+              "past nonzero byte totals cannot hide a later stall");
+        accepted.addAndGet(16000);
+        cloudSample(flow,id,28000,32000);
+        flow.state(id,"outgoing","held",28500);
+        cloudSample(flow,id,36000,32000);
+        flow.state(id,"outgoing","active",37000);
+        cloudSample(flow,id,37000,32000);
+        check(node(flow,7,37000).state()==CallDiagnosticFlow.State.OK && node(flow,8,37000).state()==CallDiagnosticFlow.State.OK,
+              "hold resets both uplink clocks");
+        PCMRelayTelemetry.end(session);
+        var replacement = PCMRelayTelemetry.begin(id,new AtomicLong(),new AtomicLong(),"云端");
+        PCMRelayTelemetry.observeCloud(replacement,new AtomicLong(),new AtomicLong(),new AtomicLong(),false);
+        PCMRelayTelemetry.ready(replacement);
+        cloudSample(flow,id,43000,0);
+        check(node(flow,7,43000).state()==CallDiagnosticFlow.State.RUNNING,"socket replacement has its own grace period");
+        flow.sample(id,new CallDiagnosticFlow.Probe(true,true,true,"云端","",PCMRelayTelemetry.sample(id)),47000);
+        check(node(flow,7,47000).state()==CallDiagnosticFlow.State.ERROR && node(flow,8,47000).evidence().contains("N7"),
+              "delayed bridge sample cannot mask a verified remote receive stall");
+        flow.state(id,"outgoing","ended",48000);
+        var restored = new CallDiagnosticFlow(ignored->{});
+        restored.restore(flow.history(48000));
+        check(node(restored,7,49000).state()==CallDiagnosticFlow.State.ERROR && restored.export(49000).contains("收包 0"),
+              "terminal history keeps the fault and counters");
+        check(!restored.export(49000).contains(id),"cloud diagnostics omit private call identifiers");
+        PCMRelayTelemetry.end(replacement);
+        for (String transport : List.of("VoBLE","VoWLAN")) {
+            var local = new CallDiagnosticFlow(ignored->{});
+            local.state(id,"outgoing","active",0);
+            for (int ms : new int[]{500,6000}) {
+                local.sample(id,new CallDiagnosticFlow.Probe(true,true,true,transport,"",
+                        new PCMRelayTelemetry.Sample(1,true,0,1000,"ready",transport)),ms);
+            }
+            check(node(local,7,6000).state()!=CallDiagnosticFlow.State.ERROR,"cloud threshold isolated from "+transport);
+        }
+    }
     public static void main(String[] args)throws Exception {
+        testCloudUplink();
         var cache=new PairingAuthorizationCache();var loads=new AtomicInteger();
         var pool=Executors.newFixedThreadPool(4);
         try {
@@ -45,16 +140,18 @@ public final class CallDiagnosticFlowTests {
                 fallback.report()+" pcm_handsfree=active pcm_profile=call_redirect pcm_cap_tx=missing",fallback.relay()),2200);
         check(node(f,4,2200).evidence().contains("重定向") && node(f,8,2200).state()==CallDiagnosticFlow.State.OK,
                 "system redirect incorrectly blocked by missing legacy Tx");
+        String mixed = fallback.report()+" pcm_handsfree=active pcm_profile=redirect_rx_standard_tx";
         f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
-                fallback.report()+" pcm_handsfree=active pcm_profile=call_redirect_bound",fallback.relay()),2250);
-        check(node(f,4,2250).evidence().contains("双向重定向"),"bound route hidden");
+                mixed+" pcm_cap_tx=missing",fallback.relay()),2250);
+        check(node(f,4,2250).evidence().contains("兼容上行") && node(f,8,2250).state()==CallDiagnosticFlow.State.ERROR,
+                "mixed profile alone must not waive the Tx requirement");
         f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
-                fallback.report()+" pcm_handsfree=active pcm_profile=redirect_rx_standard_tx",fallback.relay()),2300);
-        check(node(f,4,2300).evidence().contains("兼容上行"),"mixed route hidden");
+                mixed+" pcm_cap_tx=missing pcm_route_observed=telephony",fallback.relay()),2300);
+        check(node(f,8,2300).state()==CallDiagnosticFlow.State.OK,"live mixed route supersedes startup capability query");
         f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
                 fallback.report()+" pcm_handsfree=tx_route pcm_profile=standard",fallback.relay()),2350);
-        check(node(f,4,2350).state()==CallDiagnosticFlow.State.WARNING &&
-                node(f,4,2350).evidence().contains("回退"),"fallback misrepresented as redirect");
+        check(node(f,4,2350).state()==CallDiagnosticFlow.State.WARNING && node(f,4,2350).evidence().contains("无法绑定电话发送端口")
+                && node(f,4,2350).evidence().contains("回退"),"mixed Tx rejection hidden");
         f.sample("private-call-id",probe(10000,160000,32000,32000,1),11000);
         check(node(f,5,11000).state()==CallDiagnosticFlow.State.OK,"carrier capture has realtime throughput");
         check(node(f,6,11000).state()==CallDiagnosticFlow.State.WARNING,"relay bottleneck is a separate node");
@@ -185,7 +282,7 @@ public final class CallDiagnosticFlowTests {
             concealed.sample("cloud",new CallDiagnosticFlow.Probe(true,true,true,"云端",original.report(),
                 new PCMRelayTelemetry.Sample(1,true,0,time*16,"ready","云端")),time);
         }
-        check(node(concealed,7,10000).state()==CallDiagnosticFlow.State.WARNING,"concealed bridge playback cannot certify receiving remote audio");
+        check(node(concealed,7,10000).state()==CallDiagnosticFlow.State.ERROR,"concealed bridge playback cannot certify receiving remote audio");
         var older=PCMRelayTelemetry.begin("switch",new AtomicLong(),new AtomicLong(),"VoBLE");
         var newer=PCMRelayTelemetry.begin("switch",new AtomicLong(),new AtomicLong(),"云端");
         PCMRelayTelemetry.bind("switch",older);PCMRelayTelemetry.end(older);

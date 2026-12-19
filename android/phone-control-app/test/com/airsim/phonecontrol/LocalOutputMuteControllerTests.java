@@ -73,6 +73,10 @@ public final class LocalOutputMuteControllerTests {
         var off = LocalOutputMuteController.Isolation.OFF;
         var output = LocalOutputMuteController.Isolation.OUTPUT;
         var full = LocalOutputMuteController.Isolation.FULL;
+        for (var mode : LocalOutputMuteController.Isolation.values()) {
+            check(!mode.permitsMixed(false), "no mixed route without virtual handsfree");
+            check(mode.permitsMixed(true) == (mode == full), "only full isolation allows mixed");
+        }
         for (String value : new String[]{null, "", "isolate", "quiet", "output_only", "isolate_local", "unknown"})
             check(LocalOutputMuteController.Isolation.fromPreference(value) == off, "never auto-enable isolation");
         for (var mode : LocalOutputMuteController.Isolation.values()) {
