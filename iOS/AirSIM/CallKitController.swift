@@ -194,6 +194,9 @@ final class CallKitController: NSObject {
     weak var handler: (any CallKitActionHandling)?
 
     private var currentUUID: UUID?
+    // An action can arrive after CXAnswerCallAction is fulfilled but before
+    // automatic route selection has finished. Keep it scoped to that call.
+    private var mutedSystemUUID: UUID?
     private var currentBackendID: String?
     private var currentAgentID: String?
     private var currentState: String?
@@ -290,6 +293,20 @@ final class CallKitController: NSObject {
 
     /// 只公开不可变身份，生命周期状态由 CallLifecycleStore 统一管理。
     var currentSystemCallUUID: UUID? { currentUUID }
+
+    func ownsCloudCall(_ call: IncomingVoIPCall) -> Bool {
+        guard let uuid = currentUUID else { return false }
+        if let pushed = currentIncomingPush,
+           CloudAnswerProgressCoordinator.sameAttempt(pushed, call) { return true }
+        // Outgoing calls use a local CXStartCallAction UUID until the Agent responds.
+        guard let session = historySession, session.uuid == uuid else { return false }
+        return session.cloudUUID == call.uuid && session.cloudCallID == call.callID
+            && session.cloudGeneration == call.generation && session.agentID == call.agentID
+    }
+
+    func isMutedForCloudCall(_ call: IncomingVoIPCall) -> Bool {
+        mutedSystemUUID != nil && mutedSystemUUID == currentUUID && ownsCloudCall(call)
+    }
 
     /// Diagnostic evidence only: an allocated UUID is not a successful report.
     var incomingSystemReportState: String {
@@ -917,6 +934,7 @@ final class CallKitController: NSObject {
             finishIncomingReport(CallKitBridgeError.staleSystemCall)
         }
         historySession = nil
+        mutedSystemUUID = nil
         currentUUID = nil
         currentBackendID = nil
         currentAgentID = nil
@@ -1147,6 +1165,7 @@ extension CallKitController: CXProviderDelegate {
                 return
             }
             guard self.currentUUID == action.callUUID else { action.fail(); return }
+            self.mutedSystemUUID = action.isMuted ? action.callUUID : nil
             await handler.callKitSetMuted(action.isMuted, uuid: action.callUUID)
             action.fulfill()
         }

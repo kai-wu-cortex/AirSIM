@@ -1013,7 +1013,7 @@ final class RemoteDirectTests: XCTestCase {
             })
         XCTAssertEqual(result.route, .init(agentID: "fixture-agent", host: "phone.example.com",
             controlPort: 8443, pcmPort: 17593, tls: true))
-        XCTAssertTrue(try XCTUnwrap(result.route.endpoint).usesTLS)
+        XCTAssertTrue(try XCTUnwrap(result.route?.endpoint).usesTLS)
         let corrupt = ManualPairingPeerProbe(corruptRoute: true, endpoint: address.endpoint)
         do {
             _ = try await SamsungPairingClient.pairManually(address: address, code: "123456",
@@ -1022,6 +1022,94 @@ final class RemoteDirectTests: XCTestCase {
                 })
             XCTFail("External port mapping must not bypass Android route proof")
         } catch { XCTAssertEqual(error as? SamsungPairingClientError, .directGatewayUnavailable) }
+    }
+
+    func testConfirmedAutomaticPairingSurvivesOfflineAndReplacesOnlyItsOwnCredential() async throws {
+        let id = "xiaomi-" + UUID().uuidString
+        defer {
+            PairedAndroidDeviceStore.forget(id)
+            PairedAndroidDeviceStore.allowPairing(id)
+            VoWLANPairingRecordStore.remove(agentID: id)
+        }
+        let peer = ManualPairingPeerProbe(acknowledge: id)
+        let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
+        let result = try await SamsungPairingClient.pairDevice(service: await peer.service(), code: "123456",
+            registration: registration, transport: {
+                try await peer.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
+            })
+        XCTAssertTrue(result.registrationConfirmed)
+        XCTAssertNil(result.route)
+        let directory = LocalDeviceDirectory(credentials: RemoteTestCredentials(agentID: id, credential: credential),
+            healthTransport: { _ in XCTFail("No gateway was advertised"); throw URLError(.notConnectedToInternet) })
+        let model = AppModel(localDirectory: directory,
+            callKitController: CallKitController(observesSystemCallbacks: false))
+        PairedAndroidDeviceStore.forget(id)
+        try await model.completeLocalPairing(result, registration: registration)
+        let phone = try XCTUnwrap(model.pairedDeviceHistory.first { $0.id == id })
+        XCTAssertEqual(phone.deviceName, "Xiaomi M2004J19C")
+        XCTAssertFalse(phone.vowlanOnline)
+        XCTAssertFalse(phone.cloudOnline)
+        XCTAssertNil(directory.api(for: id))
+        XCTAssertFalse(directory.hasPendingPairing(agentID: id))
+        let first = try XCTUnwrap(VoWLANPairingRecordStore.records().first { $0.agentID == id })
+        XCTAssertTrue(first.endpoints.isEmpty)
+        try await model.completeLocalPairing(agentID: id, registration: .local(vowlanSecret: credential.encodedSecret),
+                                             registrationConfirmed: true)
+        let records = VoWLANPairingRecordStore.records().filter { $0.agentID == id }
+        XCTAssertEqual(records.count, 1)
+        XCTAssertNotEqual(records.first?.id, first.id)
+        let reopened = AppModel(localDirectory: directory,
+            callKitController: CallKitController(observesSystemCallbacks: false))
+        XCTAssertEqual(reopened.pairedDeviceHistory.filter { $0.id == id }.map(\.deviceName), ["Xiaomi M2004J19C"])
+    }
+
+    func testSignedManualPairingWithoutGatewaySharesEncryptedClientIdentityWithDiscovery() async throws {
+        let registration = AgentPushRegistration.local(vowlanSecret: Data(0..<32).base64EncodedString())
+        let peer = ManualPairingPeerProbe(acknowledge: "fixture-agent")
+        let address = try SamsungManualPairingAddress(host: "100.64.1.2", port: "38000")
+        let result = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+            registration: registration, transport: {
+                try await peer.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
+            })
+        XCTAssertTrue(result.registrationConfirmed)
+        XCTAssertNil(result.route)
+        let badRoute = ManualPairingPeerProbe(corruptRoute: true, acknowledge: "fixture-agent")
+        let verified = try await SamsungPairingClient.pairManually(address: address, code: "123456",
+            registration: registration, transport: {
+                try await badRoute.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
+            })
+        XCTAssertTrue(verified.registrationConfirmed)
+        XCTAssertNil(verified.route)
+        let manualID = try await peer.clientID()
+        XCTAssertNotNil(UUID(uuidString: manualID))
+        let other = ManualPairingPeerProbe(acknowledge: "fixture-agent")
+        _ = try await SamsungPairingClient.pairDevice(service: await other.service(), code: "123456",
+            registration: registration, transport: {
+                try await other.exchange(endpoint: $0, body: $1, method: $2, path: $3, timeout: $4)
+            })
+        let automaticID = try await other.clientID()
+        XCTAssertEqual(automaticID, manualID)
+    }
+
+    func testInvalidRegistrationProofRejectedAndLegacyOfflineClaimStaysPending() async throws {
+        let id = "legacy-" + UUID().uuidString
+        let registration = AgentPushRegistration.local(vowlanSecret: credential.encodedSecret)
+        do {
+            _ = try await SamsungPairingClient.pairDevice(service: await ManualPairingPeerProbe().service(),
+                code: "123456", registration: registration, transport: { _, _, _, _, _ in
+                    try JSONSerialization.data(withJSONObject: ["configured": true, "agent_id": id, "registration_proof": "bad"])
+                })
+            XCTFail("An invalid acknowledgement must not be treated as a legacy claim")
+        } catch {
+            XCTAssertEqual(error as? SamsungPairingClientError, .rejected)
+        }
+        let directory = LocalDeviceDirectory(credentials: RemoteTestCredentials(agentID: id, credential: credential))
+        let model = AppModel(localDirectory: directory,
+            callKitController: CallKitController(observesSystemCallbacks: false))
+        try await model.completeLocalPairing(agentID: id, registration: registration)
+        XCTAssertTrue(directory.hasPendingPairing(agentID: id))
+        XCTAssertFalse(model.pairedDeviceHistory.contains { $0.id == id })
+        XCTAssertFalse(VoWLANPairingRecordStore.records().contains { $0.agentID == id })
     }
 
     func testPublicPairingKeepsRetryDeviceWithoutAdmittingUnverifiedGateway() async throws {
@@ -1795,7 +1883,7 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         let listener = try NWListener(using: .tcp)
         listener.service = NWListener.Service(name: "AirSIM-Test-\(session.prefix(8))", type: "_airsim-pair._tcp",
-            txtRecord: NWTXTRecord(["v": "1", "session": session, "key": encodedKey,
+            txtRecord: NWTXTRecord(["v": "1", "session": session, "key": encodedKey, "pcid": "1",
                 "expires": String(Int(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))]))
         listener.newConnectionHandler = { $0.cancel() }
         let browser = SamsungPairingBrowser()
@@ -1810,6 +1898,7 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
             observation.cancel()
             let service = try XCTUnwrap(browser.services.first { $0.sessionID == session })
             XCTAssertEqual(service.serverPublicKey, key)
+            XCTAssertTrue(service.supportsPairingClientID)
             browser.stop()
             XCTAssertTrue(browser.services.isEmpty)
         }
@@ -2411,6 +2500,59 @@ final class WatchAgentRoutingTests: XCTestCase {
     }
 }
 
+final class VoWLANReprobeDisplayTests: XCTestCase {
+    @MainActor
+    func testRepeatedLossAfterRediscoveryCanAlwaysRearm() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        var checks = 0
+        for cycle in 1...3 {
+            timer.schedule { XCTFail("A rediscovered endpoint must not be probed by the old timer") }
+            let cancelled = try XCTUnwrap(timer.pending)
+            timer.cancel()
+            XCTAssertNil(timer.pending)
+            timer.schedule(after: .zero) { checks += 1 }
+            let replacement = try XCTUnwrap(timer.pending)
+            timer.schedule(after: .zero) { XCTFail("Duplicate empty snapshot") }
+            XCTAssertEqual(timer.pending, replacement)
+            await cancelled.value
+            await replacement.value
+            XCTAssertEqual(checks, cycle)
+            XCTAssertNil(timer.pending)
+        }
+    }
+
+    @MainActor
+    func testFinishedProbeDoesNotClearNewDisappearance() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        timer.schedule(after: .zero) {
+            XCTAssertNil(timer.pending)
+            timer.schedule { XCTFail("Pending check should be cancelled by browser stop") }
+        }
+        let first = try XCTUnwrap(timer.pending)
+        await first.value
+        let second = try XCTUnwrap(timer.pending)
+        timer.cancel()
+        await second.value
+        XCTAssertTrue(second.isCancelled)
+        XCTAssertNil(timer.pending)
+    }
+
+    func testRediscoveryPreservesVerifiedStateAfterFreshnessWindow() throws {
+        let endpoint = try VoWLANEndpoint(host: "192.168.78.1", controlPort: 8581, pcmPort: 8582)
+        let other = try VoWLANEndpoint(host: "192.168.78.2", controlPort: 8581, pcmPort: 8582)
+        let stale = VoWLANAvailability.verified(endpoint, at: Date().addingTimeInterval(-11))
+        XCTAssertFalse(stale.isReady())
+        XCTAssertTrue(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: other, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: false))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .discovered(endpoint, at: Date()), for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .unavailable("failed probe"), for: endpoint, identityResolved: true))
+        XCTAssertFalse(stale.isReady(), "Refreshing the display must not extend proof freshness")
+    }
+}
+
 final class VoWLANNetworkRecoveryTests: XCTestCase {
     func testSameStatusNewGatewayNeedsRecoveryButDuplicateDoesNot() {
         var path = VoWLANNetworkPathGate()
@@ -2725,14 +2867,26 @@ private actor ManualPairingPeerProbe {
     /// Standalone advertises `capabilities.e2e_sms: 1` in /pair/v1/info.
     let advertiseE2E: Bool
     let badCapability: Bool
+    let acknowledge: String?
     /// The decrypted registration JSON of the last claim.
     private(set) var lastRegistration: Data?
     init(corruptRoute: Bool = false, endpoint: NWEndpoint = .hostPort(host: "100.64.1.2", port: 38000),
-         advertiseE2E: Bool = false, badCapability: Bool = false) {
+         advertiseE2E: Bool = false, badCapability: Bool = false, acknowledge: String? = nil) {
+        self.acknowledge = acknowledge
         self.corruptRoute = corruptRoute
         self.expectedEndpoint = endpoint
         self.advertiseE2E = advertiseE2E
         self.badCapability = badCapability
+    }
+    func service() -> SamsungPairingService {
+        SamsungPairingService(endpoint: expectedEndpoint, sessionID: "fixture-session",
+            serverPublicKey: key.publicKey.rawRepresentation, expiresAt: Date().addingTimeInterval(120),
+            supportsPairingClientID: acknowledge != nil)
+    }
+    func clientID() throws -> String {
+        let data = try XCTUnwrap(lastRegistration)
+        let registration = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(registration["pairing_client_id"] as? String)
     }
     func exchange(endpoint: NWEndpoint, body: Data, method: String, path: String, timeout: TimeInterval) throws -> Data {
         guard endpoint == expectedEndpoint else { throw URLError(.badURL) }
@@ -2740,13 +2894,14 @@ private actor ManualPairingPeerProbe {
             var info: [String: Any] = ["product": "airsim-pair", "version": 1,
                 "session_id": "fixture-session", "server_public_key": key.publicKey.rawRepresentation.base64EncodedString(),
                 "expires_at": Date().addingTimeInterval(120).timeIntervalSince1970 * 1000]
+            if acknowledge != nil { info["capabilities"] = ["pairing_client_id": 1] }
             if advertiseE2E { info["capabilities"] = ["e2e_sms": 1] }
             if badCapability { info["capabilities"] = ["e2e_sms": "1", "x": [1]] }
             return try JSONSerialization.data(withJSONObject: info)
         }
         guard method == "POST", path == "/pair/v1/claim",
               let claim = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              claim["want_direct_route"] as? Bool == true,
+              claim["want_direct_route"] as? Bool == true || acknowledge != nil,
               claim["session_id"] as? String == "fixture-session",
               let clientKeyText = claim["client_public_key"] as? String,
               let sealedText = claim["sealed_registration"] as? String else { throw URLError(.badServerResponse) }
@@ -2766,6 +2921,21 @@ private actor ManualPairingPeerProbe {
         XCTAssertNil(registration["relay_url"])
         let encodedSecret = try XCTUnwrap(registration["vowlan_secret"] as? String)
         XCTAssertEqual(decode(encodedSecret), secret)
+        XCTAssertNil(claim["pairing_client_id"])
+        if let acknowledge {
+            let digest = SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
+            let text = "AIRSIM-PAIR-ACK1\nfixture-session\n\(clientKeyText)\n\(acknowledge)\n\(digest)"
+            let hmac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: secret))
+            var result: [String: Any] = ["configured": true, "agent_id": acknowledge,
+                "device_name": "Xiaomi M2004J19C", "registration_proof": E2ESMS.base64URL(Data(hmac))]
+            if corruptRoute {
+                result["control_port"] = 39001
+                result["pcm_port"] = 39002
+                result["route_proof"] = "bad"
+            }
+            return try JSONSerialization.data(withJSONObject: result)
+        }
+        XCTAssertNil(registration["pairing_client_id"])
         let canonical = "AIRSIM-DIRECT1\nfixture-session\n\(clientKeyText)\nfixture-agent\n39001\n39002"
         let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(canonical.utf8), using: SymmetricKey(data: secret)))
             .base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
@@ -3022,6 +3192,10 @@ final class AirSIMTests: XCTestCase {
         }
         XCTAssertThrowsError(try SamsungPairingHTTPResponse.decode(Data("HTTP/1.1 404 Error\r\nContent-Length: 0\r\n\r\n".utf8), metadata: true)) { error in
             XCTAssertEqual(error as? SamsungPairingClientError, .manualUnsupported)
+        }
+        let busy = Data("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".utf8)
+        XCTAssertThrowsError(try SamsungPairingHTTPResponse.decode(busy, metadata: false)) {
+            XCTAssertEqual($0 as? SamsungPairingClientError, .callInProgress)
         }
         for invalid in ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}", "HTTP/1.1 500 200 Error\r\nContent-Length: 2\r\n\r\n{}"] {
             XCTAssertThrowsError(try SamsungPairingHTTPResponse.decode(Data(invalid.utf8), metadata: false))
@@ -7305,6 +7479,366 @@ final class VoWLANLANFirstIntegrationTests: XCTestCase {
         XCTAssertEqual(VoWLANRouteCandidates.alternateManualRoute([other, vpn], agentID: "peer", failed: lan), vpn)
         XCTAssertNil(VoWLANRouteCandidates.alternateManualRoute([other, vpn], agentID: "peer", failed: lan,
             attempted: [try XCTUnwrap(vpn.endpoint)]))
+    }
+
+    private var dualNetworkTXT: [String: String] {
+        ["v": "1", "agent_id": "peer", "device_name": "Redmi",
+         "host": "192.168.204.5", "control_port": "7592", "pcm_port": "7593",
+         "lan_host": "192.168.31.64", "lan_control_port": "40500", "lan_pcm_port": "40501",
+         "alt_host": "100.64.1.2", "alt_control_port": "7592", "alt_pcm_port": "7593"]
+    }
+
+    func testHotspotAndWiFiSelectCurrentSubnetWithOneIdentityAndIndependentPorts() throws {
+        let candidates = VoWLANRouteCandidates.advertisedAgents { dualNetworkTXT[$0] }
+        let hotspot = try endpoint("192.168.204.5")
+        let wifi = try VoWLANEndpoint(host: "192.168.31.64", controlPort: 40500, pcmPort: 40501)
+        XCTAssertEqual(candidates.map(\.endpoint), [hotspot, wifi])
+        for selected in [wifi, hotspot] {
+            let devices = VoWLANRouteCandidates.merge(discovered: candidates, manual: [vpn],
+                live: [], preferred: nil, canProbeLAN: { $0 == selected })
+            XCTAssertEqual(devices.map(\.id), ["peer"])
+            XCTAssertEqual(devices.first?.endpoint, selected)
+            XCTAssertEqual(devices.first?.alternateEndpoint, vpn.endpoint)
+            XCTAssertEqual(devices.first?.deviceName, "Redmi")
+            XCTAssertNil(devices.first?.phoneNumber)
+            let pinned = VoWLANRouteCandidates.merge(discovered: candidates, manual: [vpn],
+                live: devices, preferred: selected, canProbeLAN: { $0 != selected })
+            XCTAssertEqual(pinned, devices)
+        }
+    }
+
+    func testDualNetworkFailureRespectsVisitedRoutesExclusionsAndOtherDevices() throws {
+        let advertised = VoWLANRouteCandidates.advertisedAgents { dualNetworkTXT[$0] }
+        let other = try endpoint("192.168.31.129")
+        let hotspot = try endpoint("192.168.204.5")
+        let wifi = try VoWLANEndpoint(host: "192.168.31.64", controlPort: 40500, pcmPort: 40501)
+        let tailnet = try XCTUnwrap(vpn.endpoint)
+        func fallback(_ excluded: Set<VoWLANEndpoint>, _ id: String? = "peer") -> VoWLANDiscoveredAgent? {
+            VoWLANRouteCandidates.fallback(agentID: id, advertised: [agent(other, id: "other")] + advertised,
+                manual: [], permits: { !excluded.contains($0) }, canProbeLAN: { $0 == wifi || $0 == other })
+        }
+        XCTAssertEqual(fallback([hotspot])?.endpoint, wifi)
+        XCTAssertEqual(fallback([wifi])?.endpoint, tailnet)
+        XCTAssertEqual(fallback([wifi, tailnet])?.endpoint, hotspot)
+        XCTAssertNil(fallback([hotspot, wifi, tailnet]))
+        XCTAssertNil(fallback([], nil))
+        XCTAssertNil(fallback([], "missing"))
+    }
+
+    func testMalformedOrLegacySecondaryLANDoesNotBreakPrimaryOrOverlay() throws {
+        let primary = try endpoint("192.168.204.5")
+        for field in ["lan_host", "lan_control_port", "lan_pcm_port", "agent_id"] {
+            var txt = dualNetworkTXT
+            txt.removeValue(forKey: field)
+            let candidates = VoWLANRouteCandidates.advertisedAgents { txt[$0] }
+            XCTAssertEqual(candidates.map(\.endpoint), [primary])
+            XCTAssertEqual(candidates.first?.alternateEndpoint, vpn.endpoint)
+        }
+        for invalid in ["127.0.0.1", "8.8.8.8", "100.64.1.3", "192.168.204.5"] {
+            var txt = dualNetworkTXT
+            txt["lan_host"] = invalid
+            XCTAssertEqual(VoWLANRouteCandidates.advertisedAgents { txt[$0] }.map(\.endpoint), [primary])
+        }
+    }
+
+    func testSharedHotspotAddressRequiresBindingOrVerifiedIdentity() throws {
+        let hotspot = try endpoint("192.168.43.1")
+        let routes = saved([pairing([hotspot], id: "A"), pairing([hotspot], id: "B")])
+        let merged = VoWLANRouteCandidates.merge(discovered: [], manual: routes,
+            live: [], preferred: nil, canProbeLAN: { _ in true })
+        let ids = Set(merged.filter { $0.endpoint == hotspot }.map(\.id))
+        XCTAssertEqual(ids, ["A", "B"])
+        func owner(_ bound: String?, _ verified: String? = nil) -> String? {
+            VoWLANRouteCandidates.ownerID(candidates: ids, bound: bound, verified: verified)
+        }
+        XCTAssertEqual(owner("B"), "B")
+        XCTAssertEqual(owner(nil, "A"), "A")
+        XCTAssertEqual(owner("B", "B"), "B")
+        XCTAssertNil(owner("A", "B"))
+        XCTAssertNil(owner("missing"))
+        XCTAssertNil(owner(nil, "missing"))
+        XCTAssertNil(owner(nil))
+        XCTAssertEqual(VoWLANRouteCandidates.ownerID(candidates: ["A"], bound: nil, verified: nil), "A")
+        XCTAssertNil(VoWLANRouteCandidates.ownerID(candidates: [], bound: "A", verified: nil))
+    }
+
+    #if os(iOS)
+    @MainActor
+    func testManualPairingSavesWithoutStartingDiscoveryInCloudOrBluetooth() async throws {
+        let id = "manual-saved-" + UUID().uuidString
+        let route = VoWLANManualRoute(agentID: id, host: "192.168.43.1", controlPort: 7592, pcmPort: 7593)
+        let controller = VoWLANController()
+        let previousMode = UserDefaults.standard.string(forKey: ConnectionModePreference.key)
+        let previousBinding = AndroidAgentBindingPreference.selected()
+        defer {
+            controller.stopBrowsing()
+            VoWLANManualRouteStore.remove(agentID: id)
+            AndroidAgentBindingPreference.set(previousBinding)
+            UserDefaults.standard.set(previousMode, forKey: ConnectionModePreference.key)
+        }
+        for mode in [AirSIMConnectionMode.cloud, .bluetooth] {
+            UserDefaults.standard.set(mode.rawValue, forKey: ConnectionModePreference.key)
+            try await controller.installManualRoute(route)
+            XCTAssertEqual(VoWLANManualRouteStore.selected(), route)
+            XCTAssertTrue(controller.discoveredAgents.isEmpty)
+            XCTAssertNil(controller.availability.endpoint)
+        }
+    }
+    #endif
+}
+
+final class CloudMediaBindingTests: XCTestCase {
+    private func answer() -> CloudCallControlEnvelope {
+        CloudCallControlEnvelope(action: "answer", callID: "test", callUUID: UUID().uuidString,
+                                 generation: 1, commandID: UUID().uuidString, traceID: "test",
+                                 audioBufferVersion: 1, audioBufferMode: "stable", audioBufferMilliseconds: 240)
+    }
+
+    @MainActor
+    func testActiveBeforePingStillBindsNewSocketExactlyOnce() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertEqual(binding.takeAnswer(for: .retry), command)
+        binding.acknowledged = true
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testAgentReconnectReplaysOriginalCommandWithoutReopeningAbandonedCall() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.abandoned = true
+        binding.beginSocket()
+        XCTAssertNil(binding.takeAnswer(for: .agentReady))
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testMutedDuringCallKitRouteSelectionIsHonoredOnFirstSocket() async {
+        let binding = CloudCallMediaBinding(answer: answer(), initiallyMuted: true)
+        binding.beginSocket()
+        XCTAssertTrue(binding.isMuted)
+        binding.isMuted = false
+        binding.beginSocket()
+        XCTAssertFalse(binding.isMuted)
+    }
+
+    @MainActor
+    func testLocalRecordingSurvivesCloudSocketChangeButDoesNotFollowAnotherCall() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CallRecordingStore(directory: directory)
+        let call = CloudCallMediaBinding(answer: answer())
+        let other = CloudCallMediaBinding(answer: answer())
+        let saved = expectation(description: "Final WAV published")
+        let id = try store.start(tap: call.recordingTap, number: nil) { result in
+            if case .failure(let error) = result { XCTFail("Recording failed: \(error)") }
+            saved.fulfill()
+        }
+        let frame = Data(repeating: 0x10, count: 320)
+        let start = ProcessInfo.processInfo.systemUptime
+        call.recordingTap.append(frame, side: .downlink, at: start)
+        call.beginSocket()
+        other.recordingTap.append(frame, side: .downlink, at: start + 1)
+        call.recordingTap.append(frame, side: .uplink, at: start + 0.04)
+        call.recordingTap.finish()
+        await fulfillment(of: [saved], timeout: 5)
+
+        let item = try XCTUnwrap(store.recordings.first)
+        XCTAssertEqual(item.id, id)
+        let player = try AVAudioPlayer(contentsOf: item.url)
+        XCTAssertEqual(player.duration, 0.04, accuracy: 0.01)
+        XCTAssertEqual(player.duration, item.duration, accuracy: 0.001)
+        XCTAssertEqual(CallRecordingStore(directory: directory).recordings.map(\.id), [id])
+        let failures = await store.delete(ids: [item.id])
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.url.path))
+    }
+
+    @MainActor
+    func testMutedCallStaysSilentAcrossReconnectButNextCallSendsAudio() async {
+        let first = CloudCallMediaBinding(answer: answer())
+        first.isMuted = true
+        first.beginSocket()
+        let samples = Array(repeating: Float(0.25), count: 960)
+        var encoder = CloudPCMResampler()
+        let silent = encoder.encode(samples: samples, sampleRate: 48_000, muted: first.isMuted)
+        XCTAssertEqual(silent, Data(repeating: 0, count: 320))
+        let next = CloudCallMediaBinding(answer: answer())
+        encoder = CloudPCMResampler()
+        let frame = encoder.encode(samples: samples, sampleRate: 48_000, muted: next.isMuted)
+        XCTAssertEqual(frame.count, 320)
+        XCTAssertTrue(frame.contains { $0 != 0 })
+        XCTAssertTrue(first.isMuted)
+    }
+
+    func testSilentFramesAreDifferentFromMissingFrames() {
+        var window = CloudUplinkWindow()
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        window.record(peak: 32768)
+        window.record(peak: 8)
+        XCTAssertEqual(window.nonzeroFrames, 2)
+        XCTAssertEqual(window.peak, 32768)
+    }
+}
+
+final class CloudDuplexRecoveryTests: XCTestCase {
+    func testOutgoingRingbackCannotSatisfyActiveAudio() {
+        typealias Startup = CloudCallAudioStartupPolicy
+        XCTAssertEqual(Startup.target(outgoing: true, state: .connecting, earlyReady: false), .stopped)
+        let early = Startup.target(outgoing: true, state: .connecting, earlyReady: true)
+        XCTAssertEqual(early, .receiveOnly)
+        XCTAssertEqual(CloudAudioGraphMode.running(engine: true, receiveOnly: true, capture: false, sender: false), early)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: true), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: false), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .ended, earlyReady: true), .stopped)
+        XCTAssertEqual(Startup.target(outgoing: false, state: .connecting, earlyReady: false), .duplex)
+        XCTAssertFalse(Startup.shouldStart(answered: true, mediaPrepared: true, lifecycleState: .active,
+            isOutgoing: true, managedByCallKit: true, callKitAudioSessionActive: false))
+    }
+
+    func testDuplexRequiresEngineCaptureAndSender() {
+        for engine in [false, true] {
+            for capture in [false, true] {
+                for sender in [false, true] {
+                    let actual = CloudAudioGraphMode.running(engine: engine, receiveOnly: false,
+                                                          capture: capture, sender: sender)
+                    XCTAssertEqual(actual, engine && capture && sender ? .duplex : .stopped)
+                }
+            }
+        }
+    }
+
+    func testLongRingbackDoesNotConsumeDuplexGraceOrResetRebuildBudget() {
+        let dial = Date(timeIntervalSince1970: 0)
+        let active = dial.addingTimeInterval(12.55)
+        var health = CloudMediaHealthTracker(startedAt: dial, maximumRebuilds: 1)
+        health.recordDownlink(bytes: 320, peak: 800, at: dial.addingTimeInterval(12), jitterBufferFrames: 1)
+        health.beginDuplexWindow(at: active)
+        XCTAssertNil(health.snapshot.lastDownlinkAt)
+        XCTAssertEqual(health.snapshot.downlinkFrames, 1)
+        health.recordDownlink(bytes: 320, peak: 500, at: active.addingTimeInterval(1), jitterBufferFrames: 3)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(1.9)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(2.1)), .rebuild(.uplinkStalled))
+        XCTAssertTrue(health.beginRebuild(for: .uplinkStalled, at: active.addingTimeInterval(2.1)))
+        health.beginDuplexWindow(at: active.addingTimeInterval(9))
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(9.2)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(12)), .failed(.downlinkStalled))
+        XCTAssertEqual(health.snapshot.rebuildCount, 1)
+    }
+
+    func testMutedPacketsCountAsProgressButCaptureAloneDoesNotProveSend() {
+        var window = CloudUplinkWindow()
+        window.captured()
+        XCTAssertEqual(window.capturedFrames, 1)
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        let start = Date(timeIntervalSince1970: 0)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        for index in 1...30 {
+            let now = start.addingTimeInterval(Double(index))
+            health.recordUplink(bytes: 320, peak: 0, at: now)
+            health.recordDownlink(bytes: 320, peak: 0, at: now, jitterBufferFrames: 3)
+            XCTAssertEqual(health.evaluate(at: now), .none)
+        }
+    }
+
+    func testStallRequiresCurrentActiveAttemptAndNoAction() throws {
+        let uuid = UUID().uuidString
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: uuid,
+                                             generation: 8, commandID: "same", traceID: "test")
+        func accepts(_ id: String = "a", _ callUUID: String? = nil, generation: Int? = 8,
+                     state: CallLifecycleState = .active, action: String? = nil,
+                     status: String = "uplink_stalled") throws -> Bool {
+            var payload: [String: Any] = ["status": status, "call_id": id, "call_uuid": callUUID ?? uuid.lowercased()]
+            if let generation { payload["generation"] = generation }
+            if let action { payload["action"] = action }
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            let control = try XCTUnwrap(CloudPCMControlMessage.decode(text))
+            return control.reportsUplinkStall(for: answer, state: state)
+        }
+        XCTAssertTrue(try accepts())
+        XCTAssertFalse(try accepts("other"))
+        XCTAssertFalse(try accepts("a", UUID().uuidString))
+        XCTAssertFalse(try accepts(generation: nil))
+        XCTAssertFalse(try accepts(generation: 7))
+        XCTAssertFalse(try accepts(state: .connecting))
+        XCTAssertFalse(try accepts(state: .ended))
+        XCTAssertFalse(try accepts(action: "answer"))
+        XCTAssertFalse(try accepts(status: "active"))
+    }
+
+    @MainActor
+    func testRemoteLossReusesAnswerWithoutRedialAndCannotLoopAcrossSockets() async {
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: UUID().uuidString,
+                                             generation: 1, commandID: "same", traceID: "test")
+        let binding = CloudCallMediaBinding(answer: answer, initiallyMuted: true)
+        func next(_ now: TimeInterval) -> CloudUplinkRecovery.Action {
+            binding.uplinkRecovery.next(at: now, remote: true, sentRecently: true, graph: .duplex)
+        }
+        binding.uplinkRecovery.startedDuplex(at: 10)
+        XCTAssertEqual(next(10.5), .ignore)
+        XCTAssertEqual(next(15), .rebind)
+        XCTAssertEqual(binding.takeAnswer(for: .uplinkRebind), answer)
+        XCTAssertEqual(next(16), .ignore)
+        XCTAssertEqual(next(20), .reconnect)
+        binding.beginSocket()
+        binding.uplinkRecovery.startedDuplex(at: 21)
+        XCTAssertTrue(binding.isMuted)
+        XCTAssertEqual(next(25), .reconnect)
+        XCTAssertTrue(binding.uplinkRecovery.exhausted)
+        XCTAssertEqual(next(55), .ignore)
+        binding.abandoned = true
+        XCTAssertNil(binding.takeAnswer(for: .uplinkRebind))
+        XCTAssertFalse(CloudCallMediaBinding(answer: answer).uplinkRecovery.exhausted)
+    }
+
+    func testNoLocalFramesRestartsCaptureBeforeReplacingSocket() {
+        var recovery = CloudUplinkRecovery()
+        XCTAssertEqual(recovery.next(at: 2, remote: false, sentRecently: false, graph: .duplex), .restartAudio)
+        XCTAssertEqual(recovery.next(at: 4, remote: false, sentRecently: false, graph: .duplex), .ignore)
+        XCTAssertEqual(recovery.next(at: 6.1, remote: false, sentRecently: false, graph: .duplex), .reconnect)
+        XCTAssertEqual(recovery.next(at: 24, remote: true, sentRecently: false, graph: .receiveOnly), .restartAudio)
+    }
+
+    func testAlternatingTimerJitterDoesNotSkipEverySecondPacketOrBurst() {
+        var queue = CloudPCMUplinkSendQueue()
+        for i in 0..<100 {
+            let tick = Double(i) * 0.020 + (i.isMultiple(of: 2) ? 0 : 0.002)
+            queue.enqueue(Data(repeating: UInt8(i), count: 320), at: tick)
+            XCTAssertEqual(queue.next(at: tick)?.first, UInt8(i))
+            queue.complete()
+        }
+        XCTAssertEqual(queue.droppedPackets, 0)
+        queue.enqueue(Data(repeating: 1, count: 320), at: 2)
+        queue.enqueue(Data(repeating: 2, count: 320), at: 2)
+        XCTAssertEqual(queue.next(at: 2.07)?.first, 1)
+        XCTAssertNil(queue.next(at: 2.12))
+        queue.complete()
+        XCTAssertEqual(queue.next(at: 2.12)?.first, 2)
+        queue.complete()
+        queue.enqueue(Data(repeating: 3, count: 320), at: 2.12)
+        XCTAssertNil(queue.next(at: 2.121))
+        XCTAssertNil(queue.next(at: 2.5))
     }
 }
 

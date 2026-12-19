@@ -20,7 +20,8 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
     private final DiscoveryMulticastLease multicast = new DiscoveryMulticastLease();
 
     synchronized void sync(android.content.Context context, int port, PairingSession session, boolean e2e) {
-        if (closed || System.currentTimeMillis() >= session.expiresAtMillis()) return;
+        if (closed) return;
+        if (System.currentTimeMillis() >= session.expiresAtMillis()) { close(); return; }
         List<String> hosts = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
@@ -46,6 +47,7 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
         }
         retries.keySet().retainAll(hosts);
         for (String host : hosts) {
+            if (System.currentTimeMillis() >= session.expiresAtMillis()) { close(); return; }
             if (publishers.containsKey(host)) continue;
             long now = android.os.SystemClock.elapsedRealtime();
             if (now < retries.getOrDefault(host, 0L)) continue;
@@ -73,7 +75,7 @@ final class PairingDiscoveryPublisher implements AutoCloseable {
     }
 
     private static void closeOne(JmDNS value) {
-        if (value != null) try { value.close(); } catch (IOException ignored) {}
+        if (value != null) try { value.close(); } catch (IOException | RuntimeException ignored) {}
     }
 
     @Override public synchronized void close() {

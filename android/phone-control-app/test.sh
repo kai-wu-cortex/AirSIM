@@ -249,8 +249,6 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANPortBinder.java \
 	"$ROOT"/src/com/airsim/phonecontrol/PrivateNetworkPolicy.java \
 	"$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkPolicy.java \
-  "$ROOT"/src/com/airsim/phonecontrol/VoWLANListenerPlan.java \
-  "$ROOT"/test/com/airsim/phonecontrol/VoWLANListenerPlanTests.java \
     "$ROOT"/src/com/airsim/phonecontrol/DirectGatewayRoutes.java \
     "$ROOT"/src/com/airsim/phonecontrol/DirectCallOwnership.java \
     "$ROOT"/test/com/airsim/phonecontrol/RemoteCallHangupGuard.java \
@@ -294,7 +292,6 @@ sh "$ROOT/test-voble-reconnect.sh"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.SIMSlotObserverTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PairingPeerPolicyTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PrivateNetworkPolicyTests
-"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANListenerPlanTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.HealthIdentityProofTests
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.PairingCryptoCompatibilityTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PCMHealthEvidenceTests
@@ -353,8 +350,14 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkRecoveryGate.java \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANAdvertisementEpoch.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoWLANGatewaySet.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoWLANListenerPlan.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VoWLANListenerPlanTests.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VoWLANGatewaySetTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoWLANNetworkRecoveryTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANNetworkRecoveryTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANGatewaySetTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANListenerPlanTests
 
 # Compile the actual executor against Android; replace only the telephony boundary at runtime.
 ANDROID_JAR="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}/platforms/android-35/android.jar"

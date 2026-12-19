@@ -65,7 +65,7 @@ enum E2ESMSPush {
         case .decrypted(let sms):
             let sender = displaySender(sms.sender)
             return Notification(title: sender, subtitle: simSlot(sms.simSlot).map { "接收于 \($0)" } ?? "SIM 未知",
-                                body: sms.content, threadIdentifier: thread(for: sender))
+                                body: SMSCarrierDelivery.unpadded(sms.content), threadIdentifier: thread(for: sender))
         case .undecryptable:
             return Notification(title: "AirSIM", body: "这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。",
                                 threadIdentifier: nil)
@@ -76,6 +76,13 @@ enum E2ESMSPush {
         case .notSMS, .plaintext, .locked(encrypted: false):
             return nil
         }
+    }
+
+    /// Agent timestamps may include fractional seconds.
+    static func parseTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
     }
 
     /// The Relay's sender rule for plaintext pushes.
@@ -110,6 +117,27 @@ enum E2ESMSPush {
     }
 }
 
+/// Backfilled messages still belong in history. Only recent receipts should
+/// interrupt the user, even when a relay or local transport reconnects later.
+enum SMSAlertFreshness {
+    static func receiptDate(timestamp: Date, receivedAtMS: Int64?) -> Date {
+        // A new delivery can have a much older carrier send time.
+        guard let receivedAtMS, receivedAtMS > 0 else { return timestamp }
+        return Date(timeIntervalSince1970: Double(receivedAtMS) / 1_000)
+    }
+
+    static func shouldAlert(timestamp: Date, receivedAtMS: Int64?, now: Date = Date()) -> Bool {
+        now.timeIntervalSince(receiptDate(timestamp: timestamp, receivedAtMS: receivedAtMS)) <= 15 * 60
+    }
+
+    static func shouldAlert(userInfo: [AnyHashable: Any], now: Date = Date()) -> Bool {
+        let receivedAtMS = (userInfo["received_at_ms"] as? NSNumber)?.int64Value
+        // Leave older pushes without any timing evidence on their existing path.
+        let timestamp = (userInfo["timestamp"] as? String).flatMap(E2ESMSPush.parseTimestamp) ?? now
+        return shouldAlert(timestamp: timestamp, receivedAtMS: receivedAtMS, now: now)
+    }
+}
+
 /// Shared by the app and Notification Service Extension. Do not deduplicate by
 /// sender/body: two real messages can contain identical text or verification codes.
 enum SMSNotificationIdentity {
@@ -125,5 +153,88 @@ enum SMSNotificationIdentity {
               other["delivery_id"] as? String == delivery else { return false }
         let otherAgent = other["agent_id"] as? String ?? ""
         return agent == otherAgent || agent.isEmpty || otherAgent.isEmpty
+    }
+}
+
+/// A MIUI notification preview and the carrier SMS can have different wire
+/// IDs. Only compare a known carrier name with a verified numeric delivery.
+/// This evidence is transient. No SMS text is written to the alert ledger.
+struct SMSCarrierDelivery: Equatable, Sendable {
+    private static let carriers = [
+        "10000": "中国电信", "10001": "中国电信", "10086": "中国移动", "10010": "中国联通"
+    ]
+    struct Key: Hashable, Sendable {
+        let agent: String
+        let carrier: String
+        let bodyDigest: Data
+    }
+    let key: Key
+    let deliveryID: String
+    let timestamp: Date
+    let isPreview: Bool
+    private let slot: String?
+
+    static func isPreview(_ sender: String, of number: String) -> Bool {
+        carriers[number] == sender
+    }
+
+    static func unpadded(_ text: String) -> String {
+        guard text.last == "\0" else { return text }
+        var body = text[...]
+        while body.last == "\0" { body.removeLast() }
+        return String(body)
+    }
+
+    init?(agentID: String?, deliveryID: String?, sender: String, content: String,
+          timestamp: Date, simSlot: String?, truncated: Bool = false) {
+        guard !truncated, let agentID, !agentID.isEmpty, let deliveryID, !deliveryID.isEmpty else { return nil }
+        let carrier = Self.carriers[sender]
+        guard carrier != nil || Self.carriers.values.contains(sender) else { return nil }
+        isPreview = carrier == nil
+        var body = Self.unpadded(content).trimmingCharacters(in: .whitespacesAndNewlines)
+        if isPreview {
+            body = body.replacingOccurrences(of: #"^[\[［]\s*[1-9][0-9]{0,5}\s*[条條]\s*[\]］]\s*"#,
+                                             with: "", options: .regularExpression)
+        }
+        guard !body.isEmpty else { return nil }
+        key = Key(agent: agentID, carrier: carrier ?? sender, bodyDigest: Data(SHA256.hash(data: Data(body.utf8))))
+        self.deliveryID = deliveryID
+        self.timestamp = timestamp
+        slot = E2ESMSPush.simSlot(simSlot)
+    }
+
+    init?(info: [AnyHashable: Any], outcome: E2ESMSPush.Outcome) {
+        guard info["event"] as? String == "incoming_sms" else { return nil }
+        let sender: String, body: String, time: String, slot: String?, truncated: Bool
+        switch outcome {
+        case .decrypted(let sms):
+            (sender, body, time, slot, truncated) = (sms.sender, sms.content, sms.timestamp, sms.simSlot, sms.truncated)
+        case .plaintext:
+            guard let from = info["sender"] as? String, let content = info["content"] as? String,
+                  let date = info["timestamp"] as? String else { return nil }
+            (sender, body, time) = (from, content, date)
+            slot = info["sim_slot"] as? String
+            truncated = info["content_truncated"] as? Bool ?? false
+        default: return nil
+        }
+        guard Self.carriers[sender] != nil || Self.carriers.values.contains(sender) else { return nil }
+        guard let date = E2ESMSPush.parseTimestamp(time) else { return nil }
+        self.init(agentID: info["agent_id"] as? String, deliveryID: info["delivery_id"] as? String,
+                  sender: sender, content: body, timestamp: date, simSlot: slot, truncated: truncated)
+    }
+
+    private func matches(_ other: Self) -> Bool {
+        // Compare the original SMS times, not the order or delay of APNs.
+        key == other.key && deliveryID != other.deliveryID && isPreview != other.isPreview
+            && abs(timestamp.timeIntervalSince(other.timestamp)) <= 6
+            && (slot == nil || other.slot == nil || slot == other.slot)
+    }
+
+    /// Require a unique match in both directions, including dual-SIM bursts.
+    func counterpart(in candidates: [Self]) -> Self? {
+        let matches = candidates.lazy.filter { self.matches($0) }.prefix(2)
+        guard matches.count == 1, let pair = matches.first,
+              !candidates.contains(where: { $0.deliveryID != deliveryID && pair.matches($0) }) else { return nil }
+        return pair
     }
 }

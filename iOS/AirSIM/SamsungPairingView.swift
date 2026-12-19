@@ -11,6 +11,7 @@ struct SamsungPairingView: View {
     @State private var code = ""
     @State private var pairingServiceID: String?
     @State private var message = ""
+    @State private var resultAgentID: String?
     enum Method { case automatic, privateIP, publicDomain }
     @State private var method: Method = .automatic
     private var manual: Bool { method != .automatic }
@@ -27,6 +28,10 @@ struct SamsungPairingView: View {
         _port = State(initialValue: initialMethod == .publicDomain ? "9443" : "")
     }
 
+    private var callBusy: Bool {
+        model.callLifecycleSnapshot.state.representsCall || model.pendingOutgoingCall != nil
+    }
+
     var body: some View {
         Form {
             Section {
@@ -35,6 +40,7 @@ struct SamsungPairingView: View {
                     Label("仅本次配对不写入云端", systemImage: "wifi")
                 }
                 .disabled(pairingServiceID != nil || RelayEgressGate.shared.isBlocked)
+                .onChange(of: localPairingOnly) { _ in resultAgentID = nil; message = "" }
                 .accessibilityIdentifier("localPairingOnly")
                 Text(localPairingOnly
                      ? "本次配对只写入 VoWLAN 密钥，不写入 Relay/APNs。不会改变当前通话媒体模式。"
@@ -45,6 +51,7 @@ struct SamsungPairingView: View {
             }
 
             Section("连接步骤") {
+                if callBusy { Label("通话结束后可配对设备", systemImage: "phone") }
                 if usesTLS {
                     Label("NAS 或路由器已配置有效证书的 TLS 转发", systemImage: "lock.shield")
                     Label("临时启用配对入口，完成后关闭该入口", systemImage: "network")
@@ -91,7 +98,7 @@ struct SamsungPairingView: View {
                     Button("连接并加密配对", systemImage: "lock.shield") {
                         pairingTask = Task { await pairManually() }
                     }
-                    .disabled(code.count != 6 || host.isEmpty || port.isEmpty || pairingServiceID != nil)
+                    .disabled(callBusy || code.count != 6 || host.isEmpty || port.isEmpty || pairingServiceID != nil)
                     if pairingServiceID != nil { ProgressView("正在连接与认证…") }
                 } header: { Text(usesTLS ? "公网域名配对（试验性 · HTTPS）" : "手动地址配对") } footer: {
                     if usesTLS {
@@ -119,7 +126,7 @@ struct SamsungPairingView: View {
                             pairingTask = Task { await pair(service) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(code.count != 6 || pairingServiceID != nil)
+                        .disabled(callBusy || code.count != 6 || pairingServiceID != nil)
                     }
                     .padding(.vertical, 4)
                 }
@@ -133,7 +140,23 @@ struct SamsungPairingView: View {
               }
             }
 
-            if !message.isEmpty {
+            if let id = resultAgentID {
+                Section("配对结果") {
+                    let pending = model.localDevices.hasPendingPairing(agentID: id)
+                    let saved = !pending && model.pairedDeviceRecords.contains { $0.id == id }
+                    LabeledContent("设备配对", value: saved ? "已保存" : "等待身份验证")
+                    if localPairingOnly {
+                        LabeledContent("云端短信加密", value: "本次未更改")
+                    } else if pending {
+                        LabeledContent("云端短信加密", value: "等待身份验证")
+                    } else {
+                        DeviceSMSKeyStatus(agentID: id)
+                    }
+                    LabeledContent("通话网关", value: saved && model.localDevices.api(for: id) != nil
+                        ? "已验证在线" : "尚未验证连接")
+                    if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                }
+            } else if !message.isEmpty {
                 Section("结果") { Text(message) }
             }
         }
@@ -150,6 +173,7 @@ struct SamsungPairingView: View {
             host = ""
             port = value == .publicDomain ? "9443" : ""
             code = ""
+            resultAgentID = nil
             message = ""
         }
         .onChange(of: scenePhase) { phase in
@@ -177,99 +201,102 @@ struct SamsungPairingView: View {
 
     @MainActor
     private func pairManually() async {
-        pairingServiceID = "manual"
-        message = "正在连接安卓配对窗口…"
-        defer { pairingServiceID = nil }
         do {
             let address = try SamsungManualPairingAddress(host: host, port: port, usesTLS: usesTLS,
                 controlPort: controlPort, pcmPort: pcmPort)
-            message = try await VoIPPushController.shared.performAndroidPairing(localOnly: localPairingOnly) { registration, offerE2E in
-                let result = try await SamsungPairingClient.pairManually(address: address, code: code,
+            await performPairing(id: "manual", manual: true) { registration, offerE2E in
+                try await SamsungPairingClient.pairManually(address: address, code: code,
                     registration: registration, offerE2E: offerE2E)
-                try Task.checkCancellation()
-                let e2e = E2EPairingKeyChange.after(localOnly: localPairingOnly, sentKey: result.e2eKey,
-                                                    deviceID: registration.deviceID)
-                let hadKey = (try? KeychainE2EKeyStore.shared.record(agentID: result.route.agentID)) != nil
-                try await model.completeLocalPairing(agentID: result.route.agentID,
-                    registration: registration, endpoint: result.route.endpoint,
-                    clockOffset: result.clockOffset, e2e: e2e)
-                // completeLocalPairing has committed the key change on both paths.
-                let encryption = e2e?.resultSuffix(agentID: result.route.agentID, hadKey: hadKey) ?? ""
-                if address.usesTLS {
-                    do {
-                        try await model.configureRemoteDirect(agentID: result.route.agentID, route: result.route)
-                    } catch is CancellationError { throw CancellationError() }
-                    catch {
-                        return "安卓加密配对成功\(encryption)，但公网控制入口尚未通过设备身份验证，域名路由未保存。请检查控制端口转发，然后在‘自建域名直连’重试：\(error.localizedDescription)"
-                    }
-                    if !localPairingOnly { model.setCloudSignalingEnabled(true) }
-                    return "公网域名配对成功\(encryption)，控制入口与设备身份已验证。选择 VoWLAN 或自动模式并选中此设备后可使用；音频端口需在实际通话时验证。"
-                }
-                try await model.vowlan.installManualRoute(result.route)
-                if !localPairingOnly { model.setCloudSignalingEnabled(true) }
-                let paired = "配对成功" + encryption
-                // Tailscale/5G can need a moment before the control port is
-                // reachable after the pairing window closes.
-                for attempt in 0..<3 {
-                    if model.vowlan.availability.isOnlineForDisplay {
-                        return "\(paired)，直连网关已通过认证。选择 VoWLAN 或自动连接模式后可用于通话与短信。"
-                    }
-                    guard attempt < 2 else { break }
-                    try? await Task.sleep(for: .milliseconds(400))
-                    await model.vowlan.probeNow()
-                }
-                return "\(paired)，地址已保存，但直连网关暂不可达。请检查网络、Tailscale 访问规则与安卓 PCM 桥；不会回退写入 Relay。"
             }
-        } catch is CancellationError {
-            message = "已取消连接"
         } catch {
+            resultAgentID = nil
             message = error.localizedDescription
         }
     }
 
     @MainActor
     private func pair(_ service: SamsungPairingService) async {
-        pairingServiceID = service.id
-        message = localPairingOnly
-            ? "正在加密并写入 VoWLAN 本地密钥…"
-            : "正在加密并写入 Android Agent…"
-#if DEBUG
-        print("[AirSIM Pair] claim_started session=\(service.sessionID)")
-#endif
+        await performPairing(id: service.id, manual: false) { registration, offerE2E in
+            try await SamsungPairingClient.pairDevice(service: service, code: code,
+                registration: registration, offerE2E: offerE2E)
+        }
+    }
+
+    @MainActor
+    private func performPairing(id: String, manual: Bool,
+        operation: (AgentPushRegistration, Bool) async throws -> SamsungPairingClient.PairedDeviceResult
+    ) async {
+        guard !callBusy, pairingServiceID == nil else { return }
+        pairingServiceID = id
+        resultAgentID = nil
+        message = "正在验证安卓设备…"
         defer { pairingServiceID = nil }
         do {
             message = try await VoIPPushController.shared.performAndroidPairing(
                 localOnly: localPairingOnly
             ) { registration, offerE2E in
-                let paired = try await SamsungPairingClient.pairDevice(
-                        service: service,
-                        code: code,
-                        registration: registration,
-                        offerE2E: offerE2E
-                    )
-                let e2e = E2EPairingKeyChange.after(localOnly: localPairingOnly, sentKey: paired.e2eKey,
-                                                    deviceID: registration.deviceID)
-                let hadKey = (try? KeychainE2EKeyStore.shared.record(agentID: paired.agentID)) != nil
-                try await model.completeLocalPairing(agentID: paired.agentID, registration: registration, e2e: e2e)
-                if !localPairingOnly { model.setCloudSignalingEnabled(true) }
-                return model.localDevices.api(for: paired.agentID) == nil
-                    ? E2EPairingKeyChange.waitingMessage(keySent: paired.e2eKey != nil, keyCommitted: paired.smsKeyCommitted)
-                    : paired.message + (e2e?.resultSuffix(agentID: paired.agentID, hadKey: hadKey) ?? "")
+                let result = try await operation(registration, offerE2E)
+                try await model.completeLocalPairing(result, registration: registration)
+                let agentID = result.agentID
+                resultAgentID = agentID
+                if !registration.localMode { model.setCloudSignalingEnabled(true) }
+                guard let route = result.route else {
+                    if manual { return "设备已保存，通话地址尚未验证。请在网关就绪后再添加直连地址。" }
+                    if model.localDevices.hasPendingPairing(agentID: agentID) {
+                        return "旧版安卓需要先验证通话网关。请保持两台设备在同一网络。"
+                    }
+                    return ""
+                }
+                do {
+                    if route.isRemote {
+                        try await model.configureRemoteDirect(agentID: agentID, route: route)
+                    } else {
+                        try await model.vowlan.installManualRoute(route)
+                    }
+                    return ""
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    return route.isRemote
+                        ? "公网网关未通过验证，域名路由未保存。可在“自建域名直连”中重试。"
+                        : "直连地址暂不可用。请检查网络后再试。"
+                }
             }
-#if DEBUG
-            print("[AirSIM Pair] claim_completed session=\(service.sessionID)")
-#endif
         } catch is CancellationError {
             message = "已取消连接"
         } catch {
-            message = "配对失败：\(error.localizedDescription)"
-#if DEBUG
-            print("[AirSIM Pair] claim_failed session=\(service.sessionID) error=\(String(describing: type(of: error)))")
-#endif
+            message = "配对未完成：\(error.localizedDescription)"
         }
     }
 }
 
+/// Read only the current device's key, independently of gateway discovery or
+/// the previous keys retained for delayed notifications.
+struct DeviceSMSKeyStatus: View {
+    let agentID: String
+    @State private var label = "正在检查"
+    var body: some View {
+        LabeledContent("云端短信加密", value: label)
+            .task(id: agentID) {
+                let id = agentID
+                let result = await Task.detached { Self.status(agentID: id) }.value
+                if !Task.isCancelled { label = result }
+            }
+    }
+
+    nonisolated static func status(agentID: String,
+        store: any E2EKeyStoring = KeychainE2EKeyStore.shared,
+        expectedDeviceID: String? = UserDefaults.standard.string(forKey: "airsim.push-device-id")) -> String {
+        if PairingSMSStatus.writeFailed(agentID) { return "密钥更新失败，请重新云端配对" }
+        do {
+            guard let key = try store.record(agentID: agentID) else { return "未配置" }
+            guard key.key.count == 32, !key.deviceID.isEmpty else { return "密钥无效" }
+            if let expectedDeviceID, expectedDeviceID != key.deviceID { return "本机身份已变更，请重新云端配对" }
+            return "密钥已就绪"
+        } catch E2EKeyStoreError.locked { return "解锁后检查" }
+        catch E2EKeyStoreError.unconfigured { return "当前版本不可用" }
+        catch { return "暂时无法读取密钥" }
+    }
+}
 
 /// Contextual help only: reading the guide never writes pairing or route settings.
 enum RemoteDirectGuideContext: String, CaseIterable, Identifiable {

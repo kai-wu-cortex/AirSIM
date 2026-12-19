@@ -161,7 +161,8 @@ final class ShizukuBridgeManager {
         Shizuku.addBinderReceivedListenerSticky(binderReceived);
         Shizuku.addBinderDeadListener(binderDead);
         Shizuku.addRequestPermissionResultListener(permissionResult);
-        if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit);
+        if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit,
+                () -> AppConfig.handsfreeRoute(app));
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);

@@ -1,6 +1,6 @@
 # AirSIM — Android 与 iPhone / Apple Watch 跨设备通话、短信和 VoWLAN
 
-[Apps v0.9.10 · Android 156 / iOS 217](docs/releases/0.9.10.md)：VoWLAN 通话恢复、通知去重、安卓端扫码下载、默认电话与短信应用、PCM 适配和通话流程检测。纯本地跨端协商及零 Relay 流量仍未完成端到端验收；请阅读发布限制。AVF Linux Agent 保持 v0.4.7。
+[Apps v0.9.12 · Android 160 / iOS 220](docs/releases/0.9.12.md) 新增 iPhone 本机通话录音与导出，改进云端上行恢复、局域网重连和旧短信补收。AVF Linux Agent 保持 v0.4.7。
 
 本版包含 [APNs 接听后的本地音频启动竞态修正](docs/vowlan-first-call-startup.md)。前后台重启轮询不再撤销同一通话的音频启动，真正挂断、媒体归属／锁定路由变化和 CallKit 停用仍会使其失效。
 
@@ -10,7 +10,7 @@
 [![iOS](https://img.shields.io/badge/iOS-16.3%2B-000000?logo=apple&logoColor=white)](iOS/README.md)
 [![watchOS](https://img.shields.io/badge/watchOS-10%2B-000000?logo=apple&logoColor=white)](iOS/README.md)
 [![Android AVF](https://img.shields.io/badge/Android%20AVF-Linux%20arm64-FCC624?logo=linux&logoColor=black)](module/packaging/README.md)
-[![Apps release](https://img.shields.io/badge/Apps-v0.9.10-2563EB)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.10)
+[![Apps release](https://img.shields.io/badge/Apps-v0.9.12-2563EB)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12)
 [![AVF Agent release](https://img.shields.io/badge/AVF%20Agent-v0.4.7-0F766E)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)
 [![Cloudflare Relay](https://img.shields.io/badge/Relay-airsim--push.remotepilot.site-F38020?logo=cloudflare&logoColor=white)](https://airsim-push.remotepilot.site/healthz)
 [![Project status](https://img.shields.io/badge/status-active%20development-1f6feb)](#项目状态)
@@ -99,20 +99,20 @@ VoBLE 是与 VoWLAN、云端 Relay 并列的模式选项，不是现有 Wi-Fi �
 
 | 组件 | 当前版本或地址 |
 | --- | --- |
-| Android Standalone / AVF Bridge | [`v0.9.10 (156)`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.10)，推荐安装 Standalone |
-| iPhone / Apple Watch App | `0.9.10 (217)`，随 [v0.9.10](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.10) 提供 full／sideload unsigned IPA；TestFlight 通过 Apple 单独分发 |
+| Android Standalone / AVF Bridge | [`v0.9.12 (160)`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12)，推荐安装 Standalone |
+| iPhone / Apple Watch App | `0.9.12 (220)`，随 [v0.9.12](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12) 提供 full／sideload unsigned IPA；TestFlight 通过 Apple 单独分发 |
 | Android AVF Linux Agent | [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（Debian 包版本 `0.4.7-1`） |
 | AirSIM Relay | `0.2.1` · [`https://airsim-push.remotepilot.site`](https://airsim-push.remotepilot.site/healthz) |
 | DJOneHub Relay | `https://push.remotepilot.site`（独立服务，AirSIM 不得使用） |
 
 ### 应用发布包
 
-当前版为 [Apps v0.9.10（Android 156 / iOS 217）](docs/releases/0.9.10.md)，重点包含：VoWLAN 通话恢复、通知去重、安卓端扫码下载、默认电话与短信应用、PCM 适配和通话流程检测。纯本地跨端功能仍属实验阶段。
+[Apps v0.9.12（Android 160 / iOS 220）](docs/releases/0.9.12.md) 建议两端一起更新。自建 Relay 请同步更新服务端，以便查看双向通话统计和使用旧短信静默补收。纯本地跨端功能仍属实验阶段。
 
-- `AirSIM-Android-Standalone-0.9.10.apk`：推荐新安装，内置 Agent，不依赖 AVF Linux。
-- `AirSIM-Android-AVF-0.9.10.apk`：旧 AVF 部署的 Android Bridge；不包含新的 Linux Agent。
-- `AirSIM-iOS-0.9.10-build217-unsigned.ipa`／`-sideload-unsigned.ipa`：公开未签名包，必须用部署者自己的 Team、Bundle ID 与 profiles 重签，不能直接安装或上传 TestFlight。
-- TestFlight：本版使用 production APNs 的 build 217，可用状态以 TestFlight 中的测试群组和 Apple 审核结果为准。
+- `AirSIM-Android-Standalone-0.9.12.apk`：推荐新安装，内置 Agent，不依赖 AVF Linux。
+- `AirSIM-Android-AVF-0.9.12.apk`：旧 AVF 部署的 Android Bridge；不包含新的 Linux Agent。
+- `AirSIM-iOS-0.9.12-build220-unsigned.ipa`／`-sideload-unsigned.ipa`：公开未签名包，必须用部署者自己的 Team、Bundle ID 与 profiles 重签，不能直接安装或上传 TestFlight。
+- TestFlight：本版使用 production APNs 的 build 220，可用状态以 TestFlight 中的测试群组和 Apple 审核结果为准。
 
 正式 APK 使用既有 AirSIM Release 证书，可覆盖同包名、同签名安装；不要先卸载或清除配对数据。历史版本与旧 Android 10–13 修复包仍保留在 [Releases](https://github.com/kai-wu-cortex/AirSIM/releases)。Debug 包与正式包签名不同，不能直接覆盖。
 

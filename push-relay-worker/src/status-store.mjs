@@ -4,6 +4,8 @@ const HEARTBEAT_PREFIX = "heartbeat:";
 const DEVICE_PREFIX = "device:";
 const DASHBOARD_EVENT_PREFIX = "dashboard:event:";
 const REGISTRY_NAME = "agent-heartbeats";
+const SMS_SENT_TTL_SECONDS = 7 * 24 * 60 * 60;
+const SMS_PENDING_MS = 60_000;
 // A degraded DO/KV path can fail on every request. Keep one diagnostic per
 // minute so a status outage does not burn the Workers Logs event quota.
 const degradedWarnAt = new Map();
@@ -84,6 +86,35 @@ export class AgentStatusRegistry {
         return Response.json(records);
       }
       return new Response("method not allowed", { status: 405 });
+    }
+
+    if (url.pathname === "/sms-delivery" && request.method === "POST") {
+      const { key, owner, action } = await request.json();
+      if (typeof key !== "string" || !key.startsWith("dedupe:sms:") || !owner ||
+          !["claim", "sent", "release"].includes(action)) {
+        return Response.json({ error: "invalid SMS claim" }, { status: 400 });
+      }
+      // Only the lease holder can finish a send. A crashed worker must not
+      // permanently consume the delivery or erase a later retry's receipt.
+      const status = await this.storage.transaction(async (tx) => {
+        const record = await tx.get(key);
+        const now = Date.now();
+        if (action === "claim") {
+          if (record && (record.expires_at_ms == null || record.expires_at_ms > now)) {
+            return record.value === "1" ? "sent" : "pending";
+          }
+          await tx.put(key, { owner, expires_at_ms: now + SMS_PENDING_MS });
+          return "claimed";
+        }
+        if (record?.owner !== owner) return "expired";
+        if (action === "sent") {
+          await tx.put(key, { value: "1", expires_at_ms: now + SMS_SENT_TTL_SECONDS * 1_000 });
+        } else {
+          await tx.delete(key);
+        }
+        return action;
+      });
+      return Response.json({ status });
     }
 
     if (stateMatch) {
@@ -477,6 +508,63 @@ export async function listDashboardEvents(env, limit = 60) {
     warnDegraded("kv-events", "KV dashboard events unavailable", error);
     return [];
   }
+}
+
+// Older installations without STATUS can only coordinate within one isolate.
+const pendingSMS = new Map();
+
+export async function claimSMSDelivery(env, key) {
+  let finish;
+  if (env.STATUS) {
+    try {
+      const stub = registryStub(env);
+      const owner = crypto.randomUUID();
+      const update = async (action) => {
+        const response = await withTimeout(stub.fetch("https://status.internal/sms-delivery", {
+          method: "POST", body: JSON.stringify({ key, owner, action }),
+        }), 2_500);
+        if (!response.ok) throw new Error("SMS status registry unavailable");
+        return (await response.json()).status;
+      };
+      const status = await update("claim");
+      if (status !== "claimed") return { status };
+      finish = async (sent) => {
+        try { await update(sent ? "sent" : "release"); }
+        catch (error) {
+          warnDegraded("sms-finish", "SMS receipt update degraded", error);
+          if (sent) await saveSMSReceiptToKV(env, key);
+        }
+      };
+    } catch (error) {
+      // A timeout can mean the registry acquired the lease but lost its
+      // response. Another send through KV would bypass that lease.
+      warnDegraded("sms-claim", "SMS claim unavailable", error);
+      return { status: "unavailable" };
+    }
+  } else {
+    const now = Date.now();
+    for (const [id, until] of pendingSMS) if (until <= now) pendingSMS.delete(id);
+    if (pendingSMS.has(key)) return { status: "pending" };
+    const until = now + SMS_PENDING_MS;
+    pendingSMS.set(key, until);
+    finish = async (sent) => {
+      if (sent) await saveSMSReceiptToKV(env, key);
+      if (pendingSMS.get(key) === until) pendingSMS.delete(key);
+    };
+  }
+  // Retain receipts from KV-only deployments after enabling STATUS.
+  try {
+    if (await env.DEVICES.get(key)) {
+      await finish(false);
+      return { status: "sent" };
+    }
+  } catch (error) { warnDegraded("sms-kv", "SMS receipt lookup degraded", error); }
+  return { status: "claimed", finish };
+}
+
+async function saveSMSReceiptToKV(env, key) {
+  try { await env.DEVICES.put(key, "1", { expirationTtl: SMS_SENT_TTL_SECONDS }); }
+  catch (error) { warnDegraded("sms-put", "SMS receipt write degraded", error); }
 }
 
 export async function writeRelayState(env, key, value, ttlSeconds = null) {

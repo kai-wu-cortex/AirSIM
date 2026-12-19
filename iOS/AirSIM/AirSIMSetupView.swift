@@ -871,6 +871,14 @@ struct AirSIMSettingsView: View {
             } footer: {
                 Text("适用于 VoWLAN、蓝牙与云端。设备提供音频时播放，尚未接通不计时；关闭后使用本地等待音。通话期间不可更改。")
             }
+            Section {
+                Toggle(L10n.t("隐藏未知 SIM 提示"), isOn: $settings.hideUnknownSIMInRecents)
+                    .accessibilityIdentifier("settings.recents.hideUnknownSIM")
+            } header: {
+                Text(L10n.t("最近通话"))
+            } footer: {
+                Text(L10n.t("列表省略缺失信息和当前可用卡片，通话详情仍显示完整信息。"))
+            }
             smsSection
             Section {
                 link(.background, "moon")
@@ -1002,7 +1010,12 @@ struct AirSIMSettingsView: View {
                 NavigationLink(value: AirSIMSettingsPage.device(device.id)) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.deviceName)
-                        Text(device.isCurrent ? "当前设备" : "已保存配对").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(device.isCurrent ? "当前设备" : "已配对")
+                            if !device.cloudOnline && !device.bluetoothOnline && !device.vowlanOnline {
+                                Text("· 离线")
+                            }
+                        }.font(.caption).foregroundStyle(.secondary)
                     }.padding(.vertical, 4)
                 }
             }
@@ -1017,7 +1030,9 @@ struct AirSIMSettingsView: View {
                 Text(device.deviceName).font(.title2.bold())
                 LabeledContent("电量") { AndroidDeviceBatteryLabel(reading: model.androidBattery(for: id)) }
                 LabeledContent("号码", value: device.phoneNumber ?? "运营商未提供号码")
-                LabeledContent("VoWLAN", value: device.vowlanOnline ? "在线" : "未连接")
+                LabeledContent("设备配对", value: "已保存")
+                DeviceSMSKeyStatus(agentID: id)
+                LabeledContent("VoWLAN 通话网关", value: model.localDevices.api(for: id) != nil ? "已验证在线" : "未连接")
                 LabeledContent("蓝牙", value: device.bluetoothOnline ? "在线" : "未连接")
                 LabeledContent("云端", value: device.cloudOnline ? "在线" : "尚未确认在线")
             }

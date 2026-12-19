@@ -252,8 +252,8 @@ public final class ShizukuBridgeUserService extends Binder {
                 selection = BaseColumns._ID + " > ?";
                 args = new String[]{Long.toString(afterId)};
             } else {
-                selection = Telephony.Sms.DATE + " >= ?";
-                args = new String[]{Long.toString(cutoffMillis)};
+                selection = "(date >= ? OR ((date IS NULL OR date <= 0) AND date_sent >= ?))";
+                args = new String[]{Long.toString(cutoffMillis), Long.toString(cutoffMillis)};
             }
             Uri uri = Telephony.Sms.Inbox.CONTENT_URI.buildUpon()
                     .appendQueryParameter("limit", Integer.toString(boundedLimit)).build();

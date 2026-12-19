@@ -54,6 +54,12 @@ class MemoryDurableStorage {
   constructor() {
     this.values = new Map();
     this.alarmAt = null;
+    this.transactions = Promise.resolve();
+  }
+  transaction(run) {
+    const result = this.transactions.then(() => run(this));
+    this.transactions = result.catch(() => {});
+    return result;
   }
   async get(key) { return this.values.get(key); }
   async put(key, value) { this.values.set(key, value); }
@@ -1386,6 +1392,214 @@ test("relay forwards binary PCM in both directions only to the claimed iPhone", 
   assert.deepEqual(watch.sent, []);
 });
 
+const replayCall = {
+  call_id: "reconnect", call_uuid: "d9b59660-05bb-4ea8-9aeb-4505b35c93f9", generation: 3,
+};
+const replayAnswer = JSON.stringify({
+  ...replayCall, action: "answer", command_id: "9f9dc60b-3a36-4a0a-b87a-63a3ffb27145",
+  trace_id: "9f9dc60b", early_media_version: 1, audio_buffer_version: 1,
+  audio_buffer_mode: "automatic", audio_buffer_ms: 80,
+});
+
+function mediaFixture(t, roles = ["agent", "iphone"]) {
+  const sockets = {};
+  for (const role of roles) {
+    sockets[role] = new MemoryMediaSocket(role);
+    sockets[role].attachment.callUUID = replayCall.call_uuid;
+  }
+  const state = new MemoryMediaState(Object.values(sockets));
+  const session = new CallMediaSession(state, {});
+  const logs = [];
+  t.mock.method(console, "log", value => logs.push(JSON.parse(value)));
+  return { ...sockets, state, session, logs, stats: () => logs.filter(l => l.event === "call_media_stats") };
+}
+
+test("media stats identify missing uplink after ACTIVE, then count recovery without logging audio or IDs", t => {
+  const { agent, iphone, session, logs, stats } = mediaFixture(t);
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const sensitive = "private-control-value";
+  const answer = JSON.stringify({ ...JSON.parse(replayAnswer), call_id: sensitive, trace_id: sensitive });
+  session.webSocketMessage(iphone, answer);
+  session.webSocketMessage(agent, JSON.stringify({ status: "active", ...replayCall }));
+  // One header and one 320-byte payload. Exercise nonzero Buffer offsets too.
+  const packet = new Uint8Array(350).subarray(10);
+  packet.set([65, 83, 80, 77, 1, 0, 0, 20]);
+  packet.set(new TextEncoder().encode("audio-private"), 20);
+  for (let i = 0; i < 249; ++i) {
+    now += 20;
+    session.webSocketMessage(agent, packet);
+  }
+  assert.equal(stats().length, 0);
+  now += 20;
+  session.webSocketMessage(agent, packet);
+  const [report] = stats();
+  assert.equal(report.elapsed_ms, 5000);
+  assert.equal(report.owner, "iphone");
+  assert.equal(report.call_tag, "d9b59660");
+  assert.equal(report.claimed, 1);
+  assert.equal(report.uplink.packets, 0);
+  assert.equal(report.downlink.wire_bytes, 85000);
+  assert.equal(report.downlink.rx_frames, 250);
+  assert.equal(report.downlink.tx_frames, 250);
+  assert.equal(report.downlink.tx_bytes, 80000);
+  // A silent frame is still traffic. Bundle two raw PCM frames in one packet.
+  session.webSocketMessage(iphone, new ArrayBuffer(640));
+  session.webSocketClose(agent, 1000, sensitive);
+  session.webSocketClose(iphone, 1000, sensitive);
+  assert.equal(stats().length, 2);
+  const last = stats()[1];
+  assert.equal(last.stage, "close");
+  assert.equal(last.disconnected_role, "agent");
+  assert.equal(last.downlink.rx_frames, 0);
+  assert.equal(last.uplink.packets, 1);
+  assert.equal(last.uplink.rx_frames, 2);
+  assert.equal(last.uplink.tx_bytes, 640);
+  assert.equal(JSON.parse(agent.sent.find(v => typeof v === "string" && v.includes('"answer"'))).trace_id, sensitive);
+  const text = JSON.stringify(logs);
+  for (const value of [sensitive, replayCall.call_uuid, "audio-private", JSON.parse(replayAnswer).command_id]) {
+    assert.ok(!text.includes(value), "private information in a media trace");
+  }
+});
+
+test("media stats separate missing owner, different owner and missing peer, while retaining the same routing", t => {
+  const { watch, iphone, session, state, stats } = mediaFixture(t, ["watch", "iphone"]);
+  const packet = new Uint8Array(320);
+  session.webSocketMessage(iphone, packet);
+  session.webSocketMessage(watch, replayAnswer);
+  assert.equal(stats()[0].stage, "owner_changed");
+  assert.equal(stats()[0].owner, "none");
+  assert.equal(stats()[0].uplink.no_owner, 1);
+  assert.equal(stats()[0].uplink.no_peer, 0);
+  const replacement = new MemoryMediaSocket("iphone");
+  state.sockets.push(replacement);
+  session.webSocketMessage(replacement, packet);
+  session.webSocketMessage(watch, packet);
+  session.webSocketError(watch);
+  const last = stats()[1];
+  assert.equal(last.stage, "error");
+  assert.equal(last.owner, "watch");
+  assert.equal(last.uplink.wrong_owner, 1);
+  assert.equal(last.uplink.no_peer, 1);
+  assert.equal(last.uplink.tx_frames, 0);
+  assert.equal(last.uplink.rx_frames, 2);
+  assert.equal(JSON.parse(replacement.sent[0]).status, "ownership_lost");
+});
+
+test("media stats count partial fanout and invalid frame shapes without changing compatibility", t => {
+  const { agent, iphone, watch, session, logs, stats } = mediaFixture(t, ["agent", "iphone", "watch"]);
+  watch.send = () => { throw new Error("private-socket-error"); };
+  const partial = new ArrayBuffer(319);
+  const valid = new ArrayBuffer(320);
+  const badHeader = new ArrayBuffer(340);
+  session.webSocketMessage(agent, partial);
+  session.webSocketMessage(agent, valid);
+  session.webSocketMessage(agent, badHeader);
+  session.webSocketMessage(agent, new ArrayBuffer(65537));
+  assert.equal(agent.closed, true);
+  assert.deepEqual(iphone.sent, [partial, valid, badHeader]);
+  assert.equal(stats()[0].stage, "invalid_size");
+  session.webSocketClose(agent, 1009, "oversize");
+  assert.equal(stats().length, 1);
+  const { downlink } = stats()[0];
+  assert.equal(downlink.packets, 4);
+  assert.equal(downlink.invalid, 3);
+  assert.equal(downlink.write_failed, 3);
+  assert.equal(downlink.rx_frames, 1);
+  assert.equal(downlink.tx_frames, 1);
+  assert.equal(downlink.rx_bytes, 320);
+  assert.ok(!JSON.stringify(logs).includes("private-socket-error"));
+});
+
+test("media reconnect without an owner allows downlink but needs the original answer to restore uplink", () => {
+  const agent = new MemoryMediaSocket("agent");
+  const original = new MemoryMediaSocket("iphone");
+  const state = new MemoryMediaState([agent, original]);
+  const session = new CallMediaSession(state, {});
+  session.webSocketMessage(original, replayAnswer);
+  const forwarded = agent.sent.at(-1);
+  // The previous iPhone socket is gone before its replacement can inherit ownership.
+  session.webSocketClose(original, 1001, "network changed");
+  const iphone = new MemoryMediaSocket("iphone");
+  state.sockets.push(iphone);
+  agent.sent = [];
+  const active = JSON.stringify({ ...replayCall, status: "active" });
+  const down = new Uint8Array([1, 2]);
+  const up = new Uint8Array([3, 4]);
+  session.webSocketMessage(agent, active);
+  session.webSocketMessage(agent, down);
+  session.webSocketMessage(iphone, up);
+  assert.equal(session.ownerRole(), "");
+  assert.deepEqual(iphone.sent, [active, down]);
+  assert.deepEqual(agent.sent, []);
+
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(iphone, up);
+  assert.equal(session.ownerRole(), "iphone");
+  assert.deepEqual(JSON.parse(agent.sent[0]), { event: "owner_claimed", role: "iphone" });
+  assert.deepEqual(agent.sent.slice(1), [forwarded, up]);
+  assert.deepEqual(JSON.parse(iphone.sent.at(-1)), {
+    status: "action_forwarded", ...callControlMetadata(replayAnswer),
+  });
+});
+
+test("media reconnect of Agent forwards an explicit same-ID answer even with an existing iPhone owner", () => {
+  const oldAgent = new MemoryMediaSocket("agent");
+  const iphone = new MemoryMediaSocket("iphone");
+  const state = new MemoryMediaState([oldAgent, iphone]);
+  const session = new CallMediaSession(state, {});
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(oldAgent, JSON.stringify({ ...replayCall, status: "answer_ok" }));
+  session.webSocketClose(oldAgent, 1001, "network changed");
+  const agent = new MemoryMediaSocket("agent");
+  state.sockets.push(agent);
+  session.flushPendingControls(agent);
+  const ready = JSON.stringify({ ...replayCall, status: "agent_ready" });
+  session.webSocketMessage(agent, ready);
+  assert.equal(iphone.sent.at(-1), ready);
+  assert.equal(session.ownerRole(), "iphone");
+  assert.deepEqual(agent.sent, [], "already forwarded controls are not pending on reconnect");
+
+  session.webSocketMessage(iphone, replayAnswer);
+  assert.deepEqual(agent.sent.map(JSON.parse), [{ ...JSON.parse(replayAnswer), owner: "iphone" }]);
+  const ack = JSON.stringify({ ...replayCall, status: "answer_ok" });
+  const up = new Uint8Array([1, 2]);
+  const down = new Uint8Array([3, 4]);
+  session.webSocketMessage(agent, ack);
+  session.webSocketMessage(iphone, up);
+  session.webSocketMessage(agent, down);
+  assert.deepEqual(agent.sent.slice(1), [up]);
+  assert.deepEqual(iphone.sent.slice(-2), [ack, down]);
+});
+
+test("media reconnect cannot reclaim a call while Watch owns it, even with the original answer ID", () => {
+  const agent = new MemoryMediaSocket("agent");
+  const original = new MemoryMediaSocket("iphone");
+  const state = new MemoryMediaState([agent, original]);
+  const session = new CallMediaSession(state, {});
+  session.webSocketMessage(original, replayAnswer);
+  session.webSocketClose(original, 1001, "network changed");
+  const watch = new MemoryMediaSocket("watch");
+  state.sockets.push(watch);
+  session.webSocketMessage(watch, JSON.stringify({
+    ...replayCall, action: "answer", command_id: "77784492-15ad-4b1e-82ee-ea8955ab9fc4",
+  }));
+  const iphone = new MemoryMediaSocket("iphone");
+  state.sockets.push(iphone);
+  agent.sent = [];
+  session.webSocketMessage(iphone, replayAnswer);
+  assert.deepEqual(JSON.parse(iphone.sent.at(-1)), { status: "ownership_lost", owner: "watch" });
+  const down = new Uint8Array([1, 2]);
+  const watchUp = new Uint8Array([3, 4]);
+  session.webSocketMessage(iphone, new Uint8Array([5, 6]));
+  session.webSocketMessage(watch, watchUp);
+  session.webSocketMessage(agent, down);
+  assert.equal(session.ownerRole(), "watch");
+  assert.deepEqual(agent.sent, [watchUp]);
+  assert.deepEqual(watch.sent.at(-1), down);
+  assert.ok(iphone.sent.every(message => typeof message === "string"));
+});
+
 test("carrier ACTIVE reaches the media owner before any PCM on the shared cloud/ECS relay", () => {
   const agent = new MemoryMediaSocket("agent");
   const iphone = new MemoryMediaSocket("iphone");
@@ -1551,33 +1765,85 @@ test("wrong device secret is rejected before APNs", async () => {
   assert.equal(response.status, 401);
 });
 
-test("delayed incoming SMS is delivered using its relay arrival time", async () => {
+test("old SMS keep their original time and sync without an alert, including encrypted retries", async () => {
+  await withCapturedPushes(async (sms, pushes) => {
+    const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    for (const [delivery_id, fields] of [
+      ["legacy", { sender: "10010", content: "离线补收" }],
+      ["sealed", { e2e: ENVELOPE }],
+      ["recent-carrier-time", { content: "补收", received_at_ms: old, timestamp: new Date().toISOString() }],
+      ["invalid-receipt", { e2e: ENVELOPE, received_at_ms: "unreadable" }],
+      ["future-receipt", { e2e: ENVELOPE, received_at_ms: Date.now() + 600_000 }],
+    ]) {
+      const request = { delivery_id, timestamp: new Date(old).toISOString(), ...fields };
+      const before = pushes.length;
+      assert.equal((await sms(request)).status, 202);
+      assert.deepEqual(await (await sms(request)).json(), { duplicate: true });
+      assert.equal(pushes.length, before + 1);
+      const { body, headers } = pushes[before];
+      const payload = JSON.parse(body);
+      assert.equal(headers["apns-push-type"], "background");
+      assert.equal(headers["apns-priority"], "5");
+      assert.deepEqual(payload.aps, { "content-available": 1 });
+      assert.equal(payload.timestamp, request.timestamp);
+      assert.equal(payload.delivery_id, delivery_id);
+      if (fields.e2e) {
+        assert.deepEqual(payload.e2e, ENVELOPE);
+        assert.equal("content" in payload, false);
+      } else assert.equal(payload.content, fields.content);
+    }
+  });
+});
+
+test("SMS freshness uses receipt on the Android device, never the time a queued SMS is retried", async () => {
+  await withCapturedPushes(async (sms, pushes) => {
+    const now = Date.now();
+    const timestamp = new Date(now - 8 * 86_400_000).toISOString();
+    for (const [id, age] of [["new", 0], ["short-delay", 14 * 60_000], ["backlog", 15 * 60_000 + 1]]) {
+      const received_at_ms = now - age;
+      const response = await sms({ delivery_id: id, e2e: ENVELOPE, timestamp, received_at_ms });
+      assert.equal(response.status, 202);
+      const { body, headers } = pushes.at(-1);
+      const payload = JSON.parse(body);
+      assert.equal(payload.timestamp, timestamp);
+      assert.equal(payload.received_at_ms, received_at_ms);
+      if (id === "backlog") {
+        assert.equal(headers["apns-push-type"], "background");
+        assert.equal("alert" in payload.aps, false);
+      } else {
+        assert.equal(headers["apns-push-type"], "alert");
+        assert.equal(headers["apns-priority"], "10");
+        assert.equal(payload.aps.sound, "default");
+      }
+    }
+  });
+});
+
+test("retry across the SMS alert cutoff becomes background sync, with separate dashboard outcomes", async (t) => {
   const env = testEnvironment();
   await worker.fetch(post("/v1/devices/register", registration), env);
-  const captured = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, options) => {
-    captured.push(JSON.parse(options.body));
-    return new Response("", { status: 200 });
-  };
-  try {
-    const before = Date.now();
-    const response = await worker.fetch(post("/v1/events/sms", {
-      event: "incoming_sms", device_id: registration.device_id,
-      device_secret: registration.device_secret, delivery_id: "delayed-sms-1",
-      sender: "10010", content: "迟到的提醒",
-      timestamp: new Date(before - 8 * 24 * 60 * 60 * 1000).toISOString(),
-    }), env);
-    const after = Date.now();
-    assert.equal(response.status, 202);
-    assert.equal(captured.length, 1);
-    assert.equal(captured[0].delivery_id, "delayed-sms-1");
-    assert.equal(captured[0].content, "迟到的提醒");
-    assert.ok(Date.parse(captured[0].timestamp) >= before);
-    assert.ok(Date.parse(captured[0].timestamp) <= after);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    sent.push(options.headers["apns-push-type"]);
+    return new Response("", { status: sent.length === 1 ? 503 : 200 });
+  });
+  const message = { event: "incoming_sms", device_id: registration.device_id, device_secret: registration.device_secret,
+    delivery_id: "queued-sms", agent_id: "android-A", content: "test-message",
+    timestamp: new Date(now - 900_000).toISOString() };
+  const submit = () => worker.fetch(post("/v1/events/sms", message), env);
+  assert.equal((await submit()).status, 502);
+  now += 1;
+  assert.equal((await submit()).status, 202);
+  assert.deepEqual(await (await submit()).json(), { duplicate: true });
+  assert.deepEqual(sent, ["alert", "background"]);
+  const response = await worker.fetch(new Request("https://push.airsim.example/dashboard/api/summary", {
+    headers: { authorization: `Bearer ${env.DASHBOARD_TOKEN}` },
+  }), env);
+  const events = (await response.json()).events.filter(e => e.type === "sms");
+  assert.deepEqual(events.map(e => [e.channel, e.status]), [["background", "delivered"], ["alert", "failed"]]);
+  assert.equal(JSON.stringify(events).includes(message.content), false);
 });
 
 test("incoming SMS without an originating address still reaches iPhone", async () => {
@@ -1791,7 +2057,7 @@ async function withCapturedPushes(run) {
   const pushes = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, options) => {
-    pushes.push({ body: options.body, bytes: new TextEncoder().encode(options.body).byteLength });
+    pushes.push({ body: options.body, headers: options.headers, bytes: new TextEncoder().encode(options.body).byteLength });
     return new Response("", { status: 200 });
   };
   const sms = (fields) => worker.fetch(post("/v1/events/sms", {
@@ -1866,7 +2132,7 @@ test("an envelope at Android's plaintext cap still fits the APNs limit", async (
   await withCapturedPushes(async (sms, pushes) => {
     // 2,400 bytes of plaintext plus the 16-byte GCM tag, base64url-encoded.
     const response = await sms({
-      e2e: { ...ENVELOPE, ct: "A".repeat(3222) },
+      e2e: { ...ENVELOPE, ct: "A".repeat(3222) }, received_at_ms: Date.now(),
       agent_id: "android-" + "a".repeat(56), delivery_id: "android-sms-" + "f".repeat(64),
     });
     assert.equal(response.status, 202);
@@ -2147,5 +2413,122 @@ test("duplicate SMS from alternate endpoints alerts once but distinct deliveries
       assert.equal((await worker.fetch(post("/v1/events/sms", event), env)).status, 202);
     }
     assert.equal(captured.length, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+for (const mode of ["registry", "KV"]) {
+  test(`concurrent SMS never acknowledges an unfinished push (${mode})`, async () => {
+    const env = testEnvironment();
+    if (mode === "registry") env.STATUS = new MemoryStatusNamespace();
+    await worker.fetch(post("/v1/devices/register", registration), env);
+    const message = { event: "incoming_sms", device_id: registration.device_id,
+      device_secret: registration.device_secret, agent_id: "android-A", delivery_id: "sms",
+      e2e: ENVELOPE, timestamp: new Date().toISOString() };
+    const send = () => worker.fetch(post("/v1/events/sms", message), env);
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    let release;
+    try {
+      for (const status of [502, 200]) {
+        const held = new Promise(resolve => { release = resolve; });
+        globalThis.fetch = async () => {
+          calls++;
+          await held;
+          return new Response("", { status });
+        };
+        const requests = [send(), send()];
+        const pending = await Promise.race(requests);
+        assert.equal(pending.status, 503, "only a finished delivery may be acknowledged");
+        release();
+        const responses = await Promise.all(requests);
+        assert.deepEqual(responses.map(r => r.status).sort(), [status === 200 ? 202 : 502, 503]);
+        assert.equal(calls, status === 200 ? 2 : 1, "one APNs attempt per race");
+      }
+      assert.deepEqual(await (await send()).json(), { duplicate: true });
+      assert.equal(calls, 2);
+    } finally {
+      release?.();
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("SMS claim expiry does not let a stale owner release the next attempt", async () => {
+  const status = new MemoryStatusNamespace();
+  const key = "dedupe:sms:recipient:android-A:sms";
+  const change = async (owner, action) => {
+    const response = await status.get().fetch("https://status.internal/sms-delivery", {
+      method: "POST", body: JSON.stringify({ key, owner, action }),
+    });
+    return (await response.json()).status;
+  };
+  assert.equal(await change("old", "claim"), "claimed");
+  const pending = await status.storage.get(key);
+  await status.storage.put(key, { ...pending, expires_at_ms: Date.now() - 1 });
+  assert.equal(await change("new", "claim"), "claimed");
+  assert.equal(await change("old", "release"), "expired");
+  assert.equal(await change("old", "sent"), "expired");
+  assert.equal(await change("third", "claim"), "pending");
+  const now = Date.now();
+  assert.equal(await change("new", "sent"), "sent");
+  const receipt = await status.storage.get(key);
+  assert.equal(receipt.value, "1");
+  assert.ok(receipt.expires_at_ms >= now + 7 * 24 * 60 * 60 * 1000);
+  assert.equal(await change("third", "claim"), "sent");
+  await status.storage.put(key, { ...receipt, expires_at_ms: 1 });
+  assert.equal(await change("third", "claim"), "claimed", "expired receipt is replaced");
+});
+
+test("different SMS with long, common agent and delivery prefixes have independent APNs alerts", async () => {
+  const env = testEnvironment();
+  env.STATUS = new MemoryStatusNamespace();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const originalFetch = globalThis.fetch;
+  const pushed = [];
+  globalThis.fetch = async (_, options) => {
+    pushed.push(options.headers["apns-collapse-id"]);
+    return new Response("", { status: 200 });
+  };
+  const agent = "android-" + "A".repeat(56);
+  const send = delivery => worker.fetch(post("/v1/events/sms", {
+    event: "incoming_sms", device_id: registration.device_id, device_secret: registration.device_secret,
+    agent_id: agent, delivery_id: delivery, sender: "10000", content: "same", timestamp: new Date().toISOString(),
+  }), env);
+  try {
+    await env.DEVICES.put("dedupe:sms:" + registration.device_id + ":" + agent + ":legacy", "1");
+    assert.deepEqual(await (await send("legacy")).json(), { duplicate: true });
+    const prefix = "android-sms-" + "a".repeat(63);
+    const results = await Promise.all([send(prefix + "1"), send(prefix + "2")]);
+    assert.deepEqual(results.map(r => r.status), [202, 202]);
+    assert.equal(pushed.length, 2);
+    assert.notEqual(pushed[0], pushed[1]);
+    assert.ok(pushed.every(id => Buffer.byteLength(id) <= 64));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("an unavailable STATUS cannot bypass a claim and failed telemetry cannot undo a push", async () => {
+  const env = testEnvironment();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return new Response("", { status: 200 }); };
+  const send = () => worker.fetch(post("/v1/events/sms", {
+    event: "incoming_sms", device_id: registration.device_id, device_secret: registration.device_secret,
+    agent_id: "android-A", delivery_id: "sms", e2e: ENVELOPE, timestamp: new Date().toISOString(),
+  }), env);
+  try {
+    env.STATUS = new UnavailableStatusNamespace();
+    assert.equal((await send()).status, 503);
+    assert.equal(calls, 0);
+    env.STATUS = new MemoryStatusNamespace();
+    const store = env.STATUS.storage;
+    const put = store.put.bind(store);
+    store.put = (key, value) => {
+      if (key.startsWith("dashboard:event:")) throw new Error("dashboard offline");
+      return put(key, value);
+    };
+    assert.deepEqual(await (await send()).json(), { pushed: true });
+    assert.deepEqual(await (await send()).json(), { duplicate: true });
+    assert.equal(calls, 1);
   } finally { globalThis.fetch = originalFetch; }
 });

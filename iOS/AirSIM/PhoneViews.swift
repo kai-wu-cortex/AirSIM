@@ -834,6 +834,7 @@ enum DialToneTiming {
 struct RecentsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var contacts: ContactStore
+    @EnvironmentObject private var settings: AppSettings
     let onCall: (CallRecord) -> Void
     let onMessage: (String) -> Void
     @State private var pendingDeletion: Set<String> = []
@@ -866,7 +867,9 @@ struct RecentsView: View {
                         .listRowSeparator(.hidden)
                 }
                 ForEach(groups) { group in
-                    let line = model.recentCallSIMPresentation(for: group.latest)
+                    let lines = model.recentCallSIMPresentation(for: group.latest).listLines(
+                        hideUnknownSIM: settings.hideUnknownSIMInRecents,
+                        region: PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil))
                     NavigationLink {
                         detail(group.id)
                     } label: {
@@ -889,10 +892,12 @@ struct RecentsView: View {
                                         .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
                                         .accessibilityLabel(Text(group.latest.startedAt, style: .date))
                                 }
-                                Text(line.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                                Text([line.deviceName, PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil)]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                if let sim = lines.sim {
+                                    Text(sim).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                if let origin = lines.origin {
+                                    Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
                                 HStack(spacing: 6) {
                                     Text([L10n.t(group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出"),
                                           String(format: L10n.t("%d 次通话"), group.records.count)].joined(separator: " · "))
@@ -930,6 +935,14 @@ struct RecentsView: View {
             .navigationTitle(L10n.t("最近通话"))
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.t("搜索号码"))
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink {
+                        CallRecordingLibraryView()
+                    } label: {
+                        Label(L10n.t("通话录音"), systemImage: "waveform")
+                    }
+                    .accessibilityIdentifier("recents.recordings")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { model.markMissedCallsSeen() } label: {
                         Image(systemName: "checkmark.circle")
@@ -944,7 +957,7 @@ struct RecentsView: View {
                     model.deleteCallHistory(ids: pendingDeletion)
                     pendingDeletion = []
                 }
-            } message: { Text("仅删除此 iPhone 的 AirSIM 历史，不操作安卓系统记录。") }
+            } message: { Text("仅删除此 iPhone 的通话记录，已保存的录音和安卓系统记录会保留。") }
         }
     }
     private func quickAction(_ title: String, _ symbol: String) -> some View {
@@ -1389,7 +1402,9 @@ struct MessageThreadView: View {
     @Environment(\.inAppCallOverlayVisible) private var callOverlayVisible
     @State private var showingConversationInfo = false
     @State private var isVisible = false
-    let sender: String
+    // The parent keys this view by the original sender. Keep the draft
+    // alive if a late modem delivery replaces an open MIUI preview.
+    @State var sender: String
     var usesSystemBack = true
     var returnMotion: SMSReturnMotion? = nil
     let onBack: () -> Void
@@ -1594,7 +1609,14 @@ struct MessageThreadView: View {
         }
         .sheet(isPresented: $showingConversationInfo) { conversationInfo }
 
-        .onChange(of: messages) { selection.reconcile(with: $0); acknowledgeVisibleMessages() }
+        .onChange(of: messages) { [previous = messages.last] rows in
+            selection.reconcile(with: rows)
+            if rows.isEmpty, let previous, let corrected = model.correctedSMSSender(for: previous) {
+                sender = corrected
+            } else {
+                acknowledgeVisibleMessages()
+            }
+        }
         .onDisappear { isVisible = false }
         .onChange(of: scenePhase) { _ in acknowledgeVisibleMessages() }
         .onChange(of: callOverlayVisible) { visible in
@@ -2530,12 +2552,29 @@ enum CallProximityPolicy {
 
 /// Remains reachable above every tab, including the SMS thread and its keyboard.
 /// Restoring this surface does not answer, redial or change the audio route.
+private struct RecordingIndicator: View {
+    let startedAt: Date
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(.red).frame(width: 8, height: 8)
+            Text(L10n.t("录音中"))
+            Text(startedAt, style: .timer).monospacedDigit().fixedSize()
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("call.recordingIndicator")
+    }
+}
+
 struct MinimizedCallBar: View {
     @EnvironmentObject private var model: AppModel
     let call: CallRecord
     let onRestore: () -> Void
 
     private var status: String {
+        if model.isRecording { return L10n.t("录音中") }
         switch CallSurfaceContent(state: call.state).phase {
         case .incoming: return "来电待接听"
         case .outgoing: return "正在连接"
@@ -2546,9 +2585,13 @@ struct MinimizedCallBar: View {
     var body: some View {
         Button(action: onRestore) {
             HStack(spacing: 10) {
-                Image(systemName: "phone.fill")
-                    .foregroundStyle(model.isVoWLANCallReconnecting ? Color.orange : Color.green)
-                Text(status).fontWeight(.semibold).layoutPriority(1)
+                if let start = model.recordingStartedAt {
+                    RecordingIndicator(startedAt: start).layoutPriority(1)
+                } else {
+                    Image(systemName: "phone.fill")
+                        .foregroundStyle(model.isVoWLANCallReconnecting ? Color.orange : Color.green)
+                    Text(status).fontWeight(.semibold).layoutPriority(1)
+                }
                 Text(model.contacts.displayName(for: call.number))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 0)
@@ -2736,8 +2779,15 @@ struct ActiveCallView: View {
             .accessibilityLabel("收起通话")
             .accessibilityHint("通话继续，可查看短信或其他页面")
             .accessibilityIdentifier("call.minimize")
-            Text(title)
-                .lineLimit(1).minimumScaleFactor(0.8)
+            if let start = model.recordingStartedAt {
+                RecordingIndicator(startedAt: start)
+            } else if model.recordingSaved {
+                Label(L10n.t("录音已保存"), systemImage: "checkmark.circle")
+                    .foregroundStyle(.green)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            } else {
+                Text(title).lineLimit(1).minimumScaleFactor(0.8)
+            }
             Spacer()
             Button(action: onOpenMessages) {
                 Image(systemName: "message.fill")
@@ -2754,17 +2804,19 @@ struct ActiveCallView: View {
             .accessibilityLabel("查看短信")
             .accessibilityValue("\(model.unreadMessageIDs.count) 条未读短信")
             .accessibilityIdentifier("call.messages")
-            if showsRecording {
+            if showsRecording || model.isRecording {
                 Button {
-                    Task { await model.toggleRecording() }
+                    model.toggleRecording(for: call)
                 } label: {
-                    Image(systemName: model.isRecording ? "record.circle.fill" : "record.circle")
+                    Image(systemName: model.isRecording ? "stop.circle.fill" : "record.circle")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(model.isRecording ? .red : .white)
                         .frame(width: 44, height: 44)
                 }
                 .callControlGlass(tint: model.isRecording ? .red.opacity(0.16) : nil)
                 .accessibilityLabel(model.isRecording ? L10n.t("停止录音") : L10n.t("录音"))
+                .accessibilityHint(model.isRecording ? L10n.t("停止并保存到最近通话中的通话录音") : L10n.t("录制双方通话并保存到此 iPhone"))
+                .accessibilityIdentifier("call.record")
             }
         }
         .font(.subheadline.weight(.semibold))
@@ -3032,6 +3084,7 @@ private struct DTMFKeypadView: View {
         NavigationStack {
             ScrollView {
               VStack(spacing: 20) {
+                if let start = model.recordingStartedAt { RecordingIndicator(startedAt: start) }
                 Text(enteredDigits.isEmpty ? "按键发送双音多频" : enteredDigits)
                     .font(.system(.title3, design: .rounded).monospacedDigit())
                     .foregroundStyle(enteredDigits.isEmpty ? .secondary : .primary)

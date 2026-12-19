@@ -209,6 +209,62 @@ struct VoWLANProbeAttempts {
 }
 
 enum VoWLANRouteCandidates {
+    /// Two different Android hotspots can reuse the same private IP and ports.
+    /// Array order cannot decide which device's credential to use.
+    static func ownerID(candidates: Set<String>, bound: String?, verified: String?) -> String? {
+        if let verified {
+            guard bound == nil || bound == verified,
+                  candidates.isEmpty || candidates.contains(verified) else { return nil }
+            return verified
+        }
+        if let bound { return candidates.contains(bound) ? bound : nil }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    /// One Android service can have two local listeners with different port pairs.
+    /// Keep both until subnet selection, retaining the overlay as a separate fallback.
+    static func advertisedAgents(_ field: (String) -> String?) -> [VoWLANDiscoveredAgent] {
+        func endpoint(_ prefix: String) -> VoWLANEndpoint? {
+            guard let host = field(prefix + "host"),
+                  let control = field(prefix + "control_port").flatMap(UInt16.init),
+                  let pcm = field(prefix + "pcm_port").flatMap(UInt16.init) else { return nil }
+            return try? VoWLANEndpoint(host: host, controlPort: control, pcmPort: pcm)
+        }
+        guard field("v") == "1", let primary = endpoint("") else { return [] }
+        let id = field("agent_id").flatMap { $0.isEmpty ? nil : $0 }
+        let name = field("device_name")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overlay = endpoint("alt_").flatMap { $0.host != primary.host ? $0 : nil }
+        var listeners = [primary]
+        // A legacy synthetic ID is bound to one address. Never merge other
+        // advertised LAN addresses into it without a stable Android agent ID.
+        if id != nil, let lan = endpoint("lan_"), lan.host != primary.host, lan.host != overlay?.host,
+           !VoWLANNetworkRoutePolicy.isOverlayHost(lan.host) {
+            listeners.append(lan)
+        }
+        return listeners.map {
+            VoWLANDiscoveredAgent(
+                id: id ?? "vowlan-\(primary.host)-\(primary.controlPort)",
+                endpoint: $0, deviceName: name?.isEmpty == false ? name! : "Android 手机",
+                manufacturer: field("manufacturer"), model: field("model"), phoneNumber: nil,
+                agentKind: field("agent_kind"), alternateEndpoint: overlay)
+        }
+    }
+
+    /// Use the same order for a just-failed probe and for a route already in
+    /// backoff. A TXT record only supplies candidates, never a verified route.
+    static func fallback(agentID: String?, advertised: [VoWLANDiscoveredAgent],
+                         manual: [VoWLANManualRoute], permits: (VoWLANEndpoint) -> Bool,
+                         canProbeLAN: (VoWLANEndpoint) -> Bool) -> VoWLANDiscoveredAgent? {
+        guard let agentID, !agentID.isEmpty else { return nil }
+        let samePhone = advertised.filter { $0.id == agentID }
+        let overlays = samePhone.compactMap(\.alternateEndpoint).filter(permits).map {
+            VoWLANManualRoute(agentID: agentID, host: $0.host, controlPort: $0.controlPort, pcmPort: $0.pcmPort)
+        }
+        let saved = manual.filter { $0.agentID == agentID && $0.endpoint.map(permits) == true }
+        return merge(discovered: samePhone.filter { permits($0.endpoint) }, manual: overlays + saved,
+                     live: [], preferred: nil, canProbeLAN: canProbeLAN).first
+    }
+
     /// The legacy manual store keeps only one plaintext address per agent.
     /// Recover every saved private address too, including older Tailnet pairings.
     /// Historical TLS entries are not enabled unless explicitly configured.
@@ -371,6 +427,40 @@ enum VoWLANAvailability: Equatable, Sendable {
     /// 拨号动作会在真正发起前重新执行签名健康检查，因此 UI 只需确认该端点
     /// 曾验证成功；不能用 10 秒的严格建链时效永久禁用拨号按钮。
     var allowsCallAttempt: Bool { isOnlineForDisplay }
+}
+
+/// Rediscovery is not a disconnect. A verified endpoint stays online in the
+/// UI while a stale health proof is refreshed; only a failed probe may revoke it.
+enum VoWLANReprobeDisplayPolicy {
+    static func preservesVerified(_ availability: VoWLANAvailability,
+                                  for endpoint: VoWLANEndpoint,
+                                  identityResolved: Bool) -> Bool {
+        availability.endpoint == endpoint && availability.isOnlineForDisplay && identityResolved
+    }
+}
+
+/// Coalesce empty Bonjour snapshots without extending the grace period.
+/// Cancellation releases the slot synchronously, before another snapshot can arrive.
+@MainActor
+final class VoWLANDisappearanceCheck {
+    private(set) var pending: Task<Void, Never>?
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    func schedule(after delay: Duration = .seconds(8), check: @escaping @MainActor () async -> Void) {
+        guard pending == nil else { return }
+        pending = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            // Clear before awaiting the probe. An older callback must never
+            // remove a newer timer scheduled while its probe was in flight.
+            self.pending = nil
+            await check()
+        }
+    }
 }
 
 enum ConnectionStatusHeadline {
@@ -622,6 +712,27 @@ final class VoWLANController: ObservableObject {
               verifiedIdentity?.endpoint == endpoint else { return nil }
         return verifiedIdentity?.agentID
     }
+
+    /// This selects a credential, not proof of liveness. Callers must still
+    /// check availability or perform a signed health check before using it.
+    func resolvedAgentID(for endpoint: VoWLANEndpoint) -> String? {
+        var ids = Set(discoveredAgents.filter { $0.endpoint == endpoint }.map(\.id))
+        if ids.isEmpty {
+            ids = Set(permittedSavedRoutes.filter { $0.endpoint == endpoint }.map(\.agentID))
+        }
+        guard let id = VoWLANRouteCandidates.ownerID(candidates: ids,
+            bound: AndroidAgentBindingPreference.selected(), verified: verifiedAgentIDForDisplay(at: endpoint)),
+            PairedAndroidDeviceStore.permits(id),
+            !VoWLANPairingRecordStore.isExcluded(agentID: id, endpoint: endpoint) else { return nil }
+        return id
+    }
+
+    func allowsLegacyCredential(for endpoint: VoWLANEndpoint, agentID expectedID: String) -> Bool {
+        !endpoint.usesTLS && !discoveredAgents.contains {
+            $0.endpoint == endpoint && $0.id != expectedID
+        } && !permittedSavedRoutes.contains { $0.endpoint == endpoint && $0.agentID != expectedID }
+    }
+
     var callInProgress: () -> Bool = { false }
     var onNetworkRecoveryVerified: (() -> Void)?
 
@@ -634,11 +745,20 @@ final class VoWLANController: ObservableObject {
     private var browser: NWBrowser?
     private var browserLifecycle = VoWLANBrowserLifecycle()
     private var recoveryGate = VoWLANRecoveryGate()
-    private var discoveredEndpoint: VoWLANEndpoint?
+    private var discoveredEndpoint: VoWLANEndpoint? {
+        // Even reselecting the same endpoint ends its previous disappearance.
+        didSet { disappearanceCheck.cancel() }
+    }
     private var latestBonjourAgents: [VoWLANDiscoveredAgent] = []
-    private var disappearanceTask: Task<Void, Never>?
+    private let disappearanceCheck = VoWLANDisappearanceCheck()
     private var identityEpoch: UInt64 = 0 {
-        didSet { probeFlight.cancel(); verifiedIdentity = nil; endpointFailures.removeAll(); preferredVerifiedEndpoint = nil }
+        didSet {
+            disappearanceCheck.cancel()
+            probeFlight.cancel()
+            verifiedIdentity = nil
+            endpointFailures.removeAll()
+            preferredVerifiedEndpoint = nil
+        }
     }
     private var endpointFailures: [VoWLANEndpoint: (count: Int, retry: Date)] = [:]
     private var preferredVerifiedEndpoint: VoWLANEndpoint?
@@ -730,9 +850,12 @@ final class VoWLANController: ObservableObject {
 
     func bind(to agentID: String?) {
         AndroidAgentBindingPreference.set(agentID)
+        guard !callInProgress() else { return }
+        // The caller can already have updated the preference. Invalidate even
+        // if both phones have the same endpoint and the previous probe is live.
+        identityEpoch &+= 1
         let selected = agentID.flatMap { id in discoveredAgents.first(where: { $0.id == id }) }
         if let selected {
-            disappearanceTask?.cancel()
             discoveredEndpoint = selected.endpoint
             availability = .discovered(selected.endpoint, at: Date())
             Task { await probeNow() }
@@ -796,11 +919,14 @@ final class VoWLANController: ObservableObject {
             using: parameters
         )
         active.browseResultsChangedHandler = { [weak self] results, _ in
-            let parsed = results.compactMap(Self.parseAgent)
+            let parsed = results.flatMap(Self.parseAgents)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.browserLifecycle.accepts(generation) else { return }
                 self.latestBonjourAgents = parsed.filter { PairedAndroidDeviceStore.permits($0.id) }
+                // The active call is pinned to its authenticated listener even
+                // when Android adds a second interface or withdraws the first.
+                if self.callInProgress(), self.discoveredEndpoint != nil { return }
                 let agents = self.mergingManualRoutes(with: self.latestBonjourAgents)
                 let endpoints = Set(agents.map(\.endpoint))
                 self.discoveredAgents = agents.sorted {
@@ -814,9 +940,15 @@ final class VoWLANController: ObservableObject {
                     ?? (bound == nil ? self.discoveredEndpoint.flatMap { endpoints.contains($0) ? $0 : nil } : nil)
                     ?? (bound == nil ? agents.first?.endpoint : nil)
                 if let endpoint {
-                    self.disappearanceTask?.cancel()
                     self.discoveredEndpoint = endpoint
-                    if self.availability.endpoint == endpoint, self.availability.isReady() { return }
+                    if VoWLANReprobeDisplayPolicy.preservesVerified(
+                        self.availability, for: endpoint,
+                        identityResolved: self.resolvedAgentID(for: endpoint) != nil) {
+                        // A repeated Bonjour result is not a disconnect. Preserve
+                        // verified UI state while refreshing an old health proof.
+                        if !self.availability.isReady() { await self.probeNow() }
+                        return
+                    }
                     self.availability = .discovered(endpoint, at: Date())
                     await AgentVerboseTraceRecorder.shared.recordEvent(
                         source: "ios", category: "vowlan", phase: "discovered",
@@ -879,8 +1011,6 @@ final class VoWLANController: ObservableObject {
         networkMonitor?.cancel()
         networkMonitor = nil
         identityEpoch &+= 1
-        disappearanceTask?.cancel()
-        disappearanceTask = nil
         browserLifecycle.stop()
         stopCurrentBrowser()
         discoveredEndpoint = nil
@@ -888,20 +1018,19 @@ final class VoWLANController: ObservableObject {
     }
 
     private func scheduleDisappearanceCheck(generation: UInt64) {
-        guard disappearanceTask == nil else { return }
-        disappearanceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(8))
-            guard let self, !Task.isCancelled,
-                  self.browserLifecycle.accepts(generation) else { return }
-            self.disappearanceTask = nil
-            if let endpoint = self.discoveredEndpoint {
+        disappearanceCheck.schedule { [weak self] in
+            guard let self, self.browserLifecycle.accepts(generation),
+                  !self.callInProgress(), let endpoint = self.discoveredEndpoint else { return }
+            if !VoWLANReprobeDisplayPolicy.preservesVerified(
+                self.availability, for: endpoint, identityResolved: self.resolvedAgentID(for: endpoint) != nil) {
                 self.availability = .discovered(endpoint, at: Date())
-                await self.probeNow()
             }
+            await self.probeNow()
         }
     }
 
     private func stopCurrentBrowser() {
+        disappearanceCheck.cancel()
         let active = browser
         browser = nil
         active?.browseResultsChangedHandler = nil
@@ -910,8 +1039,15 @@ final class VoWLANController: ObservableObject {
     }
 
     func refreshAfterPairing() async {
+        guard !callInProgress() else { return }
+        remoteConfigurationGeneration &+= 1
+        guard ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected()).startsVoWLAN else {
+            stopBrowsing()
+            return
+        }
         restartBrowsing()
-        await probeNow()
+        // restartBrowsing starts the new probe itself. Waiting for an unrelated
+        // saved device to time out must not block the pairing confirmation.
     }
 
     func installManualRoute(_ route: VoWLANManualRoute) async throws {
@@ -922,6 +1058,10 @@ final class VoWLANController: ObservableObject {
         // a previous binding makes selected() keep probing the old address and
         // the freshly paired Tailscale gateway looks unreachable.
         AndroidAgentBindingPreference.set(route.agentID)
+        guard ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected()).startsVoWLAN else {
+            stopBrowsing()
+            return
+        }
         restartBrowsing()
         await probeNow()
         if !availability.isOnlineForDisplay {
@@ -1195,34 +1335,21 @@ final class VoWLANController: ObservableObject {
         guard let endpoint = availability.endpoint ?? discoveredEndpoint else { return }
         var attempts = attempts
         guard !Task.isCancelled, attempts.begin(endpoint) else { return }
-        if let failure = endpointFailures[endpoint], failure.retry > Date() {
-            guard !callInProgress() else { return }
-            let agent = expectedAgentID ?? discoveredAgents.first { $0.endpoint == endpoint }?.id
-                ?? manualRoute(for: endpoint)?.agentID
-            let candidate = discoveredAgents.first { $0.id == agent && $0.endpoint != endpoint
-                && attempts.permits($0.endpoint) && (endpointFailures[$0.endpoint]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate }?.endpoint
-                ?? VoWLANRouteCandidates.orderedRoutes(permittedSavedRoutes, canProbeLAN: canProbeLAN).first { route in
-                    route.agentID == agent && route.endpoint.map { candidate in
-                        candidate != endpoint && attempts.permits(candidate)
-                            && (endpointFailures[candidate]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate
-                    } == true
-                }?.endpoint
-                ?? discoveredAgents.first { $0.endpoint == endpoint }?.alternateEndpoint
-            if let candidate, attempts.permits(candidate),
-               (endpointFailures[candidate]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate {
-                selectFallback(candidate); availability = .discovered(candidate, at: Date())
-                await probeNow(attempts: attempts, expectedAgentID: agent)
+        let epoch = identityEpoch
+        guard let expectedID = expectedAgentID ?? resolvedAgentID(for: endpoint),
+              AndroidAgentBindingPreference.permits(expectedID), PairedAndroidDeviceStore.permits(expectedID),
+              !VoWLANPairingRecordStore.isExcluded(agentID: expectedID, endpoint: endpoint) else { return }
+        if let failure = endpointFailures[endpoint],
+           failure.retry.timeIntervalSinceReferenceDate > Date().timeIntervalSinceReferenceDate {
+            if selectFallback(agentID: expectedID, attempts: attempts) {
+                await probeNow(attempts: attempts, expectedAgentID: expectedID)
             }
             return
         }
-        let epoch = identityEpoch
-        let expectedID = expectedAgentID ?? discoveredAgents.first { $0.endpoint == endpoint }?.id
-            ?? manualRoute(for: endpoint)?.agentID
-        if let expectedID, VoWLANPairingRecordStore.isExcluded(agentID: expectedID, endpoint: endpoint) { return }
+        let allowLegacy = allowsLegacyCredential(for: endpoint, agentID: expectedID)
         let credential = await Task.detached {
-            let scoped = expectedID.flatMap { VoWLANCredentialStore.load(agentID: $0) }
-            // A remote gateway must never fall back to another device's legacy key.
-            return scoped ?? (endpoint.usesTLS ? nil : VoWLANCredentialStore.load())
+            // Never borrow a global key for TLS or a shared hotspot address.
+            VoWLANCredentialStore.load(agentID: expectedID) ?? (allowLegacy ? VoWLANCredentialStore.load() : nil)
         }.value
         guard !Task.isCancelled, epoch == identityEpoch, discoveredEndpoint == endpoint else { return }
         guard let credential else {
@@ -1283,10 +1410,19 @@ final class VoWLANController: ObservableObject {
                 }
                 return
             }
-            if let expectedID, endpoint.usesTLS || VoWLANCredentialStore.load(agentID: expectedID) != nil {
+            // A fresh pairing can rotate the credential while this request is
+            // in flight, including when the same host and ports are reused.
+            guard AndroidAgentBindingPreference.permits(expectedID) else { return }
+            let current = VoWLANCredentialStore.load(agentID: expectedID)
+            if let current, current != credential { return }
+            if !allowLegacy || current != nil || expectedAgentID != nil {
                 guard identity.agentID == expectedID,
                       VoWLANHealthProof.verify(identity.identityProof, nonce: nonce,
                         agentID: expectedID, credential: credential) else { throw VoWLANControllerError.authenticationFailed }
+            } else if let id = identity.agentID, id != expectedID,
+                      expectedID != "vowlan-\(endpoint.host)-\(endpoint.controlPort)" {
+                // Only a pre-agent-ID Bonjour record may acquire its real ID.
+                throw VoWLANControllerError.authenticationFailed
             }
             if let route = manualRoute(for: endpoint, agentID: expectedID), identity.agentID != route.agentID {
                 throw VoWLANControllerError.authenticationFailed
@@ -1298,14 +1434,19 @@ final class VoWLANController: ObservableObject {
                 availability = .discovering
                 return
             }
-            if endpoint.usesTLS && expectedID == nil { throw VoWLANControllerError.authenticationFailed }
-            if let index = discoveredAgents.firstIndex(where: { $0.endpoint == endpoint }) {
+            if let index = discoveredAgents.firstIndex(where: { $0.endpoint == endpoint && $0.id == expectedID }) {
                 let previous = discoveredAgents[index]
                 discoveredAgents[index] = previous.refreshed(with: identity)
             }
             if let id = identity.agentID,
                VoWLANHealthProof.verify(identity.identityProof, nonce: nonce, agentID: id, credential: credential) {
                 verifiedIdentity = (endpoint, id)
+                // A successful, signed overlay fallback can be reused away from
+                // this LAN. Never persist a route based on an advertisement alone.
+                if latestBonjourAgents.contains(where: { $0.id == id && $0.alternateEndpoint == endpoint }) {
+                    VoWLANPairingRecordStore.remember(agentID: id, credential: credential,
+                        endpoint: endpoint, deviceName: identity.deviceName, replaceSameHost: true)
+                }
             } else { verifiedIdentity = nil }
             endpointFailures.removeValue(forKey: endpoint)
             preferredVerifiedEndpoint = endpoint
@@ -1327,57 +1468,8 @@ final class VoWLANController: ObservableObject {
                          "pcm_port": String(endpoint.pcmPort)], isFailure: true)
             guard !Task.isCancelled, epoch == identityEpoch, discoveredEndpoint == endpoint,
                   probeGeneration.accepts(probe), !callInProgress() else { return }
-            // LAN Bonjour discovery does not cross networks; when it stops responding,
-            // use another saved direct address for the SAME phone (Tailscale/VPN).
-            let failedAgent = discoveredAgents.first(where: { $0.endpoint == endpoint })
-            let agentID = expectedID ?? failedAgent?.id ?? AndroidAgentBindingPreference.selected()
-            if let advertised = failedAgent?.alternateEndpoint, attempts.permits(advertised),
-               (endpointFailures[advertised]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate {
-                // Persist the advertised Tailscale listener so the choice survives the
-                // next Bonjour result and a cold start without the LAN advertisement.
-                if let agentID, PairedAndroidDeviceStore.permits(agentID) {
-                    try? VoWLANManualRouteStore.save(VoWLANManualRoute(
-                        agentID: agentID, host: advertised.host,
-                        controlPort: advertised.controlPort, pcmPort: advertised.pcmPort))
-                }
-                selectFallback(advertised)
-                availability = .discovered(advertised, at: Date())
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "vowlan", phase: "fallback",
-                    title: "VoWLAN 切换到 Android 通告的 Tailscale 地址",
-                    fields: ["host": advertised.host, "control_port": String(advertised.controlPort)]
-                )
-                guard !Task.isCancelled, epoch == identityEpoch, discoveredEndpoint == advertised,
-                      probeGeneration.accepts(probe), !callInProgress() else { return }
-                await probeNow(attempts: attempts, expectedAgentID: agentID)
-                return
-            }
-            if let alternate = VoWLANRouteCandidates.alternateManualRoute(
-                VoWLANRouteCandidates.orderedRoutes(permittedSavedRoutes, canProbeLAN: canProbeLAN).filter {
-                    PairedAndroidDeviceStore.permits($0.agentID)
-                        && $0.endpoint.map { attempts.permits($0) && (endpointFailures[$0]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate } == true
-                },
-                agentID: agentID, failed: endpoint
-            )?.endpoint, attempts.permits(alternate) {
-                selectFallback(alternate)
-                availability = .discovered(alternate, at: Date())
-                await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "vowlan", phase: "fallback",
-                    title: "VoWLAN 切换到已保存直连地址",
-                    fields: ["host": alternate.host, "control_port": String(alternate.controlPort)]
-                )
-                guard !Task.isCancelled, epoch == identityEpoch, discoveredEndpoint == alternate,
-                      probeGeneration.accepts(probe), !callInProgress() else { return }
-                await probeNow(attempts: attempts, expectedAgentID: agentID)
-                return
-            }
-            if let saved = manualRoute(for: endpoint, agentID: agentID),
-               let alternate = latestBonjourAgents.first(where: { $0.id == saved.agentID && attempts.permits($0.endpoint) }) {
-                // Change preferred route before merging, so the saved old-IP
-                // manual route cannot hide this agent's newly discovered endpoint.
-                selectFallback(alternate.endpoint)
-                availability = .discovered(alternate.endpoint, at: Date())
-                await probeNow(attempts: attempts, expectedAgentID: agentID)
+            if selectFallback(agentID: expectedID, attempts: attempts) {
+                await probeNow(attempts: attempts, expectedAgentID: expectedID)
                 return
             }
             // Only exhaust the phone's candidate routes before publishing a
@@ -1391,13 +1483,32 @@ final class VoWLANController: ObservableObject {
         }
     }
 
-    private func selectFallback(_ endpoint: VoWLANEndpoint) {
-        discoveredEndpoint = endpoint
-        // Keep the candidate's device/key and LocalDeviceDirectory in sync with the
-        // selected route, even before its asynchronous health probe completes.
-        discoveredAgents = VoWLANRouteCandidates.merge(discovered: latestBonjourAgents,
-            manual: permittedSavedRoutes,
-            live: permittedLiveAgents, preferred: endpoint, canProbeLAN: canProbeLAN)
+    private func selectFallback(agentID: String?, attempts: VoWLANProbeAttempts) -> Bool {
+        guard !callInProgress(), let agentID, PairedAndroidDeviceStore.permits(agentID) else { return false }
+        let now = Date().timeIntervalSinceReferenceDate
+        guard let next = VoWLANRouteCandidates.fallback(agentID: agentID, advertised: latestBonjourAgents,
+            manual: permittedSavedRoutes, permits: { endpoint in
+                attempts.permits(endpoint)
+                    && (endpointFailures[endpoint]?.retry ?? .distantPast).timeIntervalSinceReferenceDate <= now
+                    && !VoWLANPairingRecordStore.isExcluded(agentID: agentID, endpoint: endpoint)
+            }, canProbeLAN: canProbeLAN) else { return false }
+        // Publish one unverified candidate for this peer only. Never copy a phone
+        // number or online state from the failed listener to its replacement.
+        discoveredEndpoint = next.endpoint
+        availability = .discovered(next.endpoint, at: Date())
+        if let index = discoveredAgents.firstIndex(where: { $0.id == agentID }) {
+            discoveredAgents[index] = next
+        } else {
+            discoveredAgents.append(next)
+        }
+        Task {
+            await AgentVerboseTraceRecorder.shared.recordEvent(
+                source: "ios", category: "vowlan", phase: "fallback",
+                title: "VoWLAN 正在验证同一设备的其他地址",
+                fields: ["host": next.endpoint.host, "control_port": String(next.endpoint.controlPort)]
+            )
+        }
+        return true
     }
 
     nonisolated static func apply(_ signed: VoWLANSignedRequest, to request: inout URLRequest) {
@@ -1407,31 +1518,8 @@ final class VoWLANController: ObservableObject {
         request.setValue(signed.signature, forHTTPHeaderField: "X-AirSIM-VoWLAN-Signature")
     }
 
-    private nonisolated static func parseAgent(_ result: NWBrowser.Result) -> VoWLANDiscoveredAgent? {
-        guard case let .bonjour(record) = result.metadata,
-              record["v"] == "1", let host = record["host"],
-              let controlText = record["control_port"], let control = UInt16(controlText),
-              let pcmText = record["pcm_port"], let pcm = UInt16(pcmText) else { return nil }
-        guard let endpoint = try? VoWLANEndpoint(host: host, controlPort: control, pcmPort: pcm) else {
-            return nil
-        }
-        let fallbackID = "vowlan-\(host)-\(control)"
-        let deviceName = record["device_name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var alternate: VoWLANEndpoint?
-        if let altHost = record["alt_host"], altHost != host,
-           let altControl = record["alt_control_port"].flatMap(UInt16.init),
-           let altPCM = record["alt_pcm_port"].flatMap(UInt16.init) {
-            alternate = try? VoWLANEndpoint(host: altHost, controlPort: altControl, pcmPort: altPCM)
-        }
-        return VoWLANDiscoveredAgent(
-            id: record["agent_id"]?.isEmpty == false ? record["agent_id"]! : fallbackID,
-            endpoint: endpoint,
-            deviceName: deviceName?.isEmpty == false ? deviceName! : "Android 手机",
-            manufacturer: record["manufacturer"],
-            model: record["model"],
-            phoneNumber: nil,
-            agentKind: record["agent_kind"],
-            alternateEndpoint: alternate
-        )
+    private nonisolated static func parseAgents(_ result: NWBrowser.Result) -> [VoWLANDiscoveredAgent] {
+        guard case let .bonjour(record) = result.metadata else { return [] }
+        return VoWLANRouteCandidates.advertisedAgents { record[$0] }
     }
 }

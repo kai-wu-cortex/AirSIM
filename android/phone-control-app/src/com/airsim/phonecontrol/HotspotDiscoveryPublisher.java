@@ -54,7 +54,7 @@ final class HotspotDiscoveryPublisher implements AutoCloseable {
                 retries.remove(host);
                 BridgeLog.info("vowlan_hotspot_discovery_started host=" + host);
             } catch (IOException | RuntimeException error) {
-                if (pending != null) try { pending.close(); } catch (IOException ignored) {}
+                closeOne(pending);
                 BridgeLog.error("vowlan_hotspot_discovery_failed", error);
             }
         }
@@ -67,6 +67,6 @@ final class HotspotDiscoveryPublisher implements AutoCloseable {
     }
 
     private static void closeOne(JmDNS dns) {
-        if (dns != null) try { dns.close(); } catch (IOException ignored) {}
+        if (dns != null) try { dns.close(); } catch (IOException | RuntimeException ignored) {}
     }
 }

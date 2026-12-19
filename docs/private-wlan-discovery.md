@@ -1,8 +1,7 @@
 # Private Wi-Fi and hotspot discovery
 
-Ported to Android 0.9.10 (build 156) from the 0.9.9 (build 150) fix.
-Retain private WLAN/AP listeners and
-promote existing sockets. Publish a separate interface-bound JmDNS service for
+Android 0.9.12 (build 160) owns the listeners in VoWLANGatewaySet.
+Keep that lifecycle and use DirectGatewayRoutes to find the actual ports. Publish a separate interface-bound JmDNS service for
 each live local gateway, with its actual host/ports and an address-specific
 service name. Keep unchanged publishers; remove stale routes and retry failed
 addresses independently. System NSD prefers the upstream Wi-Fi address; the
@@ -29,7 +28,23 @@ This revision replaces the hotspot-only behavior originally proposed in #60.
 It does not import unrelated changes from #47. Carrier/OLC removal is an
 unproven trigger, not an established cause or irreversible fault.
 
-## Build 156 verification
+## Build 160 verification
+
+- 22 listener planning checks, 27 discovery checks with a fake JmDNS boundary
+  and 13 multicast lease checks passed. The upstream gateway reconciliation
+  and network recovery suites also passed.
+- On realme GT5 Pro (Android 14), an on-device mDNS query on each of wlan0
+  and wlan2 returned the current local address and both live ports while
+  upstream Wi-Fi and the hotspot were enabled together. This checks local
+  publication, not reception from another client on an isolated network.
+- A separate Wi-Fi VoWLAN call with the combined #60 and #62 test APK carried
+  duplex audio for about 62 seconds. A PCM connection was rejected before the
+  successful session. No handover during that call was tested.
+- DirectPCMIntegrationTests failed once on Windows at the initial-handshake
+  retry. Four subsequent Windows and three WSL runs passed unchanged. No
+  causal link between the synthetic failure and the device event is known.
+
+## Previous build 156 verification
 
 This port retains the upstream pairing registration proof, Standalone audio
 bridge readiness check and call-scoped PCM recovery. It also keeps all tests

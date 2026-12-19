@@ -11,7 +11,10 @@ const options = {
   modules:["index.mjs",...readdirSync(sourceRoot).filter(f=>f.endsWith(".mjs") && f!=="index.mjs")]
     .map(f=>({type:"ESModule",path:join(sourceRoot,f)})),
   compatibilityDate:"2026-08-01",
-  durableObjects:{COMMANDS:{className:"DeviceCommandSession",useSQLite:true}},
+  durableObjects:{
+    COMMANDS:{className:"DeviceCommandSession",useSQLite:true},
+    MEDIA:{className:"CallMediaSession",useSQLite:true},
+  },
 };
 const runtime = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
 const sockets=[];
@@ -40,6 +43,43 @@ try {
   assert.equal(replacement.messages.length<=1,true);
   assert.equal(b.socket.readyState,1);
   console.log("Local workerd routing integration passed: coexistence, concurrent dedup, wrong-agent pull/completion, replacement isolation");
+
+  const callUUID = "94ee2ef9-a048-4397-8fbf-7072ca3222be";
+  const media = env.MEDIA.get(env.MEDIA.idFromName(callUUID));
+  async function connectMedia(role) {
+    const response = await media.fetch("https://internal/session", {
+      headers: { upgrade: "websocket", "x-airsim-role": role, "x-airsim-call-uuid": callUUID },
+    });
+    assert.equal(response.status, 101);
+    const socket = response.webSocket;
+    const received = [];
+    socket.addEventListener("message", ({ data }) => {
+      received.push(typeof data === "string" ? JSON.parse(data) : data.byteLength);
+    });
+    socket.accept();
+    sockets.push(socket);
+    return { socket, received };
+  }
+  async function waitUntil(check) {
+    for (let i = 0; i < 80; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail("Timed out waiting for local media relay");
+  }
+  const agent = await connectMedia("agent");
+  const iphone = await connectMedia("iphone");
+  iphone.socket.send(new ArrayBuffer(320));
+  iphone.socket.send(JSON.stringify({ action: "answer" }));
+  await waitUntil(() => agent.received.some(v => v.action === "answer"));
+  assert.ok(!agent.received.includes(320));
+  iphone.socket.send(new ArrayBuffer(320));
+  agent.socket.send(new ArrayBuffer(320));
+  await waitUntil(() => agent.received.includes(320) && iphone.received.includes(320));
+  const next = await connectMedia("iphone");
+  next.socket.send(new ArrayBuffer(640));
+  await waitUntil(() => agent.received.includes(640));
+  console.log("Local workerd media integration passed: owner required, duplex PCM, replacement inheritance");
 } finally {
   for(const socket of sockets) try {socket.close(1000,"test done");}catch{}
   await runtime.dispose();

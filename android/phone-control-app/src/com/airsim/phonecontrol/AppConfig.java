@@ -54,8 +54,29 @@ public final class AppConfig {
     }
 
     static String callAudioVolumePolicy(Context context) {
+        if (handsfreeRoute(context) == HandsfreeHello.Route.MIXED) return "isolate_local";
         return LocalOutputMuteController.remotePolicy(callAudioVolumeSelection(context),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL);
+    }
+
+    private static final String MIXED_UPLINK = "virtual_handsfree_mixed_uplink_v1";
+
+    static boolean supportsMixedUplink(Context context) {
+        boolean debug = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        return HandsfreeHello.Route.supportsMixed(android.os.Build.VERSION.SDK_INT,
+                RuntimeMode.isStandalone(context), android.os.Build.MODEL, debug);
+    }
+
+    static HandsfreeHello.Route handsfreeRoute(Context context) {
+        // Older volume/isolation preferences must never opt a phone into microphone mute.
+        boolean optedIn = preferences(context).getBoolean(MIXED_UPLINK, false);
+        if (!optedIn) return HandsfreeHello.Route.SYSTEM;
+        return HandsfreeHello.Route.select(supportsMixedUplink(context), virtualHandsfree(context), optedIn);
+    }
+
+    static void mixedUplink(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean(MIXED_UPLINK,
+                enabled && virtualHandsfree(context) && supportsMixedUplink(context)).apply();
     }
 
     static boolean virtualHandsfree(Context context) {
@@ -64,7 +85,9 @@ public final class AppConfig {
     }
 
     static void virtualHandsfree(Context context, boolean enabled) {
-        preferences(context).edit().putBoolean("virtual_handsfree", enabled).apply();
+        var editor = preferences(context).edit().putBoolean("virtual_handsfree", enabled);
+        if (!enabled) editor.remove(MIXED_UPLINK);
+        editor.apply();
     }
 
     public static String mode(Context context) {

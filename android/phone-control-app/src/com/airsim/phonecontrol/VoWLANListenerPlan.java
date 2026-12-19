@@ -1,8 +1,11 @@
 package com.airsim.phonecontrol;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
-/** Keeps an available listener stable while serving other private Wi-Fi/AP interfaces. */
+/** Use only the ports of live gateway pairs. Gateway ownership remains in VoWLANGatewaySet. */
 final class VoWLANListenerPlan {
     private VoWLANListenerPlan() {}
 
@@ -12,35 +15,28 @@ final class VoWLANListenerPlan {
                 && VoWLANNetworkPolicy.isVoWLANInterface(name, host);
     }
 
-    static String primary(String current, String preferred, List<String> available) {
-        if (current != null && available.contains(current)) return current;
-        if (preferred != null && available.contains(preferred)) return preferred;
-        return available.isEmpty() ? null : available.get(0);
+    static Map<String, DirectGatewayRoutes.Ports> liveRoutes(
+            List<VoWLANGatewaySet.Address> candidates, DirectGatewayRoutes routes) {
+        Map<String, DirectGatewayRoutes.Ports> live = new TreeMap<>();
+        for (var address : candidates) {
+            if (address.kind() != VoWLANGatewaySet.Kind.HOTSPOT
+                    && address.kind() != VoWLANGatewaySet.Kind.WIFI) continue;
+            var ports = routes.forHost(address.host());
+            if (ports != null) live.put(address.host(), ports);
+        }
+        return Map.copyOf(live);
     }
 
-    static boolean retainAdditional(String host, List<String> wanted, String nextPrimary) {
-        return wanted.contains(host) || host.equals(nextPrimary);
-    }
-
-    // Hotspot-client test configuration: prefer a live local interface distinct
-    // from the Wi-Fi client interfaces identified by ConnectivityManager.
-    static String advertised(String current, List<String> hosts, List<String> names,
-                             List<String> wifiClients) {
-        if (wifiClients.isEmpty()) return current; // No reliable upstream classification.
-        for (int i = 0; i < hosts.size(); i++) {
-            if (isLocalInterface(names.get(i), hosts.get(i)) && !wifiClients.contains(names.get(i)))
-                return hosts.get(i);
-        }
-        return current;
-    }
-    // System NSD normally publishes on the upstream Wi-Fi. APs get their own
-    // interface-bound record, each with its corresponding reachable host.
-    static String systemAdvertised(String current, List<String> hosts, List<String> names,
-                                   List<String> wifiClients) {
-        for (int i = 0; i < hosts.size(); i++) {
-            if (isLocalInterface(names.get(i), hosts.get(i)) && wifiClients.contains(names.get(i)))
-                return hosts.get(i);
-        }
-        return current;
+    // System NSD most often reaches the upstream Wi-Fi. Give it that endpoint
+    // first, while retaining the AP and overlay fields used by newer iOS clients.
+    static VoWLANGatewaySet.Announcement systemAnnouncement(
+            VoWLANGatewaySet.Announcement original, Map<String, DirectGatewayRoutes.Ports> live,
+            Set<String> clients) {
+        if (original.primary() == null || clients.isEmpty()) return original;
+        String host = live.keySet().stream().filter(clients::contains).min(String::compareTo).orElse(null);
+        if (host == null || host.equals(original.primary().host())) return original;
+        var ports = live.get(host);
+        var primary = new VoWLANGatewaySet.Endpoint(host, ports.controlPort(), ports.pcmPort());
+        return new VoWLANGatewaySet.Announcement(primary, original.primary(), original.overlay());
     }
 }

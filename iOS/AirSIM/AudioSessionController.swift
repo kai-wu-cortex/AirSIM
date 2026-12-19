@@ -225,6 +225,9 @@ final class AudioSessionController: ObservableObject {
     private var captureInstalled = false
     private var player: AVAudioPlayerNode?
     private var transport: NetworkPCMTransport?
+    var recordingTap: CallRecordingTap? {
+        active && transportReady && !receiveOnly ? transport?.recordingTap : nil
+    }
     private var encoder: VoicePCMEncoder?
     private let toneOutput: any CallToneOutput
     private var currentCallTone: CallTone?
@@ -828,6 +831,7 @@ final class AudioSessionController: ObservableObject {
                 output[frame] = Float(Int16(bitPattern: bits)) / 32_768
             }
         }
+        if !receiveOnly { transport?.recordingTap.append(pcm, side: .downlink) }
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) {
             [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1024,6 +1028,7 @@ private enum SynthesizedCallTone {
 
 /// 维护低延迟 TCP 字节流；每次连接尝试都生成新的认证握手。
 final class NetworkPCMTransport: @unchecked Sendable {
+    let recordingTap = CallRecordingTap()
     enum Event: Sendable {
         case connected
         case reconnecting
@@ -1113,6 +1118,7 @@ final class NetworkPCMTransport: @unchecked Sendable {
     }
 
     func stop() {
+        recordingTap.finish()
         queue.async { [self] in
             guard !stopped else { return }
             stopped = true
@@ -1122,11 +1128,12 @@ final class NetworkPCMTransport: @unchecked Sendable {
         }
     }
 
-    func sendPCM(_ pcm: Data) {
+    func sendPCM(_ pcm: Data, capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard !receiveOnly, !pcm.isEmpty else { return }
         queue.async { [self] in
             guard readyForPCM, let connection else { return }
             let attempt = generation
+            recordingTap.append(pcm, side: .uplink, at: capturedAt)
             connection.send(content: pcm, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
                 self.queue.async {

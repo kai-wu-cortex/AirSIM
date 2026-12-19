@@ -21,6 +21,9 @@ CP="$JSON_JAR:$ANDROID_JAR:$OUT:$BUILT"
 CP="$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR"
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$CP" -d "$OUT" \
   "$ROOT/test/android/content/SharedPreferences.java" \
+  "$ROOT/test/android/util/Base64.java" \
+  "$ROOT/src/com/airsim/phonecontrol/VoWLANPairingStore.java" \
+  "$ROOT/test/com/airsim/phonecontrol/VoWLANPairingStoreTests.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneAgentStore.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneSMSStore.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSRecentDeliveryIDs.java" \
@@ -28,3 +31,7 @@ CP="$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR"
   "$ROOT/test/com/airsim/phonecontrol/RegistrationE2EKeyTests.java"
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.PureLocalSMSStoreTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.RegistrationE2EKeyTests
+"$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$CP" -d "$OUT" \
+  "$ROOT/test/owned-dial/com/airsim/phonecontrol/AirSIMInCallService.java"
+CRYPTO_JAR=$(sh "$ROOT/crypto-dependency.sh")
+"$TASK_JAVA_HOME/bin/java" -ea -cp "$CP:$CRYPTO_JAR" com.airsim.phonecontrol.VoWLANPairingStoreTests

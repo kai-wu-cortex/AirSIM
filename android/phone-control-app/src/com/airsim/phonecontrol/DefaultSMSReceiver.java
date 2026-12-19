@@ -26,11 +26,13 @@ public final class DefaultSMSReceiver extends BroadcastReceiver {
             StringBuilder body = new StringBuilder();
             for (SmsMessage part : parts)
               if (part.getMessageBody() != null) body.append(part.getMessageBody());
+            String content = SMSNotificationFallback.unpad(body.toString());
+            if (content.isEmpty()) return;
             int sub = LocalSubscriptions.from(intent);
             long date = parts[0].getTimestampMillis();
             if (date <= 0) date = System.currentTimeMillis();
-            if (LocalSMSProvider.incoming(app, sender, body.toString(), date, sub))
-              LocalSMSNotifications.show(app, sender, body.toString(), sub);
+            if (LocalSMSProvider.incoming(app, sender, content, date, sub))
+              LocalSMSNotifications.show(app, sender, content, sub);
           } catch (Exception e) {
             pending.setResultCode(android.provider.Telephony.Sms.Intents.RESULT_SMS_GENERIC_ERROR);
             BridgeLog.error("local_sms_inbox_write_failed", e);

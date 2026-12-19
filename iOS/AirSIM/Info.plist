@@ -75,7 +75,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在三星热点内发现并安全配对 AirSIM 电话桥。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>用于通过 AirSIM VoWLAN 或云端模式进行双向语音通话。</string>
+	<string>用于 AirSIM 的局域网、蓝牙和云端语音通话。手动开启录音后，双方的通话音频会保存在此 iPhone 上。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSUserActivityTypes</key>

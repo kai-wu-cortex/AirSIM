@@ -41,6 +41,8 @@ public final class CloudCallManagerTests {
         cloudEarlyMediaTransitionsOnlyOnTelecomActive(1);
         cloudEarlyMediaTransitionsOnlyOnTelecomActive(2);
         cloudEarlyMediaTransitionsOnlyOnTelecomActive(3);
+        cloudEarlyMediaTransitionsOnlyOnTelecomActive(4);
+        uplinkRecoveryRespectsProgressHoldOwnershipAndBudget();
         System.out.println("CloudCallManagerTests passed");
     }
 
@@ -499,7 +501,7 @@ public final class CloudCallManagerTests {
              var server = new java.net.ServerSocket(0, 2, java.net.InetAddress.getLoopbackAddress())) {
             set(f.manager, "pcmEndpoint", new java.net.InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
             set(f.manager, "sessions", new QueuedExecutor());
-            if (scenario == 3) set(f.manager, "pcmClock", (java.util.function.LongSupplier)testClock::get);
+            if (scenario >= 3) set(f.manager, "pcmClock", (java.util.function.LongSupplier)testClock::get);
             Object session = f.active();
             var owner = controlSocket(mediaAnswer(answerCommand()));
             set(session, "webSocket", owner);
@@ -518,7 +520,7 @@ public final class CloudCallManagerTests {
             CallRepository.remove(other);
             threads.submit(() -> {
                 try {
-                    for (int index=0; index<2; index++) {
+                    for (int index=0; index<(scenario == 4 ? 3 : 2); index++) {
                         final java.net.Socket socket = server.accept();
                         final int attempt = index;
                         threads.submit(() -> {
@@ -527,6 +529,7 @@ public final class CloudCallManagerTests {
                                 if (attempt == 1 && scenario != 0) {
                                     duplexWaiting.countDown();
                                     allowDuplex.await();
+                                    if (scenario == 4) return; // Old recorder still owns the bridge, EOF before READY.
                                     if (scenario == 3) {
                                         testClock.addAndGet(46_000_000_000L);
                                         return; // Fail the handshake after the bounded retry deadline.
@@ -544,6 +547,7 @@ public final class CloudCallManagerTests {
             var run = session.getClass().getDeclaredMethod("runPCM", StandaloneWebSocket.class); run.setAccessible(true);
             var pump = threads.submit(() -> { try { run.invoke(session, owner); } catch (Exception e) { throw new RuntimeException(e); } });
             await(() -> owner.frames.get()>0, "early downlink frame");
+            check(PCMRelayTelemetry.sample(id).ingress().receiveOnly(), "early audio must be marked RX-only");
             check(hellos.get(0).equals("AIRSIMRX01\n"), "early bridge must be recvonly");
             check(owner.text.stream().anyMatch(v -> v.contains("early_media_ready_v1")), "capability ACK required");
             check(owner.text.stream().noneMatch(v -> v.contains("\"status\":\"active\"")), "PCM READY cannot manufacture ACTIVE");
@@ -565,6 +569,27 @@ public final class CloudCallManagerTests {
                     await(() -> { try { return field(session, "pcm") != null; } catch (Exception e) { throw new RuntimeException(e); } }, "duplex recovery");
                     check(RemoteCallAudioScope.SHARED.ownsCall(id), "recovered PCM keeps call ownership");
                 }
+                if (scenario == 4) {
+                    allowDuplex.countDown();
+                    await(() -> hellos.size() == 3 && "ready".equals(PCMRelayTelemetry.sample(id).phase()),
+                            "EOF at RX-only teardown must retry duplex on the same socket");
+                    check(hellos.get(2).equals("AIRSIMPCM1\n") && BridgeLog.read().contains("standalone_pcm_handoff_retry attempt=1"),
+                            "use the short handoff retry only for a transient duplex handshake failure");
+                    check(!PCMRelayTelemetry.sample(id).ingress().receiveOnly()
+                            && RemoteCallAudioScope.SHARED.ownsCall(id) && activeCount(owner) == 1,
+                            "duplex handoff keeps call ownership and does not duplicate ACTIVE");
+                    await(() -> {
+                        synchronized (session) {
+                            try { return field(session, "observedUplink") != null; }
+                            catch (Exception e) { throw new RuntimeException(e); }
+                        }
+                    }, "duplex begins monitoring only after READY");
+                    testClock.addAndGet(5_000_000_000L);
+                    await(() -> owner.text.stream().anyMatch(v -> v.contains("uplink_stalled")), "live pump asks the peer to resume");
+                    check(!owner.closed && RemoteCallAudioScope.SHARED.ownsCall(id)
+                            && owner.text.stream().filter(v -> v.contains("answer_ok")).count() == 1,
+                            "recovery does not re-answer or interrupt working downlink");
+                }
             }
             ((java.io.Closeable)session).close();
             check(!RemoteCallAudioScope.SHARED.ownsCall(id), "session close releases PCM and recovery owners");
@@ -572,6 +597,85 @@ public final class CloudCallManagerTests {
             pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
             check(field(session, "pcm")==null, "terminal must release bridge");
         } finally { allowDuplex.countDown(); CallRepository.remove(call); RuntimeMode.standalone=false; threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
+    }
+    private static void uplinkRecoveryRespectsProgressHoldOwnershipAndBudget() throws Exception {
+        var call = new android.telecom.Call(android.telecom.Call.STATE_ACTIVE, 1, "5550100");
+        String id = CallRepository.add(call);
+        var time = new java.util.concurrent.atomic.AtomicLong(1);
+        var up = new java.util.concurrent.atomic.AtomicLong();
+        var frames = new java.util.ArrayDeque<byte[]>();
+        var owner = new StandaloneWebSocket(() -> {
+            if (frames.isEmpty()) throw new java.io.EOFException();
+            return new StandaloneWebSocket.Message(2, frames.removeFirst());
+        });
+        try (var f = new Fixture(id); var pcm = new java.net.Socket()) {
+            Object session = f.active();
+            set(f.manager, "pcmClock", (java.util.function.LongSupplier)time::get);
+            set(session, "webSocket", owner);
+            set(session, "mediaStarted", true);
+            frames.add(new byte[320]); // In flight while the PCM socket changes.
+            frames.add(new byte[1]);
+            frames.add("ASPM".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            readControl(session, owner);
+            var pump = new CloudPCMMediaPump(java.io.InputStream.nullInputStream(), java.io.OutputStream.nullOutputStream(),
+                    frame -> {}, error -> {}, new QueuedExecutor());
+            pump.observe(null, null, up);
+            set(session, "mediaPump", pump);
+            set(session, "pcm", pcm);
+            var poll = session.getClass().getDeclaredMethod("checkUplink", StandaloneWebSocket.class,
+                    java.net.Socket.class, java.util.concurrent.atomic.AtomicLong.class);
+            poll.setAccessible(true);
+            poll.invoke(session, owner, pcm, up);
+            for (int i = 0; i < 2; i++) {
+                time.addAndGet(5_000_000_000L);
+                frames.add(i == 0 ? new byte[320] : java.nio.ByteBuffer.allocate(340)
+                        .putInt(0x4153504d).put((byte)1).put((byte)0).putShort((short)20).array());
+                readControl(session, owner);
+                poll.invoke(session, owner, pcm, up);
+            }
+            check(up.get() == 640 && owner.text.isEmpty(), "raw and framed silence are valid uplink");
+            call.setStateForTest(android.telecom.Call.STATE_HOLDING);
+            time.addAndGet(10_000_000_000L);
+            poll.invoke(session, owner, pcm, up);
+            call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+            poll.invoke(session, owner, pcm, up);
+            time.addAndGet(4_999_999_999L);
+            poll.invoke(session, owner, pcm, up);
+            check(owner.text.isEmpty(), "held time is excluded and resume starts a full grace period");
+            time.incrementAndGet();
+            var replacement = controlSocket(new JSONObject());
+            set(session, "webSocket", replacement);
+            poll.invoke(session, owner, pcm, up);
+            check(owner.text.isEmpty() && replacement.text.isEmpty(), "stale owner cannot send on either socket");
+            set(session, "webSocket", owner);
+            poll.invoke(session, owner, pcm, up);
+            poll.invoke(session, owner, pcm, up);
+            check(owner.text.size() == 2, "only one recovery pair in five seconds");
+            check(BridgeLog.read().contains("ws_rx_packets=5 ws_invalid_packets=2 ws_transition_drop=1 ws_accepted_packets=2"),
+                    "ingress counters distinguish invalid frames, transition drops and silence");
+            for (int i = 0; i < 2; i++) {
+                var status = new JSONObject(owner.text.get(i));
+                check((i == 0 ? "active" : "uplink_stalled").equals(status.getString("status"))
+                                && status.getString("call_id").equals("new-cloud-call")
+                                && status.getString("call_uuid").equals(field(f.descriptor, "callUUID"))
+                                && status.getLong("generation") == 1,
+                        "peer sees ordered recovery statuses with the exact call identity");
+            }
+            set(session, "webSocket", replacement);
+            var newUp = new java.util.concurrent.atomic.AtomicLong();
+            replacement.afterTextWrite = () -> {
+                check(!Thread.holdsLock(session), "a stalled network write must not block call cleanup");
+                newUp.addAndGet(320); // Peer resumed as soon as ACTIVE reached it.
+                replacement.afterTextWrite = null;
+            };
+            for (int i = 0; i < 6; i++) {
+                time.addAndGet(5_000_000_000L);
+                poll.invoke(session, replacement, pcm, newUp);
+            }
+            check(activeCount(replacement) == 2 && !replacement.closed, "three-attempt call budget survives reconnection");
+            check(replacement.text.size() == 3 && replacement.text.get(2).contains("uplink_stalled"),
+                    "progress during ACTIVE suppresses a stale recovery hint");
+        } finally { CallRepository.remove(call); }
     }
     private static void await(java.util.function.BooleanSupplier ready, String description) throws Exception {
         long until=System.nanoTime()+3_000_000_000L;

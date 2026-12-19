@@ -13,6 +13,7 @@ public final class OwnedDialGatewayTests {
         try { unpublishedCallNeverReturnsUnownedSuccess(); }
         catch (Throwable failure) { if (first == null) first = failure; failure.printStackTrace(); }
         if (first != null) throw new AssertionError("owned dial regressions failed", first);
+        answerProtectsOnlyTheOriginalCall();
         System.out.println("OwnedDialGatewayTests passed");
     }
     private static void unpublishedCallNeverReturnsUnownedSuccess() throws Exception {
@@ -33,6 +34,7 @@ public final class OwnedDialGatewayTests {
             check(result.optString("error").equals("owned_dial_receipt_unavailable"), "timeout must not masquerade as unsupported peer");
             check(dials[0] == 1, "an uncertain dial must never be repeated");
             check(call.getState() == android.telecom.Call.STATE_DISCONNECTED, "receipt timeout must retire only the exact created call");
+            awaitReleased(gateway, "failed publication left the listener busy");
             var replacement = new android.telecom.Call(android.telecom.Call.STATE_ACTIVE);
             String replacementID = CallRepository.add(replacement);
             try {
@@ -77,23 +79,64 @@ public final class OwnedDialGatewayTests {
             String canonical = "AIRSIM-DIAL1\ndelayed-publication\noperation-A\n" + created[0] + "\nbackend-" + created[0];
             check(VoWLANAuth.sign(new byte[32], canonical).equals(receipt.optString("operation_proof")), "receipt signature must bind exact operation and identities");
             check(dials[0] == 1, "waiting for publication must never redial");
+            check(gateway.ownsCall(), "dialing must prevent listener reload");
+            call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+            check(gateway.ownsCall(), "active dial must prevent listener reload");
+            call.disconnect();
+            awaitReleased(gateway, "remote hangup without HTTP left the listener busy");
         } finally {
             DirectCallOwnership.end(DirectCallOwnership.capture("127.0.0.1"), false);
             CallRepository.remove(call);
+        }
+    }
+    private static void answerProtectsOnlyTheOriginalCall() throws Exception {
+        var call = new android.telecom.Call(android.telecom.Call.STATE_RINGING);
+        var other = new android.telecom.Call(android.telecom.Call.STATE_ACTIVE);
+        String target = CallRepository.add(call);
+        try (var gateway = new VoWLANControlGateway(new android.content.Context())) {
+            int port = gateway.start((Inet4Address) InetAddress.getByName("127.0.0.1"), 0);
+            AgentClient.transport = (method, path, body) -> {
+                if (path.equals("/api/calls/status")) {
+                    check(gateway.ownsCall(), "setup must protect the listener before Agent answers");
+                    return new AgentClient.ForwardResponse(200, new JSONObject().put("active",
+                            new JSONObject().put("android_id", target).put("id", "backend-A")).toString());
+                }
+                if (path.equals("/api/calls/answer")) return new AgentClient.ForwardResponse(200, "{}");
+                return new AgentClient.ForwardResponse(502, "{}");
+            };
+            request(port, "answer-request", 200, "/api/calls/answer", "{}");
+            check(gateway.ownsCall(), "answer accepted but Telecom pending");
+            call.answer(0);
+            for (String action : new String[]{"reject", "hangup"}) {
+                request(port, "failed-" + action, 502, "/api/calls/" + action, "{}");
+                check(gateway.ownsCall(), "failed " + action + " should preserve call protection");
+            }
+            call.hold();
+            check(gateway.ownsCall(), "holding must protect the same call");
+            CallRepository.add(other);
+            CallRepository.remove(call);
+            awaitReleased(gateway, "unrelated call revived a stale listener");
+        } finally {
+            DirectCallOwnership.end(DirectCallOwnership.capture("127.0.0.1"), false);
+            CallRepository.remove(call);
+            CallRepository.remove(other);
         }
     }
     private static JSONObject request(int port, String nonce) throws Exception {
         return request(port, nonce, 200);
     }
     private static JSONObject request(int port, String nonce, int expectedStatus) throws Exception {
-        String body = "{\"number\":\"5550100\",\"operation_id\":\"operation-A\"}";
+        return request(port, nonce, expectedStatus, "/api/calls/dial",
+                "{\"number\":\"5550100\",\"operation_id\":\"operation-A\"}");
+    }
+    private static JSONObject request(int port, String nonce, int expectedStatus, String path, String body) throws Exception {
         byte[] payload = body.getBytes(StandardCharsets.UTF_8);
         long timestamp = System.currentTimeMillis() / 1000;
         String signature = VoWLANAuth.sign(new byte[32], VoWLANAuth.canonicalRequest(
-                "POST", "/api/calls/dial", payload, timestamp, nonce));
+                "POST", path, payload, timestamp, nonce));
         try (Socket peer = new Socket("127.0.0.1", port)) {
             peer.setSoTimeout(5000);
-            String headers = "POST /api/calls/dial HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + payload.length
+            String headers = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + payload.length
                 + "\r\nX-AirSIM-VoWLAN-Version: 1\r\nX-AirSIM-VoWLAN-Timestamp: " + timestamp
                 + "\r\nX-AirSIM-VoWLAN-Nonce: " + nonce + "\r\nX-AirSIM-VoWLAN-Signature: " + signature + "\r\n\r\n";
             peer.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
@@ -102,6 +145,12 @@ public final class OwnedDialGatewayTests {
             check(response.startsWith("HTTP/1.1 " + expectedStatus + " "), "unexpected HTTP result: " + response);
             return new JSONObject(response.substring(response.indexOf("\r\n\r\n") + 4));
         }
+    }
+    private static void awaitReleased(VoWLANControlGateway gateway, String message) throws Exception {
+        // The caller can observe EOF just before the worker exits its finally block.
+        long deadline = System.nanoTime() + 500_000_000L;
+        while (gateway.ownsCall() && System.nanoTime() < deadline) Thread.sleep(5);
+        check(!gateway.ownsCall(), message);
     }
     private static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);

@@ -5,7 +5,7 @@ OUT="$ROOT/build/local-discovery-test-portable"
 JAVA_HOME=${JAVA_HOME:?Set JAVA_HOME to JDK17 or newer}
 mkdir -p "$OUT"
 find "$ROOT/test/local-discovery" -name '*.java' > "$OUT/sources.txt"
-for name in DiscoveryMulticastLease HotspotDiscoveryPublisher DirectGatewayRoutes VoWLANAuth VoWLANListenerPlan VoWLANNetworkPolicy PrivateNetworkPolicy; do
+for name in DiscoveryMulticastLease HotspotDiscoveryPublisher DirectGatewayRoutes VoWLANAuth VoWLANListenerPlan VoWLANGatewaySet VoWLANNetworkPolicy PrivateNetworkPolicy; do
   printf '%s\n' "$ROOT/src/com/airsim/phonecontrol/$name.java" >> "$OUT/sources.txt"
 done
 while IFS= read -r source; do
