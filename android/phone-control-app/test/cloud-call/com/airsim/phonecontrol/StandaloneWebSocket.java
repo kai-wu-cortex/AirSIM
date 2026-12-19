@@ -17,7 +17,11 @@ final class StandaloneWebSocket implements Closeable {
     Message read() throws Exception { return reader.run(); }
     final java.util.List<String> text = new java.util.concurrent.CopyOnWriteArrayList<>();
     final java.util.concurrent.atomic.AtomicInteger frames = new java.util.concurrent.atomic.AtomicInteger();
-    void writeText(String text) { this.text.add(text); }
+    Runnable afterTextWrite;
+    void writeText(String text) {
+        this.text.add(text);
+        if (afterTextWrite != null) afterTextWrite.run();
+    }
     void writeBinary(byte[] bytes) { frames.incrementAndGet(); }
     public void close() { closed = true; }
 }

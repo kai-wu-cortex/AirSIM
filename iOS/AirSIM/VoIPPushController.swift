@@ -914,6 +914,7 @@ struct IncomingRemoteSMS: Equatable, Sendable {
     let content: String
     let code: String?
     let timestamp: Date
+    let receivedAtMS: Int64?
     let contentTruncated: Bool
     let simSlot: String?
     let carrierDelivery: SMSCarrierDelivery?
@@ -938,7 +939,7 @@ struct IncomingRemoteSMS: Equatable, Sendable {
             throw RemoteSMSPushError.incomplete
         }
         guard let rawTimestamp = userInfo["timestamp"] as? String,
-              let timestamp = Self.parseTimestamp(rawTimestamp) else {
+              let timestamp = E2ESMSPush.parseTimestamp(rawTimestamp) else {
             throw RemoteSMSPushError.invalidTimestamp
         }
         carrierDelivery = SMSCarrierDelivery(info: userInfo, outcome: outcome)
@@ -949,6 +950,7 @@ struct IncomingRemoteSMS: Equatable, Sendable {
         // Only plaintext pushes carry an extracted code.
         code = decrypted == nil ? Self.nonEmpty(userInfo["code"] as? String) : nil
         self.timestamp = timestamp
+        receivedAtMS = (userInfo["received_at_ms"] as? NSNumber)?.int64Value
         contentTruncated = decrypted?.truncated ?? (userInfo["content_truncated"] as? Bool ?? false)
         // A decrypted SMS takes its SIM slot only from the sealed text: the Relay could add a clear one.
         if let decrypted {
@@ -956,16 +958,6 @@ struct IncomingRemoteSMS: Equatable, Sendable {
         } else {
             simSlot = Self.nonEmpty(userInfo["sim_slot"] as? String)
         }
-    }
-
-    private static func parseTimestamp(_ value: String) -> Date? {
-        // Agent 使用 RFC3339Nano；Foundation 的默认 ISO8601 格式不接受小数秒。
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        let wholeSeconds = ISO8601DateFormatter()
-        wholeSeconds.formatOptions = [.withInternetDateTime]
-        return wholeSeconds.date(from: value)
     }
 
     var message: SMSMessage {
@@ -977,7 +969,8 @@ struct IncomingRemoteSMS: Equatable, Sendable {
             deliveryID: deliveryID,
             direction: .incoming,
             sourceAgentID: agentID,
-            simSlot: simSlot
+            simSlot: simSlot,
+            receivedAtMS: receivedAtMS
         )
     }
 

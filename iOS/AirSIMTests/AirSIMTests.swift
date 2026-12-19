@@ -2500,6 +2500,59 @@ final class WatchAgentRoutingTests: XCTestCase {
     }
 }
 
+final class VoWLANReprobeDisplayTests: XCTestCase {
+    @MainActor
+    func testRepeatedLossAfterRediscoveryCanAlwaysRearm() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        var checks = 0
+        for cycle in 1...3 {
+            timer.schedule { XCTFail("A rediscovered endpoint must not be probed by the old timer") }
+            let cancelled = try XCTUnwrap(timer.pending)
+            timer.cancel()
+            XCTAssertNil(timer.pending)
+            timer.schedule(after: .zero) { checks += 1 }
+            let replacement = try XCTUnwrap(timer.pending)
+            timer.schedule(after: .zero) { XCTFail("Duplicate empty snapshot") }
+            XCTAssertEqual(timer.pending, replacement)
+            await cancelled.value
+            await replacement.value
+            XCTAssertEqual(checks, cycle)
+            XCTAssertNil(timer.pending)
+        }
+    }
+
+    @MainActor
+    func testFinishedProbeDoesNotClearNewDisappearance() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        timer.schedule(after: .zero) {
+            XCTAssertNil(timer.pending)
+            timer.schedule { XCTFail("Pending check should be cancelled by browser stop") }
+        }
+        let first = try XCTUnwrap(timer.pending)
+        await first.value
+        let second = try XCTUnwrap(timer.pending)
+        timer.cancel()
+        await second.value
+        XCTAssertTrue(second.isCancelled)
+        XCTAssertNil(timer.pending)
+    }
+
+    func testRediscoveryPreservesVerifiedStateAfterFreshnessWindow() throws {
+        let endpoint = try VoWLANEndpoint(host: "192.168.78.1", controlPort: 8581, pcmPort: 8582)
+        let other = try VoWLANEndpoint(host: "192.168.78.2", controlPort: 8581, pcmPort: 8582)
+        let stale = VoWLANAvailability.verified(endpoint, at: Date().addingTimeInterval(-11))
+        XCTAssertFalse(stale.isReady())
+        XCTAssertTrue(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: other, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: false))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .discovered(endpoint, at: Date()), for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .unavailable("failed probe"), for: endpoint, identityResolved: true))
+        XCTAssertFalse(stale.isReady(), "Refreshing the display must not extend proof freshness")
+    }
+}
+
 final class VoWLANNetworkRecoveryTests: XCTestCase {
     func testSameStatusNewGatewayNeedsRecoveryButDuplicateDoesNot() {
         var path = VoWLANNetworkPathGate()
@@ -7532,6 +7585,261 @@ final class VoWLANLANFirstIntegrationTests: XCTestCase {
         }
     }
     #endif
+}
+
+final class CloudMediaBindingTests: XCTestCase {
+    private func answer() -> CloudCallControlEnvelope {
+        CloudCallControlEnvelope(action: "answer", callID: "test", callUUID: UUID().uuidString,
+                                 generation: 1, commandID: UUID().uuidString, traceID: "test",
+                                 audioBufferVersion: 1, audioBufferMode: "stable", audioBufferMilliseconds: 240)
+    }
+
+    @MainActor
+    func testActiveBeforePingStillBindsNewSocketExactlyOnce() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertEqual(binding.takeAnswer(for: .retry), command)
+        binding.acknowledged = true
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testAgentReconnectReplaysOriginalCommandWithoutReopeningAbandonedCall() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.abandoned = true
+        binding.beginSocket()
+        XCTAssertNil(binding.takeAnswer(for: .agentReady))
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testMutedDuringCallKitRouteSelectionIsHonoredOnFirstSocket() async {
+        let binding = CloudCallMediaBinding(answer: answer(), initiallyMuted: true)
+        binding.beginSocket()
+        XCTAssertTrue(binding.isMuted)
+        binding.isMuted = false
+        binding.beginSocket()
+        XCTAssertFalse(binding.isMuted)
+    }
+
+    @MainActor
+    func testLocalRecordingSurvivesCloudSocketChangeButDoesNotFollowAnotherCall() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CallRecordingStore(directory: directory)
+        let call = CloudCallMediaBinding(answer: answer())
+        let other = CloudCallMediaBinding(answer: answer())
+        let saved = expectation(description: "Final WAV published")
+        let id = try store.start(tap: call.recordingTap, number: nil) { result in
+            if case .failure(let error) = result { XCTFail("Recording failed: \(error)") }
+            saved.fulfill()
+        }
+        let frame = Data(repeating: 0x10, count: 320)
+        let start = ProcessInfo.processInfo.systemUptime
+        call.recordingTap.append(frame, side: .downlink, at: start)
+        call.beginSocket()
+        other.recordingTap.append(frame, side: .downlink, at: start + 1)
+        call.recordingTap.append(frame, side: .uplink, at: start + 0.04)
+        call.recordingTap.finish()
+        await fulfillment(of: [saved], timeout: 5)
+
+        let item = try XCTUnwrap(store.recordings.first)
+        XCTAssertEqual(item.id, id)
+        let player = try AVAudioPlayer(contentsOf: item.url)
+        XCTAssertEqual(player.duration, 0.04, accuracy: 0.01)
+        XCTAssertEqual(player.duration, item.duration, accuracy: 0.001)
+        XCTAssertEqual(CallRecordingStore(directory: directory).recordings.map(\.id), [id])
+        let failures = await store.delete(ids: [item.id])
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.url.path))
+    }
+
+    @MainActor
+    func testMutedCallStaysSilentAcrossReconnectButNextCallSendsAudio() async {
+        let first = CloudCallMediaBinding(answer: answer())
+        first.isMuted = true
+        first.beginSocket()
+        let samples = Array(repeating: Float(0.25), count: 960)
+        var encoder = CloudPCMResampler()
+        let silent = encoder.encode(samples: samples, sampleRate: 48_000, muted: first.isMuted)
+        XCTAssertEqual(silent, Data(repeating: 0, count: 320))
+        let next = CloudCallMediaBinding(answer: answer())
+        encoder = CloudPCMResampler()
+        let frame = encoder.encode(samples: samples, sampleRate: 48_000, muted: next.isMuted)
+        XCTAssertEqual(frame.count, 320)
+        XCTAssertTrue(frame.contains { $0 != 0 })
+        XCTAssertTrue(first.isMuted)
+    }
+
+    func testSilentFramesAreDifferentFromMissingFrames() {
+        var window = CloudUplinkWindow()
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        window.record(peak: 32768)
+        window.record(peak: 8)
+        XCTAssertEqual(window.nonzeroFrames, 2)
+        XCTAssertEqual(window.peak, 32768)
+    }
+}
+
+final class CloudDuplexRecoveryTests: XCTestCase {
+    func testOutgoingRingbackCannotSatisfyActiveAudio() {
+        typealias Startup = CloudCallAudioStartupPolicy
+        XCTAssertEqual(Startup.target(outgoing: true, state: .connecting, earlyReady: false), .stopped)
+        let early = Startup.target(outgoing: true, state: .connecting, earlyReady: true)
+        XCTAssertEqual(early, .receiveOnly)
+        XCTAssertEqual(CloudAudioGraphMode.running(engine: true, receiveOnly: true, capture: false, sender: false), early)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: true), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: false), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .ended, earlyReady: true), .stopped)
+        XCTAssertEqual(Startup.target(outgoing: false, state: .connecting, earlyReady: false), .duplex)
+        XCTAssertFalse(Startup.shouldStart(answered: true, mediaPrepared: true, lifecycleState: .active,
+            isOutgoing: true, managedByCallKit: true, callKitAudioSessionActive: false))
+    }
+
+    func testDuplexRequiresEngineCaptureAndSender() {
+        for engine in [false, true] {
+            for capture in [false, true] {
+                for sender in [false, true] {
+                    let actual = CloudAudioGraphMode.running(engine: engine, receiveOnly: false,
+                                                          capture: capture, sender: sender)
+                    XCTAssertEqual(actual, engine && capture && sender ? .duplex : .stopped)
+                }
+            }
+        }
+    }
+
+    func testLongRingbackDoesNotConsumeDuplexGraceOrResetRebuildBudget() {
+        let dial = Date(timeIntervalSince1970: 0)
+        let active = dial.addingTimeInterval(12.55)
+        var health = CloudMediaHealthTracker(startedAt: dial, maximumRebuilds: 1)
+        health.recordDownlink(bytes: 320, peak: 800, at: dial.addingTimeInterval(12), jitterBufferFrames: 1)
+        health.beginDuplexWindow(at: active)
+        XCTAssertNil(health.snapshot.lastDownlinkAt)
+        XCTAssertEqual(health.snapshot.downlinkFrames, 1)
+        health.recordDownlink(bytes: 320, peak: 500, at: active.addingTimeInterval(1), jitterBufferFrames: 3)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(1.9)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(2.1)), .rebuild(.uplinkStalled))
+        XCTAssertTrue(health.beginRebuild(for: .uplinkStalled, at: active.addingTimeInterval(2.1)))
+        health.beginDuplexWindow(at: active.addingTimeInterval(9))
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(9.2)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(12)), .failed(.downlinkStalled))
+        XCTAssertEqual(health.snapshot.rebuildCount, 1)
+    }
+
+    func testMutedPacketsCountAsProgressButCaptureAloneDoesNotProveSend() {
+        var window = CloudUplinkWindow()
+        window.captured()
+        XCTAssertEqual(window.capturedFrames, 1)
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        let start = Date(timeIntervalSince1970: 0)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        for index in 1...30 {
+            let now = start.addingTimeInterval(Double(index))
+            health.recordUplink(bytes: 320, peak: 0, at: now)
+            health.recordDownlink(bytes: 320, peak: 0, at: now, jitterBufferFrames: 3)
+            XCTAssertEqual(health.evaluate(at: now), .none)
+        }
+    }
+
+    func testStallRequiresCurrentActiveAttemptAndNoAction() throws {
+        let uuid = UUID().uuidString
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: uuid,
+                                             generation: 8, commandID: "same", traceID: "test")
+        func accepts(_ id: String = "a", _ callUUID: String? = nil, generation: Int? = 8,
+                     state: CallLifecycleState = .active, action: String? = nil,
+                     status: String = "uplink_stalled") throws -> Bool {
+            var payload: [String: Any] = ["status": status, "call_id": id, "call_uuid": callUUID ?? uuid.lowercased()]
+            if let generation { payload["generation"] = generation }
+            if let action { payload["action"] = action }
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            let control = try XCTUnwrap(CloudPCMControlMessage.decode(text))
+            return control.reportsUplinkStall(for: answer, state: state)
+        }
+        XCTAssertTrue(try accepts())
+        XCTAssertFalse(try accepts("other"))
+        XCTAssertFalse(try accepts("a", UUID().uuidString))
+        XCTAssertFalse(try accepts(generation: nil))
+        XCTAssertFalse(try accepts(generation: 7))
+        XCTAssertFalse(try accepts(state: .connecting))
+        XCTAssertFalse(try accepts(state: .ended))
+        XCTAssertFalse(try accepts(action: "answer"))
+        XCTAssertFalse(try accepts(status: "active"))
+    }
+
+    @MainActor
+    func testRemoteLossReusesAnswerWithoutRedialAndCannotLoopAcrossSockets() async {
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: UUID().uuidString,
+                                             generation: 1, commandID: "same", traceID: "test")
+        let binding = CloudCallMediaBinding(answer: answer, initiallyMuted: true)
+        func next(_ now: TimeInterval) -> CloudUplinkRecovery.Action {
+            binding.uplinkRecovery.next(at: now, remote: true, sentRecently: true, graph: .duplex)
+        }
+        binding.uplinkRecovery.startedDuplex(at: 10)
+        XCTAssertEqual(next(10.5), .ignore)
+        XCTAssertEqual(next(15), .rebind)
+        XCTAssertEqual(binding.takeAnswer(for: .uplinkRebind), answer)
+        XCTAssertEqual(next(16), .ignore)
+        XCTAssertEqual(next(20), .reconnect)
+        binding.beginSocket()
+        binding.uplinkRecovery.startedDuplex(at: 21)
+        XCTAssertTrue(binding.isMuted)
+        XCTAssertEqual(next(25), .reconnect)
+        XCTAssertTrue(binding.uplinkRecovery.exhausted)
+        XCTAssertEqual(next(55), .ignore)
+        binding.abandoned = true
+        XCTAssertNil(binding.takeAnswer(for: .uplinkRebind))
+        XCTAssertFalse(CloudCallMediaBinding(answer: answer).uplinkRecovery.exhausted)
+    }
+
+    func testNoLocalFramesRestartsCaptureBeforeReplacingSocket() {
+        var recovery = CloudUplinkRecovery()
+        XCTAssertEqual(recovery.next(at: 2, remote: false, sentRecently: false, graph: .duplex), .restartAudio)
+        XCTAssertEqual(recovery.next(at: 4, remote: false, sentRecently: false, graph: .duplex), .ignore)
+        XCTAssertEqual(recovery.next(at: 6.1, remote: false, sentRecently: false, graph: .duplex), .reconnect)
+        XCTAssertEqual(recovery.next(at: 24, remote: true, sentRecently: false, graph: .receiveOnly), .restartAudio)
+    }
+
+    func testAlternatingTimerJitterDoesNotSkipEverySecondPacketOrBurst() {
+        var queue = CloudPCMUplinkSendQueue()
+        for i in 0..<100 {
+            let tick = Double(i) * 0.020 + (i.isMultiple(of: 2) ? 0 : 0.002)
+            queue.enqueue(Data(repeating: UInt8(i), count: 320), at: tick)
+            XCTAssertEqual(queue.next(at: tick)?.first, UInt8(i))
+            queue.complete()
+        }
+        XCTAssertEqual(queue.droppedPackets, 0)
+        queue.enqueue(Data(repeating: 1, count: 320), at: 2)
+        queue.enqueue(Data(repeating: 2, count: 320), at: 2)
+        XCTAssertEqual(queue.next(at: 2.07)?.first, 1)
+        XCTAssertNil(queue.next(at: 2.12))
+        queue.complete()
+        XCTAssertEqual(queue.next(at: 2.12)?.first, 2)
+        queue.complete()
+        queue.enqueue(Data(repeating: 3, count: 320), at: 2.12)
+        XCTAssertNil(queue.next(at: 2.121))
+        XCTAssertNil(queue.next(at: 2.5))
+    }
 }
 
 final class ColdCloudAudioHandoffTests: XCTestCase {

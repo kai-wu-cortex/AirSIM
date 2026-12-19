@@ -26,7 +26,8 @@ public final class VirtualHandsfree {
         AudioTrack uplink() throws Exception;
     }
 
-    record Opened(AudioRecord record, AudioTrack track, String result) implements AutoCloseable {
+    record Opened(AudioRecord record, AudioTrack track, String result, PCMPlaybackProfile profile,
+                  PhoneAudioBridge.PlaybackRoute route) implements AutoCloseable {
         boolean ready() { return record != null && track != null; }
         @Override public void close() {
             try {
@@ -43,7 +44,7 @@ public final class VirtualHandsfree {
         }
     }
 
-    private static Opened failed(String reason) { return new Opened(null, null, reason); }
+    private static Opened failed(String reason) { return new Opened(null, null, reason, null, null); }
 
     /** Capability check only. It never creates a recording or playback endpoint. */
     public static String probe(Context context) {
@@ -62,10 +63,10 @@ public final class VirtualHandsfree {
         catch (Exception unavailable) { return "context"; }
     }
 
-    static Opened open() {
+    static Opened open(BridgeProtocol.Mode mode) {
         if (Build.VERSION.SDK_INT < 33) return failed("sdk");
         try {
-            return open(context().get(600, TimeUnit.MILLISECONDS));
+            return open(context().get(600, TimeUnit.MILLISECONDS), mode);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return failed("interrupted");
@@ -75,6 +76,12 @@ public final class VirtualHandsfree {
     }
 
     static Opened open(Platform platform) {
+        return open(platform, BridgeProtocol.Mode.HANDSFREE);
+    }
+
+    static Opened open(Platform platform, BridgeProtocol.Mode mode) {
+        if (mode != BridgeProtocol.Mode.HANDSFREE && mode != BridgeProtocol.Mode.HANDSFREE_MIXED)
+            return failed("rejected");
         AudioRecord rx = null;
         AudioTrack tx = null;
         boolean transferred = false;
@@ -84,15 +91,30 @@ public final class VirtualHandsfree {
             if (!platform.supported()) return failed("unsupported");
             rx = platform.downlink();
             if (rx == null || rx.getState() != AudioRecord.STATE_INITIALIZED) return failed("capture");
-            tx = platform.uplink();
+            PhoneAudioBridge.PlaybackTarget target = null;
+            PCMPlaybackProfile profile;
+            if (mode == BridgeProtocol.Mode.HANDSFREE_MIXED) {
+                var attributes = PhoneAudioBridge.playbackAttributes();
+                target = PhoneAudioBridge.playbackTarget(attributes);
+                if (target.route() == PhoneAudioBridge.PlaybackRoute.UNSUPPORTED) return failed("tx_route");
+                var endpoint = PhoneAudioBridge.compatibleUplink(attributes, target);
+                tx = endpoint.track();
+                profile = endpoint.profile();
+            } else {
+                tx = platform.uplink();
+                profile = new PCMPlaybackProfile(8000, 1, BridgeProtocol.FRAME_BYTES);
+            }
             if (tx == null || tx.getState() != AudioTrack.STATE_INITIALIZED) return failed("playback");
+            if (target != null && !target.bind(tx)) return failed("tx_route");
             rx.startRecording();
             if (rx.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) return failed("capture");
             tx.play();
             if (tx.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) return failed("playback");
+            if (target != null && !target.accepts(tx.getRoutedDevice())) return failed("tx_route");
             if (!platform.inCarrierCall()) return failed("ended");
             transferred = true;
-            return new Opened(rx, tx, "active");
+            return new Opened(rx, tx, "active", profile,
+                    target == null ? PhoneAudioBridge.PlaybackRoute.CALL_REDIRECT : target.route());
         } catch (SecurityException denied) {
             return failed("permission");
         } catch (ReflectiveOperationException | LinkageError missing) {
@@ -100,7 +122,7 @@ public final class VirtualHandsfree {
         } catch (Exception rejected) {
             return failed("rejected");
         } finally {
-            if (!transferred) new Opened(rx, tx, "rollback").close();
+            if (!transferred) new Opened(rx, tx, "rollback", null, null).close();
         }
     }
 

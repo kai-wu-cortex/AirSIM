@@ -6,12 +6,13 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Set;
 
-/** Durable incoming-SMS delivery queue. Acknowledging locally never discards an unsent cloud event. */
+/** Durable SMS queue. Retain offline messages until delivered, or superseded by a local ACK. */
 final class StandaloneSMSStore {
     private static final String FILE = "standalone_sms";
     private static final String RECORDS = "records";
@@ -33,6 +34,10 @@ final class StandaloneSMSStore {
     }
 
     Ingestion ingest(JSONObject event, boolean cloudEnabled, long now) throws Exception {
+        return ingest(event, cloudEnabled, now, "");
+    }
+
+    Ingestion ingest(JSONObject event, boolean cloudEnabled, long now, String deviceID) throws Exception {
         synchronized (LOCK) {
             String id = event.getString("delivery_id");
             String source = event.optString("sms_source");
@@ -99,6 +104,8 @@ final class StandaloneSMSStore {
                 record = publicMessage(event).put("delivery_id", canonical)
                         .put("local_ack", false)
                         .put("cloud_sent", known || !cloudEnabled || RelayEgressGate.shared.isBlocked());
+                if (receivedAt > 0) record.put("received_at_ms", receivedAt);
+                if (!record.optBoolean("cloud_sent") && !deviceID.isEmpty()) record.put("cloud_device_id", deviceID);
                 if (nativeCorrection && sim.isEmpty()) record.put("sim_slot", linked.simSlot());
                 records.put(record);
                 changed = true;
@@ -162,17 +169,55 @@ final class StandaloneSMSStore {
         }
     }
 
+    // Old versions did not store the recipient. Capture the previous pairing
+    // before it changes, never a push token or a key. An unknown owner stays local.
+    void bindLegacyCloudRecipient(String previousDeviceID) throws Exception {
+        synchronized (LOCK) {
+            JSONArray records = records();
+            boolean changed = false;
+            for (int i = 0; i < records.length(); i++) {
+                JSONObject row = records.getJSONObject(i);
+                if (row.has("cloud_device_id") || row.optBoolean("cloud_sent") || row.optBoolean("cloud_rejected")) continue;
+                row.put("cloud_device_id", previousDeviceID);
+                changed = true;
+            }
+            if (changed) persist(records, recentIDs(), false);
+        }
+    }
+
+    // The separate AVF forwarder uses the unscoped queue.
     JSONArray cloudPending() throws Exception {
+        return cloudPending("", System.currentTimeMillis());
+    }
+
+    JSONArray cloudPending(String deviceID, long now) throws Exception {
         synchronized (LOCK) {
             JSONArray pending = new JSONArray();
             if (RelayEgressGate.shared.isBlocked()) return pending;
             JSONArray records = records();
+            Set<String> superseded = new HashSet<>();
             for (int i = 0; i < records.length(); i++) {
                 JSONObject record = records.getJSONObject(i);
-                if (!record.optBoolean("cloud_sent") && !record.optBoolean("cloud_rejected")) pending.put(publicMessage(record));
+                if (record.optBoolean("cloud_sent") || record.optBoolean("cloud_rejected")) continue;
+                if (!deviceID.equals(record.optString("cloud_device_id", deviceID))) continue;
+                // Keep the normal local/APNs race. Once the iPhone has ACKed an
+                // old item, a later network recovery must not alert for it again.
+                if (record.optBoolean("local_ack") && receiptTime(record) < now - SMSNotificationFallback.NOTIFICATION_WINDOW_MS) {
+                    superseded.add(record.getString("delivery_id"));
+                    continue;
+                }
+                pending.put(publicMessage(record));
             }
+            if (!superseded.isEmpty()) mutate(superseded, "cloud_sent");
             return pending;
         }
+    }
+
+    private static long receiptTime(JSONObject record) {
+        long receipt = record.optLong("received_at_ms", 0);
+        if (receipt > 0) return receipt;
+        try { return Instant.parse(record.optString("timestamp")).toEpochMilli(); }
+        catch (RuntimeException invalid) { return 0; }
     }
 
     void acknowledge(JSONArray ids) throws Exception {
@@ -238,11 +283,14 @@ final class StandaloneSMSStore {
     }
 
     private JSONObject publicMessage(JSONObject record) throws Exception {
-        return new JSONObject().put("delivery_id", record.getString("delivery_id"))
+        JSONObject message = new JSONObject().put("delivery_id", record.getString("delivery_id"))
                 .put("sender", record.optString("sender"))
                 .put("content", record.optString("content"))
                 .put("sim_slot", record.optString("sim_slot"))
                 .put("timestamp", record.optString("timestamp"));
+        long receipt = record.optLong("received_at_ms", 0);
+        if (receipt > 0) message.put("received_at_ms", receipt);
+        return message;
     }
 
     private void persist(JSONArray records, SMSRecentDeliveryIDs recent, boolean advanceRevision) throws Exception {

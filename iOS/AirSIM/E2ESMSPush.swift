@@ -78,6 +78,13 @@ enum E2ESMSPush {
         }
     }
 
+    /// Agent timestamps may include fractional seconds.
+    static func parseTimestamp(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
     /// The Relay's sender rule for plaintext pushes.
     static func displaySender(_ sender: String) -> String {
         nonEmpty(sender) ?? "未知号码"
@@ -107,6 +114,27 @@ enum E2ESMSPush {
         guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         return text
+    }
+}
+
+/// Backfilled messages still belong in history. Only recent receipts should
+/// interrupt the user, even when a relay or local transport reconnects later.
+enum SMSAlertFreshness {
+    static func receiptDate(timestamp: Date, receivedAtMS: Int64?) -> Date {
+        // A new delivery can have a much older carrier send time.
+        guard let receivedAtMS, receivedAtMS > 0 else { return timestamp }
+        return Date(timeIntervalSince1970: Double(receivedAtMS) / 1_000)
+    }
+
+    static func shouldAlert(timestamp: Date, receivedAtMS: Int64?, now: Date = Date()) -> Bool {
+        now.timeIntervalSince(receiptDate(timestamp: timestamp, receivedAtMS: receivedAtMS)) <= 15 * 60
+    }
+
+    static func shouldAlert(userInfo: [AnyHashable: Any], now: Date = Date()) -> Bool {
+        let receivedAtMS = (userInfo["received_at_ms"] as? NSNumber)?.int64Value
+        // Leave older pushes without any timing evidence on their existing path.
+        let timestamp = (userInfo["timestamp"] as? String).flatMap(E2ESMSPush.parseTimestamp) ?? now
+        return shouldAlert(timestamp: timestamp, receivedAtMS: receivedAtMS, now: now)
     }
 }
 
@@ -190,9 +218,7 @@ struct SMSCarrierDelivery: Equatable, Sendable {
         default: return nil
         }
         guard Self.carriers[sender] != nil || Self.carriers.values.contains(sender) else { return nil }
-        let format = ISO8601DateFormatter()
-        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = format.date(from: time) ?? ISO8601DateFormatter().date(from: time) else { return nil }
+        guard let date = E2ESMSPush.parseTimestamp(time) else { return nil }
         self.init(agentID: info["agent_id"] as? String, deliveryID: info["delivery_id"] as? String,
                   sender: sender, content: body, timestamp: date, simSlot: slot, truncated: truncated)
     }

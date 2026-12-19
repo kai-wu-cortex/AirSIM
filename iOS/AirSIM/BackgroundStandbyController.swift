@@ -121,6 +121,7 @@ struct IncomingSMSNotificationTarget {
 
     static func localUserInfo(for message: SMSMessage) -> [AnyHashable: Any] {
         ["event": "incoming_sms", localMessageIDKey: message.id,
+         "received_at_ms": message.receiptDate.timeIntervalSince1970 * 1_000,
          "agent_id": message.sourceAgentID ?? "", "delivery_id": message.deliveryID ?? ""]
     }
 
@@ -331,6 +332,9 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             case .ignore: completionHandler([]); return
             }
         }
+        // Check after the delivery claim so a delayed APNs receipt still
+        // prevents a second local banner. A locked extension may not decrypt.
+        guard SMSAlertFreshness.shouldAlert(userInfo: info) else { completionHandler([.list]); return }
         completionHandler([.banner, .list, .sound])
     }
 
@@ -616,9 +620,13 @@ private final class ColdLaunchCallKitHandler: CallKitActionHandling {
             VirtualCallTTSController.shared.setMuted(muted)
             return
         }
-        IPhoneCloudCallSession.shared.setMuted(muted)
-        if !IPhoneCloudCallSession.shared.isPrepared,
-           let api = await availableSamsungAPI() { try? await api.setAudioMuted(muted) }
+        // The call still owns its mute intent while the media socket reconnects.
+        let cloud = IPhoneCloudCallSession.shared
+        if let call = cloud.call, cloud.answered {
+            if CallKitController.shared.ownsCloudCall(call) { cloud.setMuted(muted) }
+            return
+        }
+        if let api = await availableSamsungAPI() { try? await api.setAudioMuted(muted) }
     }
     func callKitPlayDTMF(_ digits: String) async throws {
         if VirtualCallTTSController.shared.isPrepared { return }
@@ -1194,7 +1202,9 @@ final class IncomingSMSNotifier {
     }
 
     func notify(message: SMSMessage, displayName: String, appIsActive: Bool) {
-        guard !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
+        guard !appIsActive, !message.isOutgoing, !notifiedMessageIDs.contains(message.id),
+              SMSAlertFreshness.shouldAlert(timestamp: message.timestamp, receivedAtMS: message.receivedAtMS)
+        else { return }
         guard !coordinator.hasPush(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
 
@@ -1219,7 +1229,10 @@ final class IncomingSMSNotifier {
                     }
                     return
                 }
-                guard !Task.isCancelled, UIApplication.shared.applicationState != .active else { return }
+                // iOS may suspend the fallback task for much longer than two seconds.
+                guard !Task.isCancelled, UIApplication.shared.applicationState != .active,
+                      SMSAlertFreshness.shouldAlert(timestamp: message.timestamp, receivedAtMS: message.receivedAtMS)
+                else { return }
                 self.post(message: message, displayName: displayName)
             }
             return

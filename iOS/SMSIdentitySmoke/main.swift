@@ -13,6 +13,27 @@ func withStore(_ body: (LocalHistoryStore, URL) -> Void) {
     defer { try? FileManager.default.removeItem(at: url) }
     body(LocalHistoryStore(directoryURL: url), url)
 }
+withStore { store, path in
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let response = #"[{"sender":"fixture","content":"test\u0000","timestamp":"2026-12-15T11:00:00Z","delivery_id":"backfill","received_at_ms":1797332400000},{"sender":"fixture","content":"new","timestamp":"2026-12-14T11:00:00Z","delivery_id":"fresh","received_at_ms":1797465600000}]"#
+    let batch = try! decoder.decode([SMSMessage].self, from: Data(response.utf8))
+    let stored = store.ingestMessages(batch)!
+    check(stored.acceptedMessageIDs == Set(batch.map(\.id)), "quiet backfill can be acknowledged after saving")
+    check(stored.messages.first?.content == "test", "history remains in carrier time order and trims NUL padding")
+    let alerts = stored.newMessages.filter {
+        SMSAlertFreshness.shouldAlert(timestamp: $0.timestamp, receivedAtMS: $0.receivedAtMS,
+                                      now: Date(timeIntervalSince1970: 1_797_465_601))
+    }
+    check(alerts.map(\.deliveryID) == ["fresh"], "backfill stays in history and the late carrier receipt alerts")
+    var repeatPush = batch[0]
+    repeatPush.receivedAtMS = nil
+    check(store.ingestMessages([repeatPush])?.newMessages.isEmpty == true, "a second transport remains silent")
+    let reloaded = LocalHistoryStore(directoryURL: path).loadMessages()
+    check(reloaded.map(\.receivedAtMS) == batch.map(\.receivedAtMS), "receipt survives padding cleanup, legacy push and restart")
+    check(reloaded.sorted { $0.receiptDate > $1.receiptDate }.first?.deliveryID == "fresh",
+          "an old send time cannot crowd a new SMS out of a limited alert batch")
+}
 for order in [[sms("A", sim: "SIM 2"), sms("A")], [sms("A"), sms("A", sim: "SIM 2")]] {
     withStore { store, path in
         for message in order { check(store.saveMessages([message]), "write") }

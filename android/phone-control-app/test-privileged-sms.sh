@@ -32,6 +32,7 @@ mkdir -p "$OUT"
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.PCMOwnershipTests
 
 "$TASK_JAVA_HOME/bin/javac" --release 17 -d "$OUT" \
+  "$ROOT/test/sms-notification/android/content/SharedPreferences.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSInboxCursor.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSInboxCatchUp.java" \
   "$ROOT/test/com/airsim/phonecontrol/SMSInboxCatchUpTests.java"

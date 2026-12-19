@@ -27,6 +27,7 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PhoneAudioBridge {
@@ -42,6 +43,8 @@ public final class PhoneAudioBridge {
     private static final int CHANNEL_OUT = AudioFormat.CHANNEL_OUT_MONO;
     private static final int ENCODING = AudioFormat.ENCODING_PCM_16BIT;
     private static final int ROUTE_VERIFY_TIMEOUT_MS = 2000;
+    private static final int ZERO_WRITE_RETRY_MS = 5;
+    private static final int MAX_ZERO_WRITE_RETRIES = 50;
 
     private PhoneAudioBridge() {}
 
@@ -303,7 +306,7 @@ public final class PhoneAudioBridge {
             var mode = BridgeProtocol.readMode(client.getInputStream(), permits, client.getPort(), SystemClock::elapsedRealtime);
             emit(started, "handsfree", Map.of("result", "off"));
             if (mode == BridgeProtocol.Mode.EARLY) streamEarlyAudio(client, started, stats);
-            else if (mode != BridgeProtocol.Mode.HANDSFREE || !streamHandsfree(client, started, stats))
+            else if (mode == BridgeProtocol.Mode.PCM || !streamHandsfree(client, started, stats, mode))
                 streamCallAudio(client, started, stats);
         } catch (BridgeProtocol.ProbeClosed closed) {
             probe = true;
@@ -397,40 +400,25 @@ public final class PhoneAudioBridge {
                     if (!recorder.setPreferredDevice(rx)) throw new IllegalStateException("Telephony Rx route rejected");
                 }
                 phase[0] = "create_attributes";
-                AudioAttributes.Builder attributeBuilder = new AudioAttributes.Builder()
-                    .setUsage(playbackUsage())
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
+                AudioAttributes.Builder attributeBuilder = playbackAttributes();
                 phase[0] = "select_uplink_route";
-                boolean samsungTagAvailable = tryAddSamsungVoiceTxTag(attributeBuilder);
-                AudioDeviceInfo telephonyTx = samsungTagAvailable ? null : findTelephonyTxDevice();
-                PlaybackRoute playbackRoute = playbackRoute(
-                    samsungTagAvailable, telephonyTx != null);
+                var target = playbackTarget(attributeBuilder);
+                PlaybackRoute playbackRoute = target.route();
                 if (playbackRoute == PlaybackRoute.UNSUPPORTED) {
                     throw new IllegalStateException(
                         "neither Samsung VOICE_TX nor Android Telephony Tx is available");
                 }
                 phase[0] = "select_playback_format";
-                PCMPlaybackProfile selected = selectPlayback(telephonyTx, redmi9);
+                PCMPlaybackProfile selected = selectPlayback(target.sink(), redmi9);
                 phase[0] = "create_playback";
-                AudioAttributes attributes = attributeBuilder.build();
-                AudioTrack candidate;
-                try {
-                    candidate = createPlayback(attributes, selected);
-                } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
-                    // Some ROMs advertise incompatible combinations of rates and channel counts.
-                    // Retry only format rejection before READY, never a permission or route failure.
-                    if (!selected.converted() || redmi9) throw unsupported;
-                    selected = PCMPlaybackProfile.required(SAMPLE_RATE, 1, PhoneAudioBridge::playbackBuffer);
-                    candidate = createPlayback(attributes, selected);
-                }
-                final PCMPlaybackProfile profile = selected;
-                final AudioTrack track = candidate;
+                PlaybackEndpoint endpoint = openPlayback(attributeBuilder.build(), selected, redmi9);
+                final PCMPlaybackProfile profile = endpoint.profile();
+                final AudioTrack track = endpoint.track();
                 try (AudioEndpointLease playback = new AudioEndpointLease(() -> {
                         if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.stop();
                     }, track::release)) {
                     phase[0] = "bind_uplink_route";
-                    if (playbackRoute == PlaybackRoute.TELEPHONY_DEVICE
-                            && !track.setPreferredDevice(telephonyTx)) {
+                    if (!target.bind(track)) {
                         throw new IllegalStateException("Android Telephony Tx route was rejected");
                     }
                     phase[0] = "validate_capture";
@@ -509,8 +497,9 @@ public final class PhoneAudioBridge {
         reporter.join();
     }
 
-    private static boolean streamHandsfree(Socket client, long started, BridgeStats stats) throws Exception {
-        try (var session = VirtualHandsfree.open()) {
+    private static boolean streamHandsfree(Socket client, long started, BridgeStats stats,
+            BridgeProtocol.Mode mode) throws Exception {
+        try (var session = VirtualHandsfree.open(mode)) {
             emit(started, "handsfree", Map.of("result", session.result()));
             if (!session.ready()) {
                 if ("ended".equals(session.result()) || "interrupted".equals(session.result()))
@@ -518,14 +507,18 @@ public final class PhoneAudioBridge {
                 return false;
             }
             stats.resetAudio();
-            emit(started, "audio_initialized", Map.of("result", "ok", "playback_route", "call_redirect"));
-            emit(started, "audio_profile", Map.of("profile", "call_redirect", "capture_rate", SAMPLE_RATE,
-                    "playback_rate", SAMPLE_RATE, "playback_channels", 1));
+            String name = mode == BridgeProtocol.Mode.HANDSFREE_MIXED
+                    ? "redirect_rx_standard_tx" : "call_redirect";
+            PlaybackRoute route = session.route();
+            var profile = session.profile();
+            emit(started, "audio_initialized", Map.of("result", "ok", "playback_route", route.name().toLowerCase(java.util.Locale.ROOT)));
+            emit(started, "audio_profile", Map.of("profile", name, "capture_rate", SAMPLE_RATE,
+                    "playback_rate", profile.rate(), "playback_channels", profile.channels()));
             BridgeProtocol.writeReady(client.getOutputStream());
             emit(started, "client_ready", Map.of("result", "audio_initialized", "route_verified", false));
-            pump(client, started, stats, session.record(), session.track(), PlaybackRoute.CALL_REDIRECT,
+            pump(client, started, stats, session.record(), session.track(), route,
                     new TelephonyDownlinkProfile(SAMPLE_RATE, BridgeProtocol.FRAME_BYTES),
-                    new PCMPlaybackProfile(SAMPLE_RATE, 1, BridgeProtocol.FRAME_BYTES), true, true);
+                    profile, true, true);
             return true;
         }
     }
@@ -603,6 +596,49 @@ public final class PhoneAudioBridge {
                 channels == 2 ? AudioFormat.CHANNEL_OUT_STEREO : CHANNEL_OUT, ENCODING);
     }
 
+    record PlaybackTarget(PlaybackRoute route, AudioDeviceInfo sink) {
+        boolean bind(AudioTrack track) {
+            return route == PlaybackRoute.SAMSUNG_TAG
+                    || (route == PlaybackRoute.TELEPHONY_DEVICE && track.setPreferredDevice(sink));
+        }
+
+        boolean accepts(AudioDeviceInfo routed) {
+            // Android can withhold the route until the first write. The pump
+            // continues to check for route changes during playback.
+            return routed == null || (routed.isSink() && routed.getType() == AudioDeviceInfo.TYPE_TELEPHONY
+                    && (sink == null || routed.getId() == sink.getId()));
+        }
+    }
+
+    static AudioAttributes.Builder playbackAttributes() {
+        return new AudioAttributes.Builder().setUsage(playbackUsage())
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
+    }
+
+    static PlaybackTarget playbackTarget(AudioAttributes.Builder attributes) {
+        boolean tagged = tryAddSamsungVoiceTxTag(attributes);
+        var sink = tagged ? null : findTelephonyTxDevice();
+        return new PlaybackTarget(playbackRoute(tagged, sink != null), sink);
+    }
+
+    record PlaybackEndpoint(AudioTrack track, PCMPlaybackProfile profile) {}
+
+    static PlaybackEndpoint compatibleUplink(AudioAttributes.Builder attributes, PlaybackTarget target) {
+        boolean redmi9 = Redmi9PCMProfile.matches(Build.MANUFACTURER, Build.DEVICE, Build.HARDWARE);
+        return openPlayback(attributes.build(), selectPlayback(target.sink(), redmi9), redmi9);
+    }
+
+    private static PlaybackEndpoint openPlayback(AudioAttributes attributes, PCMPlaybackProfile selected, boolean redmi9) {
+        try {
+            return new PlaybackEndpoint(createPlayback(attributes, selected), selected);
+        } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
+            // Retry format rejection before READY, never a permission or route failure.
+            if (!selected.converted() || redmi9) throw unsupported;
+            var fallback = PCMPlaybackProfile.required(SAMPLE_RATE, 1, PhoneAudioBridge::playbackBuffer);
+            return new PlaybackEndpoint(createPlayback(attributes, fallback), fallback);
+        }
+    }
+
     private static AudioTrack createPlayback(AudioAttributes attributes, PCMPlaybackProfile profile) {
         return new AudioTrack.Builder()
                 .setAudioAttributes(attributes)
@@ -660,7 +696,7 @@ public final class PhoneAudioBridge {
                 if (beforeWrite != null && beforeWrite.getType() != AudioDeviceInfo.TYPE_TELEPHONY)
                     throw new IOException("playback is not routed to Telephony Tx");
                 int nativeCount = converter == null ? count : converter.convert(frame, count, nativeFrame);
-                writeTrackFrame(track, nativeFrame, nativeCount);
+                if (!writeTrackFrame(track, nativeFrame, nativeCount, running)) return;
                 stats.recordUplink(frame, count);
                 if (firstPlaybackAt == 0) {
                     firstPlaybackAt = SystemClock.elapsedRealtime();
@@ -703,6 +739,16 @@ public final class PhoneAudioBridge {
                             "result", "degraded"));
                 }
             }
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+        } catch (TimeoutException stalled) {
+            if (running.get()) {
+                emit(started, "uplink_error", Map.of(
+                    "error_phase", "write_playback",
+                    "error_code", "playback_write_stalled",
+                    "error_class", stalled.getClass().getName(),
+                    "error_message", safeMessage(stalled)));
+            }
         } catch (Throwable error) {
             if (running.get()) {
                 emit(started, "uplink_error", Map.of(
@@ -730,19 +776,29 @@ public final class PhoneAudioBridge {
         return offset;
     }
 
-    private static void writeTrackFrame(AudioTrack track, byte[] frame, int count)
-            throws IOException {
+    static boolean writeTrackFrame(AudioTrack track, byte[] frame, int count, AtomicBoolean running)
+            throws IOException, InterruptedException, TimeoutException {
         int offset = 0;
+        int zeroWrites = 0;
         while (offset < count) {
+            if (!running.get() || Thread.currentThread().isInterrupted()) return false;
             int written = track.write(frame, offset, count - offset, AudioTrack.WRITE_BLOCKING);
             if (written < 0) {
                 throw new IOException("AudioTrack write failed: " + written);
             }
             if (written == 0) {
+                // A stalled OEM track can return zero even for WRITE_BLOCKING. Let the
+                // media owner reconnect this PCM session instead of spinning forever.
+                if (++zeroWrites > MAX_ZERO_WRITE_RETRIES) {
+                    throw new TimeoutException("AudioTrack write made no progress");
+                }
+                Thread.sleep(ZERO_WRITE_RETRY_MS);
                 continue;
             }
+            zeroWrites = 0;
             offset += written;
         }
+        return true;
     }
 
     private static boolean tryAddSamsungVoiceTxTag(AudioAttributes.Builder builder) {

@@ -19,6 +19,13 @@ public final class CloudSMSEventTests {
     private static final String TIMESTAMP = "2024-10-27T03:33:20Z";
 
     public static void main(String[] args) throws Exception {
+        for (var keys : new E2ESMSCrypto.Keys[]{null, E2ESMSCrypto.keys(KEY)}) {
+            var value = source().put("received_at_ms", 1_800_000_000_000L);
+            var request = CloudSMSEvent.body(identity(), value, TIMESTAMP, keys);
+            equal(1_800_000_000_000L, request.getLong("received_at_ms"), "receipt timestamp survives retry");
+            equal(TIMESTAMP, request.getString("timestamp"), "preserve original carrier time");
+            cases++;
+        }
         plaintextWithoutKey();
         encryptedHasNoPlaintext();
         noPlaintextFallback();
