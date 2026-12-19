@@ -351,8 +351,17 @@ struct AirSIMAPI: Sendable {
     }
     func audioHostConfig() async throws -> MaVoAudioHostConfig { try await get("api/calls/audio/host/config") }
 
-    func sendSMS(to phone: String, message: String, simAccount: String? = nil) async throws -> SMSSendResult {
+    func sendSMS(to phone: String, message: String, simAccount: String? = nil,
+                 requestID: UUID? = nil, line: SMSLine? = nil) async throws -> SMSSendResult {
         var payload = ["phone": phone, "message": message]
+        if let requestID {
+            payload["request_id"] = requestID.uuidString.lowercased()
+            payload["time"] = String(Int64(Date().timeIntervalSince1970))
+            if let index = line?.index, let sub = line?.subscription, index >= 0, sub >= 0 {
+                payload["slot"] = String(index)
+                payload["subscription"] = String(sub)
+            }
+        }
         if let simAccount, !simAccount.isEmpty { payload["sim_account"] = simAccount }
         return try await postDecoded("api/sms/send", payload, timeout: 80)
     }

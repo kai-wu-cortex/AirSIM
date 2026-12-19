@@ -155,7 +155,7 @@ public final class VoWLANPairingStore {
         return !records(context).isEmpty();
     }
 
-    public static void clear(Context context) {
+    public static synchronized void clear(Context context) {
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
                 .remove(LEGACY_SECRET).remove(RECORDS).remove(LEGACY_MIGRATED).apply();
     }

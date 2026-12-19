@@ -365,9 +365,10 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
                         ? runtime.status() : runtime.apply(PureLocalModeWire.command(body), "ble:" + identity);
                 result = VoBLECallController.Result.success(PureLocalModeWire.status(status).toString());
             } else if ("sms_send".equals(action)) {
-                String sent = SMSCommandExecutor.sendFromVoBLE(
-                        this, requestId, body.optString("number", ""),
-                        body.optString("message", ""), body.optString("sim_account", ""));
+                String sent = RuntimeMode.isStandalone(this) && body.has("sms_request_id")
+                        ? com.airsim.phonecontrol.StandaloneSMSOut.bluetooth(this, body)
+                        : SMSCommandExecutor.sendFromVoBLE(this, requestId, body.optString("number", ""),
+                                body.optString("message", ""), body.optString("sim_account", ""));
                 result = sent.startsWith("ok:")
                         ? VoBLECallController.Result.success(sent.substring(3))
                         : VoBLECallController.Result.failure("sms_failed",

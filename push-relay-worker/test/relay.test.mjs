@@ -2070,7 +2070,7 @@ async function withCapturedPushes(run) {
 test("healthz advertises end-to-end encrypted SMS support", async () => {
   const health = await worker.fetch(new Request("https://relay.example/healthz"), testEnvironment());
   const body = await health.json();
-  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1 });
+  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1, e2e_sms_out: 1 });
   assert.equal(body.version, "0.2.1");
 });
 
@@ -2531,4 +2531,52 @@ test("an unavailable STATUS cannot bypass a claim and failed telemetry cannot un
     assert.deepEqual(await (await send()).json(), { duplicate: true });
     assert.equal(calls, 1);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test("sealed SMS requires a directed v2 command and stores no plaintext fields", async () => {
+  const env = testEnvironment();
+  env.COMMANDS = new MemoryCommandNamespace();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const auth = {device_id: registration.device_id, device_secret: registration.device_secret};
+  const payload = { ...auth, command_id: crypto.randomUUID(), target_agent_id: "android-A",
+    type: "sms_out_v1", box: Buffer.alloc(572).toString("base64url") };
+  const enqueue = body => worker.fetch(post("/v2/commands/enqueue", body), env);
+  assert.equal((await worker.fetch(post("/v1/commands/enqueue", payload), env)).status, 400);
+  for (const change of [{number:"000"}, {message:"fixture"}, {sim_account:"sim"}, {target_agent_id:null},
+      {box:"A".repeat(767)}, {box:payload.box.slice(0,-1)+"B"}, {box:payload.box+"="}]) {
+    assert.equal((await enqueue({...payload, ...change})).status, 400);
+  }
+  assert.equal((await enqueue(payload)).status, 202);
+  assert.equal((await enqueue({...payload, box:Buffer.alloc(572, 1).toString("base64url")})).status, 409);
+  const result = await worker.fetch(post("/v2/commands/pull", {...auth, agent_id:"android-A"}), env);
+  const { commands } = await result.json();
+  assert.equal(commands.length, 1);
+  assert.deepEqual(Object.keys(commands[0]).sort(),
+    ["box","command_id","expires_at","issued_at","target_agent_id","type"]);
+  assert.equal(commands[0].box, payload.box);
+});
+
+test("sealed command progress cannot finalize a send or attach plaintext to a receipt", async () => {
+  const env = testEnvironment();
+  env.COMMANDS = new MemoryCommandNamespace();
+  await worker.fetch(post("/v1/devices/register", registration), env);
+  const auth = {device_id: registration.device_id, device_secret: registration.device_secret};
+  const query = {...auth, command_id: crypto.randomUUID(), target_agent_id: "android-A"};
+  const request = {...query, type:"sms_out_v1", box:Buffer.alloc(572).toString("base64url")};
+  assert.equal((await worker.fetch(post("/v2/commands/enqueue", request), env)).status, 202);
+  const result = async () => (await worker.fetch(post("/v2/commands/result", query), env)).json();
+  const box = Buffer.alloc(220).toString("base64url");
+  const complete = fields => worker.fetch(post("/v2/commands/complete",
+    {...auth, command_id:query.command_id, agent_id:"android-A", status:"completed", ...fields}), env);
+  for (const fields of [{result:{sent:true}}, {result:{box,segments:1}}, {result:{box:"A".repeat(292)}},
+      {status:"failed",error:"sensitive"}, {result:{box},error:"sensitive"}]) {
+    assert.equal((await complete(fields)).status, 400);
+  }
+  assert.equal((await complete({status:"progress",result:{box}})).status, 202);
+  assert.equal((await result()).status, "pending");
+  const final = {box:Buffer.alloc(220, 1).toString("base64url")};
+  assert.equal((await complete({result:final})).status, 202);
+  await complete({status:"progress",result:{box}});
+  assert.deepEqual((await result()).result, final);
+  assert.equal((await result()).status, "completed");
 });

@@ -396,3 +396,106 @@ final class MemoryE2EKeyStore: E2EKeyStoring, @unchecked Sendable {
 
     func canStore() -> Bool { failure == nil }
 }
+
+final class OutgoingSMSTests: XCTestCase {
+    func testExplicitCapabilitiesOnly() {
+        for flag in ["1", "0", "true", "null", "2", "\"1\""] {
+            let data = Data("""
+            {"ok":true,"service":"airsim-push-relay","version":"1","capabilities":{"agent_command_routing":1,"e2e_sms":1,"e2e_sms_out":\(flag)}}
+            """.utf8)
+            if flag == "1" {
+                XCTAssertNoThrow(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: data))
+            } else {
+                XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: data))
+            }
+            XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 401, data: data))
+        }
+        for flags in ["{}", #"{"e2e_sms":1}"#, #"{"e2e_sms_out":1}"#, #"{"agent_command_routing":1,"e2e_sms":1}"#] {
+            let data = Data("""
+            {"ok":true,"service":"airsim-push-relay","version":"1","capabilities":\(flags)}
+            """.utf8)
+            XCTAssertThrowsError(try RelayHealthValidation.encryptedSMS(statusCode: 200, data: data))
+        }
+    }
+
+    @MainActor
+    func testSingleAttemptAcrossComposersAndRoutes() throws {
+        let key = SMSAttempts.key("00000", UUID().uuidString)
+        defer { SMSAttempts.leave(key); try? SMSAttempts.save(nil, key: key) }
+        XCTAssertTrue(SMSAttempts.enter(key))
+        XCTAssertFalse(SMSAttempts.enter(key))
+        var attempt = SMSAttempts.Attempt(id: UUID(), date: Date(), agent: "synthetic")
+        try SMSAttempts.save(attempt, key: key)
+        XCTAssertEqual(try SMSAttempts.pending(key)?.id, attempt.id)
+        attempt.date = Date().addingTimeInterval(-601)
+        try SMSAttempts.save(attempt, key: key)
+        XCTAssertNil(try SMSAttempts.pending(key))
+    }
+
+    func testNoDefaultOrAmbiguousSubscription() throws {
+        let slots = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data("""
+        [{"id":"first","slot_index":0,"sub_id":41,"label":"A"},
+         {"id":"second","slot_index":1,"sub_id":42,"label":"B"},
+         {"id":"first","slot_index":0,"sub_id":43,"label":"C"}]
+        """.utf8))
+        let line = SMSLine(agentID: "a", slot: slots[0])
+        XCTAssertTrue(line.matches([slots[1], slots[0]], strict: true))
+        XCTAssertFalse(line.matches([slots[2]], strict: true))
+        XCTAssertFalse(line.matches(slots, strict: true))
+        XCTAssertFalse(line.matches([], strict: true))
+        XCTAssertNotEqual(line, SMSLine(agentID: "b", slot: slots[0]))
+        XCTAssertFalse(SMSLine(agentID: "a", slot: nil).matches([], strict: true))
+    }
+
+    // The optional integration run creates a fresh simulator and supplies a loopback
+    // workerd endpoint and ephemeral pairing material. No App registration, LAN or BLE.
+    @MainActor
+    func testIsolatedRelay() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let port = env["AIRSIM_SMS_PORT"].flatMap(UInt16.init),
+              let encoded = env["AIRSIM_SMS_PAIR"], let root = Data(base64Encoded: encoded)
+        else { throw XCTSkip("Run tests/sms-out/test.sh simulator for the isolated integration") }
+        XCTAssertFalse(CloudSignalingPreference.isEnabled())
+        let registration = AgentPushRegistration(cloudModeEnabled: true, deviceID: "synthetic-client",
+            deviceSecret: "synthetic-credential", token: "", alertToken: "", watchVoIPToken: "",
+            watchBundleID: "", liveActivityPushToStartToken: "", bundleID: "synthetic",
+            environment: "sandbox", relayURL: "https://127.0.0.1:\(port)")
+        let channel = try SealedSMS(deviceID: registration.deviceID, agentID: "synthetic-agent",
+            smsKey: root.prefix(32), localKey: root.dropFirst(32))
+        let controller = VoIPPushController.shared
+        for index in 0...1 {
+            let slot = try JSONDecoder().decode(AndroidSIMSlot.self, from: Data("""
+            {"id":"synthetic-account-\(index)","slot_index":\(index),"sub_id":\(41 + index),"label":"A"}
+            """.utf8))
+            let line = SMSLine(agentID: channel.agentID, slot: slot)
+            let number = "000000000\(index)"
+            let text = index == 0 ? "SIMULATOR-ENGLISH" : String(repeating: "模拟器长短信", count: 200)
+            let key = SMSAttempts.key(number, text)
+            defer { try? SMSAttempts.save(nil, key: key) }
+            let attempt = SMSAttempts.Attempt(id: UUID(), date: Date(), agent: line.agentID)
+            var updates = [String]()
+            if index == 0 {
+                do {
+                    _ = try await controller.submitCloudSMS(to: number, message: text, line: line, key: key,
+                        attempt: attempt, registration: registration, onProgress: { _ in }, channel: { channel })
+                    XCTFail("An old relay must fail before enqueue")
+                } catch CloudSMSError.notAllowed {}
+                XCTAssertNil(try SMSAttempts.pending(key))
+            }
+            do {
+                let result = try await controller.submitCloudSMS(to: number, message: text, line: line, key: key,
+                    attempt: attempt, registration: registration, onProgress: { updates.append($0) }, channel: { channel })
+                XCTAssertEqual(index, 1, "A plaintext sent flag cannot finalize the first message")
+                XCTAssertTrue(result.sent)
+                XCTAssertGreaterThan(result.segments ?? 0, 1)
+            } catch CloudSMSError.submitted {
+                XCTAssertEqual(index, 0, "Missing or forged final receipt must preserve the original request")
+            }
+            XCTAssertEqual(updates.count, 2)
+            let replay = try XCTUnwrap(SMSAttempts.pending(key))
+            let recovered = try await controller.submitCloudSMS(to: number, message: text, line: line, key: key,
+                attempt: replay, registration: registration, onProgress: { _ in }, channel: { channel })
+            XCTAssertTrue(recovered.sent)
+        }
+    }
+}

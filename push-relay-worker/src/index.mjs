@@ -139,7 +139,7 @@ async function routeRequest(request, env) {
     }
   }
   if (request.method === "GET" && url.pathname === "/healthz") {
-    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1", capabilities:{agent_command_routing:1,e2e_sms:1} });
+    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1", capabilities:{agent_command_routing:1,e2e_sms:1,e2e_sms_out:1} });
   }
   const callConnect = url.pathname.match(/^\/v1\/calls\/([0-9a-f-]+)\/connect$/i);
   if (request.method === "GET" && callConnect) {
@@ -234,7 +234,9 @@ async function enqueueDeviceCommand(request, env) {
   const value = await readJSON(request);
   const authenticated = await authenticate(value, env);
   if (authenticated.response) return authenticated.response;
-  const validation = validateDeviceCommand(value);
+  const sealed = value.type === "sms_out_v1";
+  const validation = sealed ? validateSealedSMS(value, routingV2(request))
+    : validateDeviceCommand(value);
   if (validation) return jsonResponse(400, { error: validation });
   let target = routingV2(request) ? parseAgentID(value.target_agent_id) : undefined;
   let dtmfCall = null;
@@ -260,7 +262,7 @@ async function enqueueDeviceCommand(request, env) {
     ...(target !== undefined ? {target_agent_id:target} : {}),
     issued_at: new Date().toISOString(),
     expires_at: new Date(Date.now() + (value.type === "send_sms" ? 5 : 2) * 60_000).toISOString(),
-    number: normalizePhoneNumber(value.number),
+    ...(sealed ? {box: value.box} : {number: normalizePhoneNumber(value.number)}),
     ...(value.type === "send_sms" ? { message: value.message.trim() } : {}),
     ...(["dial", "send_sms"].includes(value.type) && value.sim_account ? { sim_account: value.sim_account } : {}),
     ...(dtmfCall ? {call:dtmfCall,owner:"iphone"} : {}),
@@ -361,7 +363,7 @@ async function completeDeviceCommand(request, env) {
   const authenticated = await authenticate(value, env);
   if (authenticated.response) return authenticated.response;
   if (!UUID_PATTERN.test(value.command_id || "") ||
-      !["completed", "failed"].includes(value.status)) {
+      !["completed", "failed", "progress"].includes(value.status)) {
     return jsonResponse(400, { error: "invalid command completion" });
   }
   const stub = env.COMMANDS.get(env.COMMANDS.idFromName(authenticated.device.device_id));
@@ -470,6 +472,28 @@ function validateCallAction(value, call, callUUID, generation) {
     return { status: 400, error: "invalid trace id" };
   }
   return { status: 0, error: "" };
+}
+
+function opaqueSMSBox(box, limit) {
+  if (typeof box !== "string" || box.length <= 80 || box.length > limit || !/^[A-Za-z0-9_-]+$/.test(box))
+    return false;
+  // No padding or nonzero spare bits in unpadded base64url.
+  switch (box.length % 4) {
+    case 0: return true;
+    case 2: return /[AQgw]$/.test(box);
+    case 3: return /[AEIMQUYcgkosw048]$/.test(box);
+    default: return false;
+  }
+}
+
+function validateSealedSMS(value, enabled) {
+  const fields = ["device_id", "device_secret", "target_agent_id", "type", "command_id", "box"];
+  if (!enabled || Object.keys(value).some(k => !fields.includes(k)) ||
+      typeof value.command_id !== "string" || !UUID_PATTERN.test(value.command_id) ||
+      value.command_id !== value.command_id.toLowerCase() || !opaqueSMSBox(value.box, 24576) ||
+      (Math.floor(value.box.length * 3 / 4) - 60) % 512 !== 0)
+    return "invalid sealed SMS";
+  return "";
 }
 
 function validateDeviceCommand(value) {
@@ -669,7 +693,7 @@ export class DeviceCommandSession {
     if (url.pathname === "/complete" && request.method === "POST") {
       const value = await request.json();
       if (!UUID_PATTERN.test(value?.command_id || "") ||
-          !["completed", "failed"].includes(value?.status)) {
+          !["completed", "failed", "progress"].includes(value?.status)) {
         return jsonResponse(400, { error: "invalid command completion" });
       }
       const updated = await this.completeCommand(value, callerAgentID);
@@ -685,7 +709,7 @@ export class DeviceCommandSession {
     let value;
     try { value = JSON.parse(message); } catch { return; }
     if (!UUID_PATTERN.test(value?.command_id || "") ||
-        !["completed", "failed"].includes(value?.status)) return;
+        !["completed", "failed", "progress"].includes(value?.status)) return;
     if (socket.readyState !== undefined && socket.readyState !== 1) return;
     try { await this.completeCommand(value, socket.deserializeAttachment()?.agent_id ?? null); }
     catch (error) { if (!(error instanceof RoutingError)) throw error; }
@@ -696,7 +720,20 @@ export class DeviceCommandSession {
     const record = await this.storage.get(key);
     if (!record) return false;
     if (!matchesTarget(record.command?.target_agent_id, callerAgentID)) throw new RoutingError(403,"wrong_agent");
+    if (record.command?.type === "sms_out_v1") {
+      const receipt = ["completed", "progress"].includes(value.status) && !value.error && opaqueSMSBox(value.result?.box, 512)
+        && value.result.box.length === 294 && Object.keys(value.result).length === 1;
+      const rejected = value.status === "failed" && !value.result && value.error === "sms_rejected";
+      if (!receipt && !rejected) throw new RoutingError(400, "invalid sealed result");
+    }
     if (["completed", "failed", "expired"].includes(record.status)) return true;
+    if (value.status === "progress") {
+      if (record.command?.type !== "sms_out_v1") throw new RoutingError(400, "invalid progress");
+      // Progress is opaque and nonterminal. Keep retries and expiry active.
+      record.result = value.result;
+      await this.storage.put(key, record);
+      return true;
+    }
     record.status = value.status;
     record.completed_at_ms = Date.now();
     record.completed_at = new Date().toISOString();
@@ -875,6 +912,7 @@ export class DeviceCommandSession {
 function sameCommandIntent(left, right) {
   if (left?.type !== right?.type) return false;
   if (!matchesTarget(left?.target_agent_id, right?.target_agent_id)) return false;
+  if (left?.type === "sms_out_v1") return left.box === right.box;
   if (left?.type !== "call_control" && (left?.number !== right?.number || left?.message !== right?.message)) return false;
   if (left?.type === "dtmf") return stringValue(left.call?.call_uuid).toLowerCase() === stringValue(right.call?.call_uuid).toLowerCase()
     && (Number(left.call?.generation)||1) === (Number(right.call?.generation)||1);
@@ -1647,6 +1685,8 @@ async function receiveAgentHeartbeat(request, env) {
     ...(Object.prototype.hasOwnProperty.call(heartbeat, "phone_number")
       ? { phone_number: stringValue(heartbeat.phone_number).trim() }
       : {}),
+    ...(opaqueSMSBox(heartbeat.sms_out_v1, 24576)
+      ? {sms_out_v1: heartbeat.sms_out_v1} : {}),
     ...(Array.isArray(heartbeat.sim_slots) ? { sim_slots: simSlots(heartbeat.sim_slots) } : {}),
     agent_version: stringValue(heartbeat.agent_version),
     at_ok: heartbeat.at_ok,

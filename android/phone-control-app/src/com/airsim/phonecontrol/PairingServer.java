@@ -178,17 +178,20 @@ public final class PairingServer implements Closeable {
                     .put("agent_id", AndroidAgentIdentity.agentID(context))
                     // Display hint only. It does not establish identity or reachability.
                     .put("device_name", AndroidAgentIdentity.deviceName());
-            VoWLANPairingStore.saveEncoded(context, vowlanSecret, clientHash);
             boolean localMode = registration.optBoolean("local_mode", false);
-            if (!localMode) {
-                String deviceID = registration.optString("device_id", "");
-                String relayURL = registration.optString("relay_url", "");
-                if (e2eKey != null) {
-                    E2EKeyStore.save(context, deviceID, relayURL, e2eKey);
-                    BridgeLog.info("e2e_sms_key_saved");
-                } else if (E2EKeyStore.remove(context, deviceID, relayURL)) {
-                    // Each pairing replaces the key; a pairing without one turns encryption off.
-                    BridgeLog.info("e2e_sms_key_cleared");
+            synchronized (VoWLANPairingStore.class) {
+                if (!localMode && RuntimeMode.isStandalone(context)) StandaloneSMSOut.revoke(context);
+                VoWLANPairingStore.saveEncoded(context, vowlanSecret, clientHash);
+                if (!localMode) {
+                    String deviceID = registration.optString("device_id", "");
+                    String relayURL = registration.optString("relay_url", "");
+                    if (e2eKey != null) {
+                        E2EKeyStore.save(context, deviceID, relayURL, e2eKey);
+                        StandaloneSMSOut.authorize(context, registration, e2eKey, vowlanSecret);
+                        BridgeLog.info("e2e_sms_key_saved");
+                    } else if (E2EKeyStore.remove(context, deviceID, relayURL)) {
+                        BridgeLog.info("e2e_sms_key_cleared");
+                    }
                 }
             }
             byte[] acknowledgementSecret = PairingCrypto.decodeBase64URL(vowlanSecret);

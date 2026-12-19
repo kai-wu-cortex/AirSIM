@@ -271,6 +271,7 @@ public final class StandaloneAgentService extends Service {
                 .put("at_ok", true).put("cellular_state", "registered")
                 .put("cellular_registration", "Android Telecom")
                 .put("cellular_recovery", "not_required").put("ecm_carrier", "android-default");
+        StandaloneSMSOut.heartbeat(this, registration, heartbeat);
         relay.postJSON(registration, "/v1/events/heartbeat", heartbeat, 12_000, generation);
         lastHeartbeat = System.currentTimeMillis();
         store.recordHeartbeat();
@@ -290,21 +291,27 @@ public final class StandaloneAgentService extends Service {
             JSONObject command = commands.getJSONObject(index);
             if (!agentID(registration).equals(command.optString("target_agent_id"))) continue;
             String commandID = command.optString("command_id", "").toLowerCase();
-            if (commandID.isBlank() || completedCommands.contains(commandID)) continue;
+            boolean sealed = "sms_out_v1".equals(command.optString("type"));
+            if (commandID.isBlank() || (!sealed && completedCommands.contains(commandID))) continue;
             JSONObject result;
             try {
                 String expires = command.optString("expires_at", "");
                 if (expires.isEmpty() || Instant.now().isAfter(Instant.parse(expires))) {
                     result = new JSONObject().put("command_id", commandID).put("status", "failed")
-                            .put("error", "云端命令已过期");
+                            .put("error", sealed ? "sms_rejected" : "云端命令已过期");
                 } else {
                     if (!commandConfiguration.isCurrent(snapshot)) return;
                     result = StandaloneAgentGateway.get(this).executeCloudCommand(command,
-                            () -> generation.isCurrent() && commandConfiguration.isCurrent(snapshot));
+                            () -> generation.isCurrent() && commandConfiguration.isCurrent(snapshot),
+                            progress -> {
+                                JSONObject body = identity(registration).put("command_id", commandID)
+                                        .put("status", "progress").put("result", progress.getJSONObject("result"));
+                                relay.postJSON(registration, "/v2/commands/complete", body, 5_000, generation);
+                            });
                 }
             } catch (Exception error) {
                 result = new JSONObject().put("command_id", commandID).put("status", "failed")
-                        .put("error", DebugRedactor.sanitize(error.getMessage()));
+                        .put("error", sealed ? "sms_rejected" : DebugRedactor.sanitize(error.getMessage()));
             }
             JSONObject completion = identity(registration);
             for (String key : new String[]{"command_id", "status", "result", "error"}) {
@@ -352,6 +359,7 @@ public final class StandaloneAgentService extends Service {
                 socket.setReadTimeout(20_000);
                 BridgeLog.info("standalone_command_channel_connected");
                 final var commandSnapshot = snapshot;
+                final var connection = socket;
                 while (running && generation.isCurrent() && commandConfiguration.isCurrent(snapshot)) {
                     try {
                         StandaloneWebSocket.Message message = socket.read();
@@ -361,7 +369,8 @@ public final class StandaloneAgentService extends Service {
                         if (!generation.isCurrent()) break;
                         if (!agentID(registration).equals(command.optString("target_agent_id"))) continue;
                         JSONObject result = StandaloneAgentGateway.get(this).executeCloudCommand(command,
-                                () -> generation.isCurrent() && commandConfiguration.isCurrent(commandSnapshot));
+                                () -> generation.isCurrent() && commandConfiguration.isCurrent(commandSnapshot),
+                                progress -> connection.writeText(progress.toString()));
                         socket.writeText(result.toString());
                     } catch (SocketTimeoutException timeout) {
                         socket.writePing("command-keepalive".getBytes(StandardCharsets.US_ASCII));
