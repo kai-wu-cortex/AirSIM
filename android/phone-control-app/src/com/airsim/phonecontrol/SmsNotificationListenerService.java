@@ -48,19 +48,23 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
                 text(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)));
         if (body.isEmpty()) return;
         if (!isActualMessageNotification(notification, sender, body)) return;
-        if (SMSNotificationFallback.isRedactedBody(body)) {
-            Context application = getApplicationContext();
-            // Do not create a fake SMS from a privacy placeholder. Read the
-            // authorized inbox instead; retries allow the provider to commit.
+        Context application = getApplicationContext();
+        long now = System.currentTimeMillis();
+        long postedAt = sbn.getPostTime() > 0 ? sbn.getPostTime() : now;
+        boolean redacted = SMSNotificationFallback.isRedactedBody(body);
+        NotificationIdentity identity = messageIdentity(application, notification, body);
+        long timestamp = SMSNotificationFallback.freshTimestamp(
+                identity.timestamp(), notification.when, postedAt, now);
+        if (redacted || timestamp == 0) {
+            // Only the authorized inbox can establish the real content of a
+            // placeholder or a fresh receipt for a delayed carrier message.
             RECOVERY.request(() -> {
                 if (isEnabled(application)) SMSInboxScanner.scanAfterNotification(application);
             }, (task, delay) -> FALLBACK.schedule(task, delay, TimeUnit.MILLISECONDS));
-            BridgeLog.info("sms_notification_redacted inbox_recovery_scheduled");
+            BridgeLog.info(redacted ? "sms_notification_redacted inbox_recovery_scheduled"
+                    : "sms_notification_stale inbox_recovery_scheduled");
             return;
         }
-        long postedAt = sbn.getPostTime() > 0 ? sbn.getPostTime() : System.currentTimeMillis();
-        Context application = getApplicationContext();
-        NotificationIdentity identity = messageIdentity(application, notification, body, postedAt);
         String address = SMSNotificationFallback.notificationSender(sender, identity.address());
         if (address.isEmpty()) return;
         String notificationKey = sbn.getKey();
@@ -73,7 +77,7 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
             if (simSlot.isEmpty() || SMSNotificationFallback.phoneNumber(address).isEmpty()) {
                 SMSInboxScanner.scanAfterNotification(application);
             }
-            forward(application, address, body, identity.timestamp(), postedAt, notificationKey, simSlot);
+            forward(application, address, body, timestamp, postedAt, notificationKey, simSlot);
         }, NATIVE_GRACE_MS, TimeUnit.MILLISECONDS);
     }
 
@@ -97,8 +101,7 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
 
     private record NotificationIdentity(String address, long timestamp) {}
 
-    private static NotificationIdentity messageIdentity(Context context, Notification notification,
-                                                        String body, long postedAt) {
+    private static NotificationIdentity messageIdentity(Context context, Notification notification, String body) {
         if (notification.extras.containsKey(Notification.EXTRA_MESSAGES)) {
             try {
                 Notification.Style style = Notification.Builder.recoverBuilder(context, notification).getStyle();
@@ -108,12 +111,12 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
                         String senderUri = latest.getSenderPerson() == null ? null : latest.getSenderPerson().getUri();
                         Uri uri = senderUri == null ? null : Uri.parse(senderUri);
                         String address = uri != null && "tel".equals(uri.getScheme()) ? text(uri.getSchemeSpecificPart()) : "";
-                        return new NotificationIdentity(address, latest.getTimestamp() > 0 ? latest.getTimestamp() : postedAt);
+                        return new NotificationIdentity(address, latest.getTimestamp());
                     }
                 }
             } catch (RuntimeException ignored) { /* Preserve notification-only delivery. */ }
         }
-        return new NotificationIdentity("", postedAt);
+        return new NotificationIdentity("", 0);
     }
 
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {}

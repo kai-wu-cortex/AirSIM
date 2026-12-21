@@ -315,7 +315,7 @@ final class VoBLECallCoordinator {
         mediaRequestVersion += 1
         earlyDeadlineTask?.cancel(); earlyDeadlineTask = nil
         earlyMediaAudible = false; earlyMediaUnavailable = true
-        audio.stop(); media.stop(identity: identity.mediaIdentity)
+        audio.stop(preservingMute: true); media.stop(identity: identity.mediaIdentity)
     }
 
     private func receive(_ event: VoBLEAndroidEvent) {
@@ -450,7 +450,7 @@ final class VoBLECallCoordinator {
             if receiveOnly {
                 // Old agents reject the optional command. Keep waiting for Telecom;
                 // never retry dial, manufacture ACTIVE, or acquire a microphone.
-                audio.stop()
+                audio.stop(preservingMute: true)
                 earlyMediaUnavailable = true
                 await traceRecorder.recordEvent(source: "APP", category: "voble", phase: "early_media_unavailable",
                     title: "此设备暂未提供接通前运营商音频", fields: [:])

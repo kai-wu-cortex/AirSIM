@@ -15,13 +15,17 @@ enum AppReleaseNotes {
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        "通话接通后可手动录音。在「最近通话」点波形图标即可播放、导出、分享或批量删除录音。",
+        "云端通话接通后会检查双向音频。对方听不见时，AirSIM 会尝试恢复上行音频，保留当前通话。",
+        "离线期间积压的旧短信可静默补收。建议同时更新安卓端和自建 Relay。",
+        "最近通话默认隐藏未知 SIM 提示，可在「设置」的「来电与短信」中恢复显示。",
         "收到有效配对回执后，iPhone 会立即保存设备。设备暂时离线时，仍可在已配对设备中找到。",
         "重新配对时更新原设备的连接凭据，减少旧连接干扰云端短信解密的情况。",
         "合并同一条短信的多路提醒。能确认运营商原始号码时，回复使用短信号码，避免误用通知标题。",
         "新增帮助与支持、隐私政策和许可说明入口；按实际用途补齐各组件隐私清单。",
         "灵动岛切换设备后同步当前标记与所在页，紧凑态跟随当前设备；支持多设备动态布局、运营商标签和号码尾号隐私模式。",
         "通话中可收起通话页查看与回复短信，再返回同一通电话；补齐系统接听和系统发起通话的 AirSIM 本地记录。",
-        "最近通话回拨优先使用原记录的设备和 SIM；来源或卡槽不可用时提示，不静默换成拨号盘所选卡。",
+        "最近通话回拨优先使用原记录的设备和 SIM。无法确认时，使用拨号页当前选择的设备和 SIM。",
         "完善局域网与 Tailscale 已保存地址的自动恢复，以及蓝牙断线返回后的认证重连；需同步更新安卓端。",
         "勿扰或专注模式正常过滤来电时，不再显示通用启动失败提示；iPhone 接听后通知 Watch 停止响铃。",
         "修正未知卡槽显示成 SIM 0 或问号的问题，保留号码与信号；尚未取得真实卡槽时显示 SIM 未知。",
@@ -156,22 +160,22 @@ private struct NewFeaturePage: Identifiable {
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
         NewFeaturePage(
-            id: 28, kicker: "设备配对",
-            title: "配对完成，\n设备就能找到",
-            body: "配对成功后，设备会立即出现在已配对列表里。即使暂时离线，也能分别查看连接和短信加密状态。",
-            symbol: "checkmark.circle.fill", accent: .green, demo: .connectionModes
+            id: 31, kicker: "通话录音",
+            title: "手动录音，\n保存在 iPhone 上",
+            body: "告知对方后，接通时点右上角的录音按钮。录音保存在本机，点「最近通话」里的波形图标即可回放、分享或批量删除。",
+            symbol: "waveform", accent: .pink, demo: .recordings
         ),
         NewFeaturePage(
-            id: 29, kicker: "短信通知",
-            title: "同一条短信，\n减少重复提醒",
-            body: "合并通知预览和原始短信。收到运营商短信时，已核实的服务号码会用于回复，避免把通知标题当成收件人。",
-            symbol: "message.fill", accent: .blue, demo: .smsReading
+            id: 32, kicker: "云端通话",
+            title: "接通后，\n自动检查双向声音",
+            body: "如果对方突然听不到你的声音，AirSIM 会尝试恢复音频传输，无需重新拨号。请同时更新安卓端。",
+            symbol: "phone.connection.fill", accent: .cyan, demo: .cloudAudio
         ),
         NewFeaturePage(
-            id: 30, kicker: "重新配对",
-            title: "更换连接，\n同步更新凭据",
-            body: "重新配对同一台手机时，AirSIM 会更新连接凭据，减少旧连接影响加密短信接收的情况。建议同时更新安卓端。",
-            symbol: "lock.shield.fill", accent: .cyan, demo: .secureNotifications
+            id: 33, kicker: "短信通知",
+            title: "旧短信补收，\n少一些打扰",
+            body: "设备恢复联网时，超过 15 分钟的积压短信会尝试静默补收。新短信照常提醒。自建 Relay 的用户请同步更新服务端。",
+            symbol: "message.fill", accent: .green, demo: .smsReading
         ),
         NewFeaturePage(
             id: 19, kicker: "设备切换与 SIM 展示",
@@ -442,6 +446,7 @@ private struct NewFeaturePageView: View {
 
 
 private enum NewFeatureDemo: String {
+    case recordings, cloudAudio
     case u30Air, widgetSummary, publicTLS, unreadBadges, connectionModes, settingsOverview, audioBuffer, carrierAudio, secureNotifications, bluetoothRecovery, smsReceipt, simSignals, endpointManagement, smsReading, simPrivacy
 }
 
@@ -451,6 +456,45 @@ private struct FeatureDemoView: View {
 
     var body: some View {
         switch demo {
+        case .recordings:
+            VStack(spacing: 20) {
+                HStack {
+                    Label("通话录音", systemImage: "waveform").font(.headline)
+                    Spacer()
+                    Image(systemName: "square.and.arrow.up")
+                }
+                HStack(spacing: 4) {
+                    ForEach(0..<31, id: \.self) { index in
+                        Capsule()
+                            .fill(index < 14 ? Color.pink : Color.white.opacity(0.32))
+                            .frame(maxWidth: 4)
+                            .frame(height: CGFloat([10, 28, 52, 32, 16, 42, 22, 34, 12][index % 9]))
+                    }
+                }
+                HStack {
+                    Image(systemName: "play.fill")
+                    Text("00:18").monospacedDigit()
+                    Spacer()
+                    Text("00:40").monospacedDigit().foregroundStyle(.secondary)
+                }.font(.subheadline)
+            }
+            .foregroundStyle(.white)
+            .padding(22).frame(maxWidth: 306)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
+        case .cloudAudio:
+            HStack(spacing: 18) {
+                Image(systemName: "iphone")
+                VStack(spacing: 12) {
+                    Image(systemName: "arrow.right").foregroundStyle(.green)
+                    Image(systemName: "cloud.fill").foregroundStyle(.cyan)
+                    Image(systemName: "arrow.left").foregroundStyle(.green)
+                }
+                Image(systemName: "rectangle.portrait")
+            }
+            .font(.system(size: 40, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 40).padding(.vertical, 22)
+            .background(.black, in: RoundedRectangle(cornerRadius: 30))
         case .connectionModes:
             VStack(spacing: 24) {
                 HStack(spacing: 22) {
@@ -537,7 +581,7 @@ private enum FeatureDemoHTML {
         case .widgetSummary: illustration = widgetSummary
         case .publicTLS: illustration = publicTLS
         case .unreadBadges: illustration = unreadBadges
-        case .connectionModes, .settingsOverview: illustration = "" // Rendered natively above.
+        case .recordings, .cloudAudio, .connectionModes, .settingsOverview: illustration = "" // Rendered natively above.
         }
         return """
         <!doctype html><html><head>

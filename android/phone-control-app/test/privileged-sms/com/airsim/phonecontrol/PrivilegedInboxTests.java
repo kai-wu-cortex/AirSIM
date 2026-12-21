@@ -47,8 +47,9 @@ public final class PrivilegedInboxTests {
         provider = new RowsProvider(List.of());
         install(provider);
         equal("[]", recent(-1, 5000, 100), "first scan returns an empty batch");
-        equal("date >= ?", provider.queryArgs.getString("android:query-arg-sql-selection"), "first scan uses the cutoff");
-        equal("[5000]", Arrays.toString(provider.queryArgs.getStringArray("android:query-arg-sql-selection-args")),
+        equal("(date >= ? OR ((date IS NULL OR date <= 0) AND date_sent >= ?))",
+                provider.queryArgs.getString("android:query-arg-sql-selection"), "first scan only falls back to sent time if receipt is missing");
+        equal("[5000, 5000]", Arrays.toString(provider.queryArgs.getStringArray("android:query-arg-sql-selection-args")),
                 "cutoff argument");
         cases++;
 

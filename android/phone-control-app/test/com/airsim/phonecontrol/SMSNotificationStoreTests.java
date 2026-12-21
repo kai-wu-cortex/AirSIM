@@ -12,6 +12,7 @@ public final class SMSNotificationStoreTests {
     private static int checks;
     public static void main(String[] args) throws Exception {
         RelayEgressGate.shared.enableAfterRestore();
+        backlog();
         carrierPreviews(); carrierAmbiguity(); carrierCorrection();
         nativeFirst(); lateNative(); acknowledgedThenRestart(); repeatedAndDualSIM(); ambiguous();
         notificationOnly(); identicalNativeIDs(); legacySlotCollision(); distinctMessages(); failedCommit(); concurrentArrival(); localMode(); legacy(); bounded();
@@ -30,6 +31,39 @@ public final class SMSNotificationStoreTests {
                                       long time, String slot) throws Exception {
         return event(id, nativeSMS, time, slot).put("sender", sender).put("content", nativeSMS
                 ? SMSNotificationFallback.unpad(body) : SMSNotificationFallback.notificationBody(body, null));
+    }
+    private static void backlog() throws Exception {
+        long now = 1_800_000_000_000L, yesterday = now - 86_400_000L;
+        var context = new Context();
+        var store = new StandaloneSMSStore(context);
+        var delayed = event("just-arrived",true,now,"SIM 1")
+                .put("timestamp",java.time.Instant.ofEpochMilli(yesterday).toString());
+        var message = store.ingest(delayed,true,now,"phone-A").message();
+        check(message.getLong("received_at_ms")==now, "BLE payload carries actual receipt, not carrier time");
+        check(!message.has("cloud_device_id"), "recipient never exposed to local payload");
+        store.ingest(event("old",true,yesterday,"SIM 1"),true,yesterday,"phone-A");
+        store.ingest(event("old-acked",true,yesterday,"SIM 2"),true,yesterday,"phone-A");
+        store.acknowledge(new JSONArray().put("old-acked"));
+        store = new StandaloneSMSStore(context.reopen());
+        check(store.localMessages().getJSONObject(0).getLong("received_at_ms")==now, "receipt persists for LAN");
+        check(store.cloudPending("phone-B",now).length()==0, "a different iPhone cannot flush an old queue");
+        var pending = store.cloudPending("phone-A",now);
+        check(pending.length()==2 && pending.getJSONObject(0).getLong("received_at_ms")==now,
+                "same iPhone can still sync offline SMS and delayed carrier receipt");
+        check(pending.getJSONObject(1).getLong("received_at_ms")==yesterday, "do not restamp backlog");
+        check(!pending.getJSONObject(0).has("cloud_device_id"), "recipient stays private");
+        check(store.localMessages().length()==2, "offline unread records retained");
+        check(!store.ingest(event("old-acked",true,yesterday,"SIM 2"),true,now,"phone-A").firstDelivery(),
+                "retired local ACK keeps its dedup ID");
+        var legacy = event("prior",true,yesterday,"SIM 1");
+        legacy.remove("sms_received_at");
+        store.ingest(legacy,true,now);
+        store.bindLegacyCloudRecipient("phone-A");
+        check(store.cloudPending("phone-B",now).length()==0, "pre-upgrade pending SMS bound before replacing pairing");
+        check(store.cloudPending("phone-A",now).length()==3, "legacy backlog retained for same phone");
+        store.acknowledge(new JSONArray().put("prior").put("just-arrived"));
+        check(store.cloudPending("phone-A",now).length()==2, "legacy ACK falls back to stored time, fresh ACK still eligible");
+        check(store.cloudPending("phone-A",now+900_001).length()==1, "no late cloud re-alert after local ACK");
     }
     private static void carrierPreviews() throws Exception {
         var store = new StandaloneSMSStore(new Context());

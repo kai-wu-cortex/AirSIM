@@ -133,6 +133,7 @@ struct VoBLEAndroidSMS: Equatable, Sendable {
     let timestamp: String
     let deliveryID: String
     let simSlot: String
+    let receivedAtMS: Int64?
 }
 
 enum VoBLECentralError: LocalizedError, Equatable {
@@ -1021,7 +1022,8 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
                     content: body["content"] as? String ?? "",
                     timestamp: body["timestamp"] as? String ?? "",
                     deliveryID: body["delivery_id"] as? String ?? "",
-                    simSlot: body["sim_slot"] as? String ?? ""))
+                    simSlot: body["sim_slot"] as? String ?? "",
+                    receivedAtMS: (body["received_at_ms"] as? NSNumber)?.int64Value))
             }
         } catch { errorMessage = error.localizedDescription }
     }

@@ -93,6 +93,13 @@ adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim
 
 日志事件：`standalone_call_event_retry`、`standalone_call_event_dropped`、`standalone_call_event_drop_failed`、`standalone_call_event_other_call`、`standalone_cloud_call_closed_unconfirmed`、`standalone_cloud_media_abandoned`。重试、丢弃和放弃带异常类型、HTTP 状态和 Relay 返回的原因（只保留字母，不含号码等数字）；本地关闭和放弃还带 `call_uuid`，便于对上是哪一通云端通话。关闭被丢弃事件对应的通话时出错，只记 `standalone_call_event_drop_failed`，队列照常继续。
 
+## 短信补收与提醒
+
+- 普通权限和 Shizuku 分开保存收件箱进度。首次扫描或从没有扫描时间的版本升级时只追溯最近 15 分钟。之后按上次完整扫描的开始时间判断，预留 30 秒重叠。恢复备份时获得新 ID 的更早短信只推进游标。离线期间实际收到的短信可继续补收。
+- 以 Android 收件时间 `received_at_ms` 判断是否需要提醒。旧版缺少该字段时回退到原短信 `timestamp`。收到超过 15 分钟的短信不再触发新的声音和横幅。此规则不改变短信在时间线中的原始时间。
+- 重新配对前，旧版未绑定的云队列归入之前的接收设备。只向同一 `device_id` 补传，更新通知 token 不改变收件设备。已经在本地确认接收且超过提醒窗口的记录结束云端重试，保留去重信息。未确认的短信仍可在本地读取。
+- 需要同时更新 Android、Relay 和 iOS 才能覆盖全部路径。可在调试日志中检查 `sms_inbox_scan` 的扫描与跳过数量，以及 `sms_notification_stale`。排查时无需提交号码、短信正文或验证码。
+
 ## 云端短信上传与重试
 
 注册和心跳正常时，单条短信仍可能推送失败。在「状态 → 当前连接模式」查看本次连接的上传结果，点「Push / Relay」可重新检查。只要还有失败项，就优先显示待重试条数，其他短信成功不会清掉提示。
@@ -175,6 +182,14 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
 在 Android AirSIM「设置 → 默认通话卡」中选择「跟随系统默认」或一张已启用的 SIM/eSIM。卡槽与运营商由系统提供；号码仅在已授权且运营商提供时显示。选项本地保存，重启或覆盖安装后保留。BLE、VoWLAN、Relay 和 Android 本机拨号均使用此设置，无需联网选卡。
 
 AirSIM 使用系统 Telecom 的 `EXTRA_PHONE_ACCOUNT_HANDLE` 指定卡，不修改系统默认通话卡，也不修改默认短信卡。每次拨号重新检查账户；指定卡被停用、移除或电话状态权限被撤销时，明确报错，不自动改用其他卡。紧急呼叫仍由系统的安全路由决定，不保证使用此选项。
+
+### 测试虚拟免提的兼容上行
+
+Android 13 及以上的 Standalone 支持尝试虚拟免提。「兼容上行（实验）」默认关闭，目前仅在真我 GT5 Pro（RMX3888）和调试版三星 SM-F766U 上提供。Android 12 的 Redmi 9 仍使用原 PCM 音频桥。
+
+1. 先在原设置下测试一通远端电话。挂断后，进入「设置 → 远端通话音量与本机声音」，先打开「虚拟免提」，再打开「兼容上行（实验）」。
+2. 再次接通远端电话后，系统重定向负责接收声音，普通电话通道负责发送声音。此时会尝试静音安卓本机。请分别确认双方能听到对方、安卓本机是否仍出声，以及挂断后本机声音是否恢复。
+3. 在「状态 → Agent 自动检测」查看上一通的 N4（实际音频路径或回退）和 N8（上行写入与路由）。即使写入成功，仍需对方确认实际可听。出现单向无声时，挂断后关闭兼容上行。关闭虚拟免提也会清除此选项。
 
 ### 配置 VoBLE 蓝牙模式
 

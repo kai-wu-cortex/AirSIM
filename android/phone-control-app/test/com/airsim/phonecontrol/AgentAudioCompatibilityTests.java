@@ -35,6 +35,18 @@ public final class AgentAudioCompatibilityTests {
         expect(CAP + " pcm_failure=session_error pcm_error_code=handshake_failed", false,
             AgentAudioCompatibility.Level.ATTENTION, "待排查");
         expect(LIVE, true, AgentAudioCompatibility.Level.OBSERVED, "已观察到");
+        String mixed = LIVE + " pcm_handsfree=active pcm_profile=redirect_rx_standard_tx";
+        check(AgentAudioCompatibility.evaluate(mixed, true).details().contains("兼容上行已启动"), "mixed Tx hidden");
+        String staleCapabilities = mixed.replace("pcm_cap_tx=telephony", "pcm_cap_tx=missing");
+        expect(staleCapabilities, true, AgentAudioCompatibility.Level.OBSERVED, "已观察到");
+        expect(staleCapabilities.replace("pcm_route=verified", "pcm_route=unverified"), true,
+            AgentAudioCompatibility.Level.INCOMPATIBLE, "需要适配");
+        expect(mixed.replace("pcm_route=verified", "pcm_route=unverified"), true,
+            AgentAudioCompatibility.Level.ATTENTION, "路由待验证");
+        String fallback = LIVE + " pcm_handsfree=tx_route pcm_profile=standard";
+        check(AgentAudioCompatibility.evaluate(fallback, true).details().contains("回退到普通 PCM"), "Tx rejection hidden");
+        check(!AgentAudioCompatibility.evaluate(mixed.replace("pcm_initialized=true", "pcm_initialized=false"), false)
+            .details().contains("兼容上行已启动"), "closed session still reported as using mixed Tx");
         expect(LIVE + " pcm_profile=redmi9_mtk_experimental pcm_capture_route=unknown", true,
             AgentAudioCompatibility.Level.PENDING, "下行路由待验证");
         expect(LIVE + " pcm_capture_route=other", true, AgentAudioCompatibility.Level.ATTENTION, "下行路由异常");

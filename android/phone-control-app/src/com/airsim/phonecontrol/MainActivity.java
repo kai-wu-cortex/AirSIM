@@ -903,6 +903,8 @@ public final class MainActivity extends Activity {
             handsfree.setTextColor(handsfree.isEnabled() ? TEXT : MUTED);
             handsfree.setMinHeight(dp(48));
             handsfree.setChecked(AppConfig.virtualHandsfree(this));
+            volumeCard.addView(handsfree, matchWithTop(8));
+            Runnable refreshUplink = addMixedUplinkSetting(volumeCard, volumeChoices, volumeExplanation);
             handsfree.setOnCheckedChangeListener((button, enabled) -> {
                 if (enabled == AppConfig.virtualHandsfree(this)) return;
                 if (!CallRepository.callIDs().isEmpty()) {
@@ -911,13 +913,15 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 AppConfig.virtualHandsfree(this, enabled);
+                refreshUplink.run();
+                ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+                AirSIMInCallService.refreshAudioPolicy();
                 toast(enabled ? "下次远端通话将尝试系统音频重定向" : "已恢复默认 PCM 通道");
             });
-            volumeCard.addView(handsfree, matchWithTop(8));
         }
         if (RuntimeMode.isStandalone(this) && Build.VERSION.SDK_INT >= 33) {
             volumeCard.addView(description("仅已接通的远端通话尝试使用。需要系统授权和机型支持，启动不成功时尝试原 PCM 桥。"
-                    + "不会添加蓝牙设备，本机声音仍由上方选项控制。"), matchWithTop(2));
+                    + "不会添加蓝牙设备。"), matchWithTop(2));
             TextView probe = secondaryButton("检测虚拟免提支持情况");
             TextView outcome = description("");
             outcome.setVisibility(View.GONE);
@@ -2347,7 +2351,44 @@ public final class MainActivity extends Activity {
         return NetworkSettings.isUsablePort(value) ? value : -1;
     }
 
+    private Runnable addMixedUplinkSetting(LinearLayout card, RadioGroup volumeChoices, TextView explanation) {
+        if (!AppConfig.supportsMixedUplink(this)) return () -> {};
+        Switch mixed = new Switch(this);
+        mixed.setText("兼容上行（实验）");
+        mixed.setMinHeight(dp(48));
+        card.addView(mixed, matchWithTop(4));
+        card.addView(description("需先开启虚拟免提。接通后使用系统重定向接收、普通电话通道发送，并尝试静音安卓麦克风、听筒和扬声器。"
+                + "部分机型仍可能出声或单向无声，请先双向听测，异常时挂断并关闭此项。"), matchWithTop(2));
+        Runnable refresh = () -> {
+            boolean active = AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED;
+            mixed.setEnabled(AppConfig.virtualHandsfree(this));
+            mixed.setTextColor(mixed.isEnabled() ? TEXT : MUTED);
+            mixed.setChecked(active);
+            for (int i = 0; i < volumeChoices.getChildCount(); i++)
+                volumeChoices.getChildAt(i).setEnabled(!active);
+            volumeChoices.setAlpha(active ? 0.5f : 1f);
+            explanation.setText(callAudioVolumeExplanation());
+        };
+        refresh.run();
+        mixed.setOnCheckedChangeListener((button, enabled) -> {
+            if (enabled == (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)) return;
+            if (!CallRepository.callIDs().isEmpty()) {
+                refresh.run();
+                toast("请在通话结束后切换兼容上行");
+                return;
+            }
+            AppConfig.mixedUplink(this, enabled);
+            refresh.run();
+            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            AirSIMInCallService.refreshAudioPolicy();
+            toast(enabled ? "下次远端通话将尝试兼容上行" : "已恢复原音量设置和系统重定向");
+        });
+        return refresh;
+    }
+
     private String callAudioVolumeExplanation() {
+        if (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)
+            return "兼容上行已开启。关闭后会恢复上方音量设置。";
         boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
                 ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";

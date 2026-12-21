@@ -11,6 +11,7 @@ final class SMSNotificationFallback {
     static final long MATCH_MS = 5_000;
     static final long RETAIN_MS = 24 * 60 * 60 * 1_000L;
     static final int MAX_RECENT = 512;
+    static final long NOTIFICATION_WINDOW_MS = 15 * 60 * 1_000L;
     private static final Pattern NUMBER = Pattern.compile("\\+?[0-9 ().-]+");
 
     // MIUI decorates its notification preview with the unread total. This
@@ -54,6 +55,14 @@ final class SMSNotificationFallback {
         if (!big.isEmpty() && !isRedactedBody(big)
                 && (body.isEmpty() || isRedactedBody(body) || big.startsWith(body))) return big;
         return body;
+    }
+
+    // MIUI may repost an unread SMS with a new post time. Prefer the matching
+    // message date, then the original notification date. A stale notification
+    // can trigger an authorized inbox scan, but cannot create a fresh SMS.
+    static long freshTimestamp(long messageAt, long when, long postedAt, long now) {
+        long timestamp = messageAt > 0 ? messageAt : when > 0 ? when : postedAt;
+        return timestamp >= now - NOTIFICATION_WINDOW_MS ? timestamp : 0;
     }
 
     static String phoneNumber(String value) {

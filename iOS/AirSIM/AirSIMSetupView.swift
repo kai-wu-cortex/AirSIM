@@ -871,6 +871,14 @@ struct AirSIMSettingsView: View {
             } footer: {
                 Text("适用于 VoWLAN、蓝牙与云端。设备提供音频时播放，尚未接通不计时；关闭后使用本地等待音。通话期间不可更改。")
             }
+            Section {
+                Toggle(L10n.t("隐藏未知 SIM 提示"), isOn: $settings.hideUnknownSIMInRecents)
+                    .accessibilityIdentifier("settings.recents.hideUnknownSIM")
+            } header: {
+                Text(L10n.t("最近通话"))
+            } footer: {
+                Text(L10n.t("列表省略缺失信息和当前可用卡片，通话详情仍显示完整信息。"))
+            }
             smsSection
             Section {
                 link(.background, "moon")
