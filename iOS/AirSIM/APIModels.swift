@@ -154,6 +154,7 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
     var simSlots: [AndroidSIMSlot]? = nil
     var battery: AndroidBatteryReading? = nil
     var commandRoutingVersion: Int? = nil
+    var sealedRoster: String? = nil
     let agentID: String
     let agentKind: String?
     let deviceName: String?
@@ -178,6 +179,7 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
         case agentVersion = "agent_version"
         case cloudOnline = "cloud_online"
         case commandRoutingVersion = "command_routing_version"
+        case sealedRoster = "sms_out_v1"
     }
     /// Legacy modules expose one radio, not a physical SIM-slot roster. Do not
     /// assign that reading to SIM 1/2 or borrow the newest other Agent's radio.
@@ -236,6 +238,40 @@ struct CloudAgentStatus: Decodable, Equatable, Sendable {
 
 /// One call-capable SIM/PhoneAccount reported by the paired Android.
 /// The identifier is an opaque Telecom handle; the number is display-only.
+/// Snapshot at composition time. An account ID alone can survive a SIM change.
+struct SMSLine: Equatable {
+    let agentID: String
+    let account: String?
+    let index: Int?
+    let subscription: Int?
+    let carrier: String?
+
+    init(agentID: String, slot: AndroidSIMSlot?) {
+        self.agentID = agentID
+        account = slot?.id
+        index = slot?.slotIndex
+        subscription = slot?.subID
+        carrier = slot?.carrierName
+    }
+
+    var identity: String {
+        let data = Data("\(index ?? -1)/\(subscription ?? -1)/\(account ?? "")".utf8)
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    func matches(_ slots: [AndroidSIMSlot], strict: Bool) -> Bool {
+        guard let account else { return !strict && slots.isEmpty }
+        let candidates = slots.filter { $0.id == account }
+        guard candidates.count == 1, let slot = candidates.first,
+              self == SMSLine(agentID: agentID, slot: slot) else { return false }
+        if !strict { return true }
+        guard let index, (0..<8).contains(index), let subscription,
+              (0..<Int(Int32.max)).contains(subscription) else { return false }
+        return slots.filter { $0.slotIndex == index }.count == 1 &&
+            slots.filter { $0.subID == subscription }.count == 1
+    }
+}
+
 struct AndroidSIMSlot: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let label: String
