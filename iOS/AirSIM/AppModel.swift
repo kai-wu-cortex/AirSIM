@@ -4040,22 +4040,39 @@ final class AppModel: ObservableObject {
 #endif
     }
 
-    private var smsFeedbackDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
+    var smsDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
+
+    func smsDraftLine(for recipient: String) -> SMSDraftLine? {
+        guard let agentID = smsDeviceID else { return nil }
+        let id = selectedSMSSlotID(for: agentID, recipient: recipient)
+        return SMSDraftLine(agentID: agentID, slot: smsSIMSlots(for: agentID).first { $0.id == id })
+    }
+
+    func isCurrentSMSLine(_ line: SMSDraftLine?) -> Bool {
+        guard let line else { return true }
+        return PairedAndroidDeviceStore.permits(line.agentID)
+            && line.matches(agentID: smsDeviceID, slots: smsSIMSlots(for: line.agentID))
+    }
 
     func smsSubmissionFeedback(for recipient: String, at date: Date = Date()) -> SMSSubmissionFeedback? {
-        guard let id = smsFeedbackDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
+        guard let id = smsDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
               feedback.isVisible(for: Self.validatedNumber(recipient), at: date) else { return nil }
         return feedback
     }
 
-    func sendSMS(to phone: String, content: String) async -> Bool {
-        let boundAtStart = boundAgentID
+    func sendSMS(to phone: String, content: String, line draftLine: SMSDraftLine? = nil) async -> Bool {
         let target = Self.validatedNumber(phone)
         let body = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty, !body.isEmpty, body.count <= 2_000 else { return false }
+        let line = draftLine ?? smsDraftLine(for: target)
+        guard isCurrentSMSLine(line) else {
+            errorMessage = SMSDraftLine.changedMessage
+            return false
+        }
+        let boundAtStart = line?.agentID ?? boundAgentID
         var smsRoute = "none"
         var smsSlotLabel = "-"
-        let selectedFeedbackDeviceID = smsFeedbackDeviceID
+        let selectedFeedbackDeviceID = smsDeviceID
         var feedbackDeviceID = selectedFeedbackDeviceID
         let submissionStartedAt = Date()
         if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
@@ -4066,16 +4083,23 @@ final class AppModel: ObservableObject {
             // The outgoing SMS selection is independent of the current call's
             // immutable PCM route and of the legacy default browser's status.
             let localAPI: AirSIMAPI?
-            if let boundAtStart {
-                localAPI = localDevices.api(for: boundAtStart) ?? verifiedVoWLANAPI()
+            if let boundAtStart, let api = localDevices.api(for: boundAtStart) {
+                localAPI = api
             } else {
                 localAPI = verifiedVoWLANAPI()
+                if let line, let localAPI {
+                    guard case let .vowlan(endpoint, _) = localAPI.route,
+                          vowlan.resolvedAgentID(for: endpoint) == line.agentID else {
+                        errorMessage = SMSDraftLine.changedMessage
+                        return false
+                    }
+                }
             }
             // A signed VoWLAN health check is the reachability authority. The global
             // polling flags can briefly lag during route switches and must not disable SMS.
             let localReachable = localAPI != nil
-            let smsAgentID = boundAtStart ?? currentAndroidAgent?.id
-            let smsSlot = smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
+            let smsAgentID = selectedFeedbackDeviceID
+            let smsSlot = line?.accountID
             let voBLEReady = voble.state == .ready
                 && (boundAtStart == nil || voble.authenticatedIdentity == boundAtStart)
             if localReachable {
@@ -4115,16 +4139,21 @@ final class AppModel: ObservableObject {
                 let route: CloudCommandTarget
                 if let cached = cloudDialTarget(bound: boundAtStart) {
                     route = cached
-                    CloudAgentTargetStore.remember(route.agentID)
                 } else {
                     let status = try await VoIPPushController.shared.fetchCloudAgentStatus()
                     route = try cloudTarget(status: status, bound: boundAtStart,
                                             requireOnline: false)
-                    CloudAgentTargetStore.remember(route.agentID)
+                    if let line, let slots = status.agents.first(where: { $0.agentID == route.agentID })?.simSlots,
+                       !line.matches(agentID: route.agentID, slots: slots) {
+                        errorMessage = SMSDraftLine.changedMessage
+                        return false
+                    }
                 }
-                if smsSlot != nil, route.agentID != smsAgentID {
-                    throw CloudCommandError.failed("短信发送设备已变化，请重新选择发送卡")
+                if let line, route.agentID != line.agentID || !isCurrentSMSLine(line) {
+                    errorMessage = SMSDraftLine.changedMessage
+                    return false
                 }
+                CloudAgentTargetStore.remember(route.agentID)
                 feedbackDeviceID = route.agentID
                 result = try await VoIPPushController.shared.sendCloudSMS(to: target, message: body, target: route, simAccount: smsSlot)
             } else {
@@ -4180,7 +4209,7 @@ final class AppModel: ObservableObject {
                 )
             }
             // Keep raw device errors in diagnostics, not the user-facing alert.
-            if selectedFeedbackDeviceID == smsFeedbackDeviceID { errorMessage = feedback.message }
+            if selectedFeedbackDeviceID == smsDeviceID { errorMessage = feedback.message }
             return false
         }
     }

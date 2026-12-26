@@ -1590,6 +1590,28 @@ enum DialOperationRecoveryError: LocalizedError {
     }
 }
 
+/// A draft keeps the device and opaque account it started using. Preferences
+/// can suggest a different line for a new draft, never replace an active one.
+struct SMSDraftLine: Equatable {
+    static let changedMessage = "短信发送线路已变化，请重新选择"
+    let agentID: String
+    let accountID: String?
+    let slotIndex: Int?
+
+    init(agentID: String, slot: AndroidSIMSlot?) {
+        self.agentID = agentID
+        accountID = slot?.id
+        slotIndex = slot?.slotIndex
+    }
+
+    func matches(agentID: String?, slots: [AndroidSIMSlot]) -> Bool {
+        guard self.agentID == agentID else { return false }
+        guard let accountID else { return slots.isEmpty }
+        let matching = slots.filter { $0.id == accountID }
+        return !accountID.isEmpty && matching.count == 1 && matching.first?.slotIndex == slotIndex
+    }
+}
+
 enum SMSSIMPreference {
     static func key(_ agentID: String) -> String { "airsim.sms-sim-account.\(agentID)" }
     private static func conversationsKey(_ agentID: String) -> String { "airsim.sms-conversation-lines.\(agentID)" }
