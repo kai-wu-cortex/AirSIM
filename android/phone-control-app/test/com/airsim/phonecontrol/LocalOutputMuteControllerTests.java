@@ -4,6 +4,7 @@ import java.io.IOException;
 
 public final class LocalOutputMuteControllerTests {
     public static void main(String[] args) throws Exception {
+        explicitIsolationPreservesVolumeChoice();
         outputPolicySurvivesReconnectionAndRejectsLegacyPreserve();
         preserveVolumeAndDeviceSelection();
         captureCoupledDeviceNeverMutesOrUsesZeroVolume();
@@ -66,6 +67,30 @@ public final class LocalOutputMuteControllerTests {
         check(volumeUnmutes.muted && volumeUnmutes.volume == 4,
                 "restoring volume must not cancel a pre-existing mute");
         System.out.println("LocalOutputMuteControllerTests passed");
+    }
+
+    private static void explicitIsolationPreservesVolumeChoice() throws Exception {
+        var off = LocalOutputMuteController.Isolation.OFF;
+        var output = LocalOutputMuteController.Isolation.OUTPUT;
+        var full = LocalOutputMuteController.Isolation.FULL;
+        for (var mode : LocalOutputMuteController.Isolation.values()) {
+            check(!mode.permitsMixed(false), "no mixed route without virtual handsfree");
+            check(mode.permitsMixed(true) == (mode == full), "only full isolation allows mixed");
+        }
+        for (String value : new String[]{null, "", "isolate", "quiet", "output_only", "isolate_local", "unknown"})
+            check(LocalOutputMuteController.Isolation.fromPreference(value) == off, "never auto-enable isolation");
+        for (var mode : LocalOutputMuteController.Isolation.values()) {
+            check(LocalOutputMuteController.Isolation.fromPreference(mode.key) == mode, "preference round trip");
+            check(mode.canSelect(false), "idle selection allowed");
+            check(mode.canSelect(true) == (mode == off), "during a call only disable isolation");
+        }
+        for (String volume : new String[]{"auto", "minimum", "preserve"}) {
+            check("output_only".equals(output.policy(volume, "realme", "RMX3888")), "output only");
+            check("isolate_local".equals(full.policy(volume, "realme", "RMX3888")), "output and microphone");
+            check(off.policy(volume, "realme", "RMX3888").equals(
+                    LocalOutputMuteController.remotePolicy(volume, "realme", "RMX3888")), "restore user's normal policy");
+        }
+        check("preserve_volume".equals(off.policy("auto", "Google", "Pixel 6")), "restore device default");
     }
 
     private static void outputPolicySurvivesReconnectionAndRejectsLegacyPreserve() throws Exception {
