@@ -644,15 +644,20 @@ public final class PhoneAudioBridge {
     }
 
     private static AudioTrack createPlayback(AudioAttributes attributes, PCMPlaybackProfile profile) {
-        return new AudioTrack.Builder()
+        AudioTrack.Builder builder = new AudioTrack.Builder()
                 .setAudioAttributes(attributes)
                 .setAudioFormat(new AudioFormat.Builder().setEncoding(ENCODING)
                         .setSampleRate(profile.rate())
                         .setChannelMask(profile.channels() == 2 ? AudioFormat.CHANNEL_OUT_STEREO : CHANNEL_OUT)
                         .build())
                 .setBufferSizeInBytes(profile.bufferBytes())
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
+                .setTransferMode(AudioTrack.MODE_STREAM);
+        // Unlike AudioRecord (31), AudioTrack.Builder.setContext is public from API 34.
+        if (Build.VERSION.SDK_INT >= 34) {
+            android.content.Context owner = VirtualHandsfree.playbackContext();
+            if (owner != null) builder.setContext(owner);
+        }
+        return builder.build();
     }
 
     private static void playUplink(

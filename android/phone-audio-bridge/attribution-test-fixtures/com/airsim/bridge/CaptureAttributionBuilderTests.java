@@ -12,7 +12,7 @@ public final class CaptureAttributionBuilderTests {
     public static void main(String[] args)throws Exception {
         var factory=PhoneAudioBridge.class.getDeclaredMethod("createAudioRecord",int.class);
         factory.setAccessible(true);
-        for(int sdk:new int[]{31,34,35,36})for(int uid:new int[]{2000,0,102000}){
+        for(int sdk:new int[]{31,33,34,35,36,37})for(int uid:new int[]{2000,0,102000}){
             Build.VERSION.SDK_INT=sdk;Process.uid=uid;
             AudioRecord r;
             try{r=(AudioRecord)factory.invoke(null,640);}
@@ -40,6 +40,6 @@ public final class CaptureAttributionBuilderTests {
         catch(InvocationTargetException e){check(e.getCause()==denial,"builder failure retried through un-attributed constructor");}
         finally{AudioRecord.builderFailure=null;}
         check(AudioRecord.live==0,"capture factory leaked endpoint");
-        System.out.println("PASS CaptureAttributionBuilderTests checks="+checks+" (API29–36 synthetic AppOps boundary)");
+        System.out.println("PASS CaptureAttributionBuilderTests checks="+checks+" (API29–37 synthetic AppOps boundary)");
     }
 }

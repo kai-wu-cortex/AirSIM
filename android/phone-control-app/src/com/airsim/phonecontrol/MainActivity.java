@@ -884,8 +884,13 @@ public final class MainActivity extends Activity {
         volumeCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         volumeCard.addView(description("部分手机的通话音量也会影响转发给 iPhone 的声音。此设置适用于 VoWLAN、VoBLE 和使用此音频桥的云端通话。"));
         RadioGroup volumeChoices = new RadioGroup(this);
-        String[] volumeKeys = {"auto", "preserve", "minimum"};
-        String[] volumeLabels = {"自动适配", "保留通话音量 · 优先远端声音", "降低本机声音 · 最低非零音量"};
+        String[] volumeKeys = {"auto", "preserve", "minimum", "minimum_mic_mute"};
+        String[] volumeLabels = {
+                "自动适配",
+                "保留通话音量 · 优先远端声音",
+                "降低本机声音 · 最低非零音量",
+                "防回声 · 最低音量并静音本机麦克风"
+        };
         java.util.Map<Integer, String> volumeIDs = new java.util.HashMap<>();
         for (int index = 0; index < volumeKeys.length; index++) {
             RadioButton option = new RadioButton(this);
@@ -901,7 +906,7 @@ public final class MainActivity extends Activity {
             String currentChoice = AppConfig.callAudioVolumeSelection(this);
             if (choice.equals(currentChoice)) return;
             AppConfig.setCallAudioVolumeSelection(this, choice);
-            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            AirSIMInCallService.volumePreferenceChanged(this);
             volumeExplanation.setText(callAudioVolumeExplanation());
             toast("音量偏好已保存，正在应用");
         });
@@ -2533,7 +2538,10 @@ public final class MainActivity extends Activity {
     private String callAudioVolumeExplanation() {
         if (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)
             return "兼容上行已开启。关闭后会恢复上方音量设置。";
-        boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
+        String policy = AppConfig.callAudioVolumePolicy(this);
+        if ("minimum_with_mic_mute".equals(policy))
+            return "远端接管通话后，将安卓通话音量降至最低非零档并静音本机麦克风。通话结束后自动恢复。若对方听不到你说话，请切回「自动适配」。";
+        boolean preserve = "preserve_volume".equals(policy);
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
                 ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";
         return auto + (preserve

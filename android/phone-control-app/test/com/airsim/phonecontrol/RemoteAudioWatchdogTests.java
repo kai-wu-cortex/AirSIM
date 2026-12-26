@@ -7,6 +7,7 @@ public final class RemoteAudioWatchdogTests {
     public static void main(String[] args) throws Exception {
         preserveVolumeNeverTriggersVolumeRepair();
         captureSafeTargetRequiresUnmutedPositiveVolume();
+        echoPolicyChecksActualMicAndRepairsDrift();
         captureSafeWatchdogRepairsWithoutRemutingCapture();
         minimumVolumeTargetIsNotMistakenForUnmutedDrift();
         RemoteCallAudioScope scope = new RemoteCallAudioScope();
@@ -66,6 +67,31 @@ public final class RemoteAudioWatchdogTests {
         check(report.contains("VERBOSE") && report.contains("acoustic_check=unavailable")
                 && report.contains("budget_exhausted"), "TXT must include evidence and limitations");
         System.out.println("RemoteAudioWatchdogTests passed");
+    }
+    private static void echoPolicyChecksActualMicAndRepairsDrift() throws Exception {
+        String base = "muted=false volume=1 mode=2 speaker=false pcm=true output_policy=minimum_with_mic_mute minimum_volume=1";
+        for (String missing : new String[]{"", " mic_muted=unknown"}) {
+            try { AudioWatchdogSnapshot.parse(base + missing); throw new AssertionError("unverified microphone accepted"); }
+            catch (java.io.IOException expected) { }
+        }
+        check(!AudioWatchdogSnapshot.parse(base.replace("muted=false", "muted=true") + " mic_muted=true").targetSatisfied(),
+                "stream-wide mute can break remote capture");
+        int[] repairs = {0};
+        var logs = new ArrayList<String>();
+        var watchdog = new RemoteAudioWatchdog(new RemoteAudioWatchdog.Backend() {
+            public AudioWatchdogSnapshot probe() throws Exception {
+                return AudioWatchdogSnapshot.parse(base + " mic_muted=" + (repairs[0] > 0));
+            }
+            public void repair(int step) { repairs[0]++; }
+            public void reconnect() { throw new AssertionError("mic drift must not reconnect PCM"); }
+        }, logs::add);
+        watchdog.tick(0, () -> true);
+        check(repairs[0] == 0, "first mic sample triggered repair");
+        watchdog.tick(2_000, () -> true);
+        watchdog.tick(4_000, () -> true);
+        check(repairs[0] == 1 && logs.stream().anyMatch(line -> line.contains("action=recheck")
+                && line.contains("mic_muted=true") && line.contains("verified_minimum=true")),
+                "mic drift was not repaired and verified");
     }
     private static void preserveVolumeNeverTriggersVolumeRepair() throws Exception {
         var monitor = new RemoteAudioWatchdog(new RemoteAudioWatchdog.Backend() {

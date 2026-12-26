@@ -34,8 +34,7 @@ public final class AirSIMInCallService extends InCallService {
         if (state != null && state.getRoute() == lastAudioRoute) return;
         if (state != null) lastAudioRoute = state.getRoute();
         updateLocalAudioPolicy();
-        // Reassert only the selected capture-safe policy, through the same
-        // Root/Shizuku coordinator. This never adds a global microphone mute.
+        // Reassert only the already-owned policy through the same Root/Shizuku coordinator.
         localAudio.reassertIfSilencing();
     }
 
@@ -117,7 +116,7 @@ public final class AirSIMInCallService extends InCallService {
         String policy = AppConfig.callAudioVolumePolicy(this);
         boolean isolateLocal = "isolate_local".equals(policy);
         boolean outputOnly = "output_only".equals(policy);
-        boolean allowDialing = !isolateLocal && (outputOnly
+        boolean allowDialing = !isolateLocal && !"minimum_with_mic_mute".equals(policy) && (outputOnly
                 || !"samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER));
         for (Map.Entry<Call, String> item : callStates.entrySet()) {
             if (!"ended".equals(item.getValue())) liveCalls.add(CallRepository.id(item.getKey()));
@@ -194,6 +193,20 @@ public final class AirSIMInCallService extends InCallService {
         if (active == null || state == null || (state.getSupportedRouteMask() & route) == 0)
             throw new IllegalStateException("该音频设备当前不可用");
         active.setAudioRoute(route);
+    }
+
+    /** Main-thread settings change. Both operations enqueue work on the same serial bridge worker. */
+    static void volumePreferenceChanged(android.content.Context context) {
+        AirSIMInCallService active = instance;
+        boolean echo = "minimum_with_mic_mute".equals(AppConfig.callAudioVolumePolicy(context));
+        if (active != null && echo) {
+            // An old dialing or teardown volume request cannot authorize a new microphone mute.
+            active.outputTail.clear();
+            active.updateLocalAudioPolicy();
+        }
+        ShizukuBridgeManager.get(context).refreshCallAudioVolumePolicy();
+        // On opt-out, install the ordinary policy before requesting e.g. ringing-tone reduction.
+        if (active != null && !echo) active.updateLocalAudioPolicy();
     }
 
     public static void refreshAudioPolicy() {

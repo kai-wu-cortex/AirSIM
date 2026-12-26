@@ -128,7 +128,48 @@ public final class VirtualHandsfree {
 
     // app_process has no Application. Only initialise a framework context for
     // a requested session and keep its Looper alive for AudioManager callbacks.
+    private static volatile Context shellContext;
     private static FutureTask<Platform> contextTask;
+
+    /** Never use the framework's "android" identity for a shell or root audio track. */
+    static Context playbackContext() {
+        int uid = Process.myUid();
+        String pkg = ShellAttributionContext.packageNameForUid(uid);
+        if (pkg == null) return null;
+        Context candidate = shellContext;
+        if (candidate != null) {
+            try {
+                var source = candidate.getAttributionSource();
+                if (pkg.equals(candidate.getPackageName()) && pkg.equals(candidate.getOpPackageName())
+                        && source != null && uid == source.getUid() && pkg.equals(source.getPackageName()))
+                    return candidate;
+            } catch (RuntimeException | LinkageError unavailable) {
+                // An OEM Context may be only partly initialized. Do not retry AudioTrack.build().
+            }
+        }
+        // Direct PCM, a timed-out hands-free setup, or a rejected framework lookup.
+        // Do not start ActivityThread just to obtain the playback attribution.
+        return new ShellAttributionContext();
+    }
+
+    private static Context resolveShellAppContext(Class<?> activityThread, Object thread, Context systemContext) {
+        if (!"com.android.shell".equals(ShellAttributionContext.packageNameForUid(Process.myUid()))) return null;
+        try {
+            android.content.pm.ApplicationInfo info =
+                    systemContext.getPackageManager().getApplicationInfo("com.android.shell", 0);
+            Class<?> compatType = Class.forName("android.content.res.CompatibilityInfo");
+            Object compat = compatType.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
+            Object loadedApk = activityThread.getMethod("getPackageInfoNoCheck",
+                    android.content.pm.ApplicationInfo.class, compatType).invoke(thread, info, compat);
+            Method createApp = Class.forName("android.app.ContextImpl")
+                    .getDeclaredMethod("createAppContext", activityThread, loadedApk.getClass());
+            createApp.setAccessible(true);
+            return (Context) createApp.invoke(null, thread, loadedApk);
+        } catch (Exception | LinkageError fallback) {
+            return null;
+        }
+    }
+
     private static synchronized FutureTask<Platform> context() {
         if (contextTask == null) {
             contextTask = new FutureTask<>(() -> {
@@ -137,7 +178,11 @@ public final class VirtualHandsfree {
                 Class<?> type = Class.forName("android.app.ActivityThread");
                 Object thread = type.getMethod("currentActivityThread").invoke(null);
                 if (thread == null) thread = type.getMethod("systemMain").invoke(null);
-                return new AndroidPlatform((Context) type.getMethod("getSystemContext").invoke(thread));
+                Context system = (Context) type.getMethod("getSystemContext").invoke(thread);
+                Context app = resolveShellAppContext(type, thread, system);
+                shellContext = app;
+                // The system context remains usable for framework service lookup only.
+                return new AndroidPlatform(app != null ? app : system);
             });
             Thread worker = new Thread(() -> {
                 contextTask.run();

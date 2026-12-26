@@ -12,6 +12,7 @@ final class AudioWatchdogReport {
                 + "\nRepairs: obey the selected output policy. preserve_volume never changes user volume/mute; minimum_nonzero_volume maintains the lowest nonzero unmuted index. Recover privileged transport when unavailable."
                 + "\nLimits: 3 attempts/session, 15s cooldown; no audio-service restart, PCM restart or automatic hangup."
                 + "\nverified_muted reports OS stream flags only; acoustic_check=unavailable."
+                + "\nminimum_with_mic_mute additionally checks the Android microphone mute flag. The call stream stays unmuted at the lowest positive volume."
                 + "\noutput_only checks native earpiece/speaker indices without changing microphone or PCM gain. output_fallback=true means local sound may remain."
                 + "\nisolate_local verifies microphone mute plus zero native earpiece/speaker indices; framework stream mute and PCM gain are unchanged. Hardware acceptance is required per device."
                 + "\npreserve_volume cannot guarantee local acoustic silence.\nverified_minimum reports the intended audible volume index only, NOT acoustic silence or PCM quality."
