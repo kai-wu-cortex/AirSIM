@@ -34,8 +34,9 @@ public final class StandaloneAgentService extends Service {
     private static final java.util.concurrent.atomic.AtomicBoolean manualHeartbeatRunning = new java.util.concurrent.atomic.AtomicBoolean();
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final RelayCommandRetryState smsTransport = new RelayCommandRetryState();
+    private volatile CloudSMSStatus smsStatus;
     private record SMSSnapshot(RelayCommandConfiguration.Snapshot<JSONObject> configuration, long epoch,
-                               RelayEgressGate.Generation generation) {}
+                               RelayEgressGate.Generation generation, CloudSMSStatus status) {}
     // CallKit latency must not wait behind heartbeat/registration/command I/O.
     private final ExecutorService eventWorker = Executors.newSingleThreadExecutor();
     private final Object callEventLock = new Object();
@@ -450,11 +451,18 @@ public final class StandaloneAgentService extends Service {
         }
     }
 
+    static CloudSMSStatus.Summary smsSummary() {
+        var active = instance;
+        var status = active == null || !active.running ? null : active.smsStatus;
+        return status == null ? CloudSMSStatus.Summary.EMPTY : status.summary();
+    }
+
     private synchronized SMSSnapshot smsSnapshot() {
         var generation = RelayEgressGate.shared.generation();
         var snapshot = commandConfiguration.snapshot();
         long epoch = smsTransport.configure(snapshot.scope() == null ? null : Long.toString(snapshot.epoch()));
-        return new SMSSnapshot(snapshot, epoch, generation);
+        smsStatus = snapshot.scope() == null ? null : CloudSMSStatus.forConnection(smsStatus, epoch, generation);
+        return new SMSSnapshot(snapshot, epoch, generation, smsStatus);
     }
 
     private void smsLoop() {
@@ -463,7 +471,7 @@ public final class StandaloneAgentService extends Service {
                 var snapshot = smsSnapshot();
                 if (snapshot.generation().isCurrent() && snapshot.configuration().scope() != null) flushEvents(snapshot);
             } catch (Exception error) {
-                BridgeLog.error("standalone_sms_cycle_failed", error);
+                BridgeLog.info("standalone_sms_cycle_failed type=" + error.getClass().getSimpleName());
             }
             try { Thread.sleep(2_000); }
             catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
@@ -486,30 +494,40 @@ public final class StandaloneAgentService extends Service {
             events.put(source.getString("delivery_id"), CloudSMSEvent.body(identity(registration), source, timestamp, keys));
         }
         // One SMS the Relay refuses or cannot push must neither stall the others nor fail the agent cycle.
+        CloudSMSStatus status = snapshot.status();
         smsUploader.flush(new ArrayList<>(events.keySet()),
-                id -> relay.postJSON(registration, "/v1/events/sms", events.get(id), 12_000,
-                        generation, smsTransport, snapshot.epoch()),
+                status.observe(events.keySet(), id -> relay.post(registration, "/v1/events/sms", events.get(id), 12_000,
+                        generation, smsTransport, snapshot.epoch())),
                 new CloudSMSUploader.Ledger() {
                     public void settled(String id) throws Exception {
-                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch()))
+                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch())) {
                             smsStore.markCloudSent(id);
+                            var result = status.settled(id);
+                            BridgeLog.debug("standalone_sms_upload_settled result=" + result);
+                        }
                     }
                     public void rejected(String id) throws Exception {
-                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch()))
+                        if (generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration()) && smsTransport.isCurrent(snapshot.epoch())) {
                             smsStore.markCloudRejected(id);
+                            status.rejected(id);
+                        }
                     }
-                }, this::smsFailure, android.os.SystemClock::elapsedRealtime,
+                }, (error, verdict, attempt, pause) -> smsFailure(status, error, verdict, attempt, pause),
+                android.os.SystemClock::elapsedRealtime,
                 () -> running && generation.isCurrent() && commandConfiguration.isCurrent(snapshot.configuration())
                         && smsTransport.isCurrent(snapshot.epoch()), keys != null);
     }
 
-    private void smsFailure(Throwable smsError, CloudSMSUploader.Verdict verdict, int attempt, long pauseMillis) {
+    private void smsFailure(CloudSMSStatus status, Throwable smsError, CloudSMSUploader.Verdict verdict,
+                            int attempt, long pauseMillis) {
         registrationRecovery.onFailure(smsError, android.os.SystemClock.elapsedRealtime());
+        String detail = smsError instanceof RelayHTTPException http ? " status=" + http.statusCode() : "";
         if (verdict == CloudSMSUploader.Verdict.DROP) {
-            BridgeLog.info("standalone_sms_upload_dropped attempt=" + attempt + " " + CloudCallRetryPolicy.describe(smsError));
+            BridgeLog.info("standalone_sms_upload_dropped attempt=" + attempt + detail);
         } else {
+            var result = status.retrying(smsError);
             BridgeLog.info("standalone_sms_upload_retry verdict=" + verdict.name().toLowerCase(java.util.Locale.ROOT)
-                    + " attempt=" + attempt + " pause_ms=" + pauseMillis + " " + CloudCallRetryPolicy.describe(smsError));
+                    + " attempt=" + attempt + " pause_ms=" + pauseMillis + " result=" + result + detail);
         }
     }
 
