@@ -134,7 +134,8 @@ public final class PhoneAudioBridge {
             && now - firstPlaybackAt >= ROUTE_VERIFY_TIMEOUT_MS;
     }
 
-    // Narrow workaround for the reported HONOR Android 16 framework audit NPE.
+    // Narrow workaround for the HONOR framework audit NPE, seen on Android 16 (AMG-AN00)
+    // and Android 17 (BVL-AN00, MagicOS 11).
     // Always try the ordinary API first. Do not change native capture construction.
     private static final int AUDIT_BYPASS_SOURCE_ID = 5;
     private static volatile Field recordSourceField;
@@ -160,14 +161,17 @@ public final class PhoneAudioBridge {
     }
 
     static boolean matchesCaptureAuditFailure(NullPointerException error) {
-        if (!"HONOR".equalsIgnoreCase(Build.MANUFACTURER) || Build.VERSION.SDK_INT != 36) return false;
+        if (!"HONOR".equalsIgnoreCase(Build.MANUFACTURER) || Build.VERSION.SDK_INT < 36) return false;
         StackTraceElement[] frames = error.getStackTrace();
+        // Android 17 libcore throws from Objects.throwNullPointerException, one frame above requireNonNull.
+        int top = frames.length > 0 && frames[0].getClassName().equals("java.util.Objects")
+                && frames[0].getMethodName().equals("throwNullPointerException") ? 1 : 0;
         // requireNonNull must throw directly into AudioRecord.startRecording.
-        return frames.length >= 2
-                && frames[0].getClassName().equals("java.util.Objects")
-                && frames[0].getMethodName().equals("requireNonNull")
-                && frames[1].getClassName().equals("android.media.AudioRecord")
-                && frames[1].getMethodName().equals("startRecording");
+        return frames.length >= top + 2
+                && frames[top].getClassName().equals("java.util.Objects")
+                && frames[top].getMethodName().equals("requireNonNull")
+                && frames[top + 1].getClassName().equals("android.media.AudioRecord")
+                && frames[top + 1].getMethodName().equals("startRecording");
     }
 
     static void startRecordingCompat(AudioRecord recorder, long started) {
