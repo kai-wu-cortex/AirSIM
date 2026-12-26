@@ -53,9 +53,21 @@ public final class AppConfig {
                 LocalOutputMuteController.normalizeSelection(value)).apply();
     }
 
+    private static final String LOCAL_ISOLATION = "remote_call_local_isolation";
+
+    static LocalOutputMuteController.Isolation localIsolation(Context context) {
+        return LocalOutputMuteController.Isolation.fromPreference(
+                preferences(context).getString(LOCAL_ISOLATION, "off"));
+    }
+
+    static void setLocalIsolation(Context context, LocalOutputMuteController.Isolation mode) {
+        var editor = preferences(context).edit().putString(LOCAL_ISOLATION, mode.key);
+        if (mode != LocalOutputMuteController.Isolation.FULL) editor.putBoolean(MIXED_UPLINK, false);
+        editor.apply();
+    }
+
     static String callAudioVolumePolicy(Context context) {
-        if (handsfreeRoute(context) == HandsfreeHello.Route.MIXED) return "isolate_local";
-        return LocalOutputMuteController.remotePolicy(callAudioVolumeSelection(context),
+        return localIsolation(context).policy(callAudioVolumeSelection(context),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL);
     }
 
@@ -68,15 +80,17 @@ public final class AppConfig {
     }
 
     static HandsfreeHello.Route handsfreeRoute(Context context) {
-        // Older volume/isolation preferences must never opt a phone into microphone mute.
-        boolean optedIn = preferences(context).getBoolean(MIXED_UPLINK, false);
-        if (!optedIn) return HandsfreeHello.Route.SYSTEM;
-        return HandsfreeHello.Route.select(supportsMixedUplink(context), virtualHandsfree(context), optedIn);
+        // Fix3 used a separate opt-in. Only honor it with explicit full isolation.
+        var prefs = preferences(context);
+        boolean optedIn = prefs.getBoolean(MIXED_UPLINK,
+                prefs.getBoolean("rmx3888_handsfree_standard_tx", false));
+        return HandsfreeHello.Route.select(supportsMixedUplink(context),
+                localIsolation(context).permitsMixed(virtualHandsfree(context)), optedIn);
     }
 
     static void mixedUplink(Context context, boolean enabled) {
         preferences(context).edit().putBoolean(MIXED_UPLINK,
-                enabled && virtualHandsfree(context) && supportsMixedUplink(context)).apply();
+                enabled && localIsolation(context).permitsMixed(virtualHandsfree(context)) && supportsMixedUplink(context)).apply();
     }
 
     static boolean virtualHandsfree(Context context) {
@@ -86,7 +100,7 @@ public final class AppConfig {
 
     static void virtualHandsfree(Context context, boolean enabled) {
         var editor = preferences(context).edit().putBoolean("virtual_handsfree", enabled);
-        if (!enabled) editor.remove(MIXED_UPLINK);
+        if (!enabled) editor.putBoolean(MIXED_UPLINK, false);
         editor.apply();
     }
 

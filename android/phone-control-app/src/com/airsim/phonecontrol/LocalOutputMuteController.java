@@ -5,6 +5,32 @@ import java.io.IOException;
 /** One remote-call mute cycle; the backend runs with Shizuku shell/root identity. */
 final class LocalOutputMuteController {
     enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
+
+    // A separate, explicit opt-in. Retired volume values must never enable microphone mute.
+    enum Isolation {
+        OFF("off"), OUTPUT("outputs"), FULL("full");
+        final String key;
+        Isolation(String key) { this.key = key; }
+
+        static Isolation fromPreference(String value) {
+            for (Isolation mode : values()) if (mode.key.equals(value)) return mode;
+            return OFF;
+        }
+
+        String policy(String volume, String manufacturer, String model) {
+            return switch (this) {
+                case OFF -> remotePolicy(volume, manufacturer, model);
+                case OUTPUT -> policyName(Strategy.OUTPUT_ONLY);
+                case FULL -> policyName(Strategy.ISOLATE_LOCAL);
+            };
+        }
+
+        boolean permitsMixed(boolean virtualHandsfree) { return this == FULL && virtualHandsfree; }
+
+        // Never start or increase isolation during a call. Allow restoring audio immediately.
+        boolean canSelect(boolean hasCall) { return !hasCall || this == OFF; }
+    }
+
     static String normalizeSelection(String value) {
         return "preserve".equals(value) || "minimum".equals(value) ? value : "auto";
     }

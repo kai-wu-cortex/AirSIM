@@ -4,6 +4,22 @@ import java.io.IOException;
 
 public final class LocalAudioIsolationControllerTests {
     public static void main(String[] args) throws Exception {
+        for (var mode : new LocalOutputMuteController.Isolation[]{
+                LocalOutputMuteController.Isolation.OUTPUT, LocalOutputMuteController.Isolation.FULL}) {
+            var strategy = LocalOutputMuteController.wireStrategy(mode.policy("preserve", "realme", "RMX3888"));
+            boolean full = mode == LocalOutputMuteController.Isolation.FULL;
+            Platform p = new Platform();
+            var store = new LocalAudioIsolationController.MemoryStore();
+            var controller = new LocalAudioIsolationController(p, store);
+            controller.setIsolated(true, strategy == LocalOutputMuteController.Strategy.ISOLATE_LOCAL);
+            check(p.mic == full && p.ear == 0 && p.speaker == 0, "isolate only selected endpoints");
+            if (!full) p.mic = true; // A change made outside AirSIM must survive recovery.
+            var restarted = new LocalAudioIsolationController(p, store);
+            check(restarted.restoring() && restarted.controlsMic() == full, "restore original mode after restart");
+            restarted.setIsolated(false);
+            check(p.mic == !full && p.ear == 6 && p.speaker == 9 && store.read() == null,
+                    "restore only owned state and retire snapshot");
+        }
         for (boolean initialMic : new boolean[]{false, true}) {
             Platform p = new Platform(); p.mic = initialMic;
             LocalAudioIsolationController c = new LocalAudioIsolationController(p);
