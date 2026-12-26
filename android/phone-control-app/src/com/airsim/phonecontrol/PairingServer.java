@@ -44,6 +44,9 @@ public final class PairingServer implements Closeable {
     private volatile ServerSocket socket;
     private volatile PairingSession session;
     private volatile NsdManager.RegistrationListener registration;
+    // The expiry timer must remain independent of blocking per-interface registrations.
+    private final ScheduledExecutorService discoveryWorker = Executors.newSingleThreadScheduledExecutor();
+    private final PairingDiscoveryPublisher interfaceDiscovery = new PairingDiscoveryPublisher();
 
     public PairingServer(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -66,6 +69,10 @@ public final class PairingServer implements Closeable {
                     listener.onFailed("配对窗口已过期");
                     closeQuietly();
                 }, PairingSession.LIFETIME_MILLIS, TimeUnit.MILLISECONDS);
+                discoveryWorker.scheduleWithFixedDelay(() -> {
+                    if (!server.isClosed()) interfaceDiscovery.sync(context, server.getLocalPort(), created,
+                            RuntimeMode.isStandalone(context));
+                }, 0, 2, TimeUnit.SECONDS);
                 while (!server.isClosed() && System.currentTimeMillis() <= created.expiresAtMillis()) {
                     try (Socket peer = server.accept()) {
                         if (handle(peer, created)) break;
@@ -402,8 +409,17 @@ public final class PairingServer implements Closeable {
             catch (IllegalArgumentException ignored) {}
         }
         ServerSocket activeSocket = socket;
-        if (activeSocket != null && !activeSocket.isClosed()) activeSocket.close();
-        timer.shutdownNow();
-        executor.shutdown();
+        try {
+            if (activeSocket != null && !activeSocket.isClosed()) activeSocket.close();
+        } finally {
+            timer.shutdownNow();
+            synchronized (discoveryWorker) {
+                if (!discoveryWorker.isShutdown()) {
+                    discoveryWorker.execute(interfaceDiscovery::close);
+                    discoveryWorker.shutdown();
+                }
+            }
+            executor.shutdown();
+        }
     }
 }
