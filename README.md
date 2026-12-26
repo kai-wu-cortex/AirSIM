@@ -2,9 +2,7 @@
 
 [Apps v0.9.12 · Android 160 / iOS 220](docs/releases/0.9.12.md) 新增 iPhone 本机通话录音与导出，改进云端上行恢复、局域网重连和旧短信补收。AVF Linux Agent 保持 v0.4.7。
 
-本版包含 [APNs 接听后的本地音频启动竞态修正](docs/vowlan-first-call-startup.md)。前后台重启轮询不再撤销同一通话的音频启动，真正挂断、媒体归属／锁定路由变化和 CallKit 停用仍会使其失效。
-
-本版同时包含：APNs 与本地通话终态按认证身份收尾原 CallKit／PCM，补齐跨通道事件先后顺序与冷启动接管；保留过期事件隔离和本通传输锁定。[实现与验证边界](iOS/README.md#apns-来电的远端挂断未发布)。
+[`main`](https://github.com/kai-wu-cortex/AirSIM/tree/main) 和 [`develop`](https://github.com/kai-wu-cortex/AirSIM/tree/develop) 本次同步了[尚未发布的源码更新](#尚未发布的源码更新)。现有 [v0.9.12 安装包](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12) 保持不变。
 
 [![Android Standalone](https://img.shields.io/badge/Android-Standalone%20APK-3DDC84?logo=android&logoColor=white)](android-standalone/README.md)
 [![iOS](https://img.shields.io/badge/iOS-16.3%2B-000000?logo=apple&logoColor=white)](iOS/README.md)
@@ -31,6 +29,17 @@ AirSIM is a source-available, noncommercial cross-device calling and messaging p
 ## 讨论群 ##
 <img width="362" height="358" alt="image" src="https://github.com/user-attachments/assets/402158bb-2263-408c-a85f-00b34a16b1bd" />
 https://t.me/+TRDazm-qnXlhNGRl
+
+## 尚未发布的源码更新
+
+| 想做什么 | 操作方法 |
+| --- | --- |
+| 快速配对 | 两端使用更新后的源码构建，连接同一 Wi-Fi 或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。选择相同的临时编号，核对两端的六位数字后分别确认。[靠近配对步骤](docs/nearby-pairing.md) |
+| 排查发现失败 | 允许 iPhone 访问本地网络，检查热点或路由器是否开启客户端隔离。蓝牙只辅助发现，VoWLAN 仍需要可达的局域网。也可使用[手动地址配对](docs/manual-ip-pairing.md)。 |
+| 分清哪台手机、哪张卡收到短信 | 同一发件人的短信按设备和线路区分。优先匹配本机号码，缺失时再使用订阅标识或卡槽。回复时无法唯一确认原卡，可点「选择回复线路」手动指定。[iPhone 操作说明](iOS/README.md#当前源码中的-iphone-功能) |
+| 区分同型号设备 | 在「设置 → 连接与设备」中为每台手机设置本地名称。设置、拨号和灵动岛共用厂商图标，切换设备后，灵动岛跟随当前选择。[图标与状态](docs/live-activity-status-reconciliation.md) |
+
+iPhone 暗色模式使用纯黑背景。「最近」与「短信」切换时只有顶部按钮过渡，批量操作位于选择模式底部。
 
 ## 核心能力
 
@@ -218,6 +227,8 @@ AirSIM 不附带原作者的 Apple Developer Team、App ID、证书或 provision
 | [iOS 与 watchOS](iOS/README.md) | Xcode、Bundle ID、Apple 签名、CallKit、PushKit 与真机测试 |
 | [Cloudflare Relay](push-relay-worker/README.md) | Wrangler、KV、Durable Objects、APNs、Secret 与自定义域名 |
 | [VoWLAN 设计](docs/2026-09-11-vowlan-design.md) | 本地传输设计与协议边界 |
+| [靠近配对](docs/nearby-pairing.md) · [Wi-Fi 和热点发现](docs/private-wlan-discovery.md) | 蓝牙辅助发现、局域网配对、热点与 Wi-Fi 并存时的排查步骤 |
+| [APNs 接听与本地音频启动](docs/vowlan-first-call-startup.md) | 通话建立期间的前后台切换、音频归属和停止条件 |
 | [VoBLE 真机测试矩阵](docs/voble-real-device-test-matrix.md) | 蓝牙模式配置、自动化结果、设备矩阵与尚未完成的硬件验收 |
 | [Shizuku 13.6.0 PCM 回归](docs/shizuku-13.6.0-pcm-regression.md) | HyperOS 3 上升级 Shizuku 后 PCM 反复启动即退出；13.5.4 临时恢复 |
 | [三星热点配对协议](docs/samsung-hotspot-pairing-protocol.md) | 配对、密钥派生、HMAC 与防重放 |
@@ -254,7 +265,7 @@ xcodebuild -project iOS/AirSIM.xcodeproj -scheme AirSIM \
 
 ## 项目状态
 
-AirSIM 当前处于主动开发阶段。仓库已整合 Android Standalone、旧 AVF Agent / Installer、iOS / watchOS 与 Cloudflare Relay 源码，并提供本地自动化验证。发布编号为 Android `0.9.8.19 (124)` 与 iOS `0.9.8 (148)`；其基础提交曾以旧编号覆盖安装并启动，但新编号发布包仍待完整真机验收。纯本地跨端协商、零 Relay 流量、云端接听、短信、锁屏与重启恢复仍需联合验证；不同 OEM、后台推送与长期稳定性不能仅凭构建通过确认。
+AirSIM 持续开发中。安装包和对应的版本说明见[当前发布基线](#当前发布基线)。复现已发布版本时请检出对应标签，反馈源码构建问题时请附分支、提交号和两端设备型号。不同厂商的通话音频、热点发现、锁屏推送与后台恢复仍需真机联合验证。
 
 ## 项目趋势
 

@@ -1,5 +1,9 @@
 # AirSIM 三星 Android 控制 App
 
+本目录是 AVF Bridge 和 [Standalone](../../android-standalone/README.md) 共用的 Android 控制端源码。新安装推荐 Standalone。以下配对发现、双卡短信识别和 Shizuku 音频桥恢复改动尚未发布。
+
+[VoWLAN 靠近配对使用与排查](../../docs/nearby-pairing.md) · [Wi-Fi 与热点发现](../../docs/private-wlan-discovery.md) · [已发布安装包](https://github.com/kai-wu-cortex/AirSIM/releases)
+
 2026-11-05：[Apps v0.9.8.23](../../docs/releases/0.9.8.23.md)，Android Standalone／AVF Bridge `0.9.8.23（128）`。包含兼容设备的跨模式早期媒体和 iPhone 云端扬声器恢复；AVF Linux Agent 未更新，不能仅通过更新 Bridge 获得新媒体能力。发布及实机验证范围见说明；以下旧版本记录保留追溯。
 
 2026-10-31 发布准备：[Apps v0.9.8.20](../../docs/releases/0.9.8.20.md)，Android `0.9.8.20 (125)`，配套 iPhone build 152。修正认证网关 Push POST 允许规则；新安装推荐 Standalone，本次不发布 Linux Agent。正式包沿用原签名，真机验收边界见发布说明。
@@ -32,7 +36,7 @@ build 83 的[手动地址配对](../../docs/manual-ip-pairing.md)复用现有加
 
 该目录包含 AirSIM Android 端的共享实现以及旧 AVF 兼容 Manifest。新安装推荐使用根目录的 [Android Standalone APK](../../android-standalone/README.md)，由同一 APK 内置 Agent；只有兼容旧部署时才使用这里的 AVF 版构建入口。
 
-当前正式应用版本为 [`v0.9.7.2`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.7.2)（Android `versionCode 91`），包含 Android 10–13 兼容性修复及后续稳定性改动，推荐升级；新安装优先 Standalone。三星最低音量策略不保证完全静音，实际效果待复验，见[发布说明](../../docs/releases/0.9.7.2.md)。配套 Linux AVF Agent 保持 [`v0.4.6`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.6)。维护者云端模式使用 `https://airsim-push.remotepilot.site`，不得改用 DJOneHub 的 `https://push.remotepilot.site`。自行签名的 Apple 客户端需要部署与其 Bundle ID、APNs 凭据匹配的独立 Relay。
+历史版本 [`v0.9.7.2`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.7.2)（Android `versionCode 91`），包含 Android 10–13 兼容性修复及后续稳定性改动。三星最低音量策略不保证完全静音，实际效果待复验，见[发布说明](../../docs/releases/0.9.7.2.md)。配套 Linux AVF Agent 保持 [`v0.4.6`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.6)。维护者云端模式使用 `https://airsim-push.remotepilot.site`，不得改用 DJOneHub 的 `https://push.remotepilot.site`。自行签名的 Apple 客户端需要部署与其 Bundle ID、APNs 凭据匹配的独立 Relay。
 
 ## 主要职责
 
@@ -41,7 +45,7 @@ build 83 的[手动地址配对](../../docs/manual-ip-pairing.md)复用现有加
 - 将通话与短信事件发送给 AVF Agent。
 - 执行 Agent 下发的拨号、接听、拒接、挂断和短信命令。
 - 提供限时配对窗口与六位确认码。
-- 在三星热点接口上发布经过认证的 VoWLAN 控制与 PCM 服务。
+- 在 Wi-Fi 与安卓热点同时可用时，按接口公布已绑定的 VoWLAN 控制与 PCM 端口。一次性配对页还可通过蓝牙发现，两端核对数字后完成配对。
 - VoWLAN 优先使用 `7592/7593`，端口占用时自动选择可用端口并通过服务发现公布实际端口，避免与 DJOneHub 的 `7590/7591` 冲突。
 - 维护前台守护服务、Shizuku 状态和故障诊断。
 - 通过独立 AVF installerd 检查、安装和回滚签名 Debian 包。
@@ -56,11 +60,9 @@ Android AirSIM「设置 → 默认通话卡」支持选择已启用的 SIM/eSIM�
 
 ## 本机输出与通话音频桥
 
-从 Android 构建 153 起，默认的「自动适配」在确认远端接管后，优先单独对听筒和扬声器请求零档。Pixel 6 保留用户音量，三星和臻情沿用最低非零档。可以在「设置 → 远端通话音量与本机声音」手动选择「仅静音安卓听筒和扬声器」。该选项不控制本机麦克风。系统拒绝时可能仍有声音，详见[通话音频架构和验收](../../docs/android/remote-audio-profiles.md)。
+「设置 → 远端通话音量与本机声音」提供「自动适配」「保留通话音量」和「降低本机声音」。最低非零档仍可能漏音，部分手机还会同时降低 iPhone 收到的音量。遇到远端音量过低时请改用「保留通话音量」。[虚拟免提与兼容上行](../../android-standalone/README.md#测试虚拟免提的兼容上行)属于实验功能，最低要求 Android 13。
 
-「实验性本机隔离 · 默认关闭」同时控制麦克风，需要在没有通话时手动选择。
-
-仅在唯一的远端通话已接通、媒体就绪且权限服务持有音频桥控制权时，实验策略才静音安卓本机麦克风并降低原生听筒、扬声器输出。未接通的早期音频不应用隔离；挂断、媒体丢失或另一通本机电话出现时恢复。该设置不直接修改 PCM 增益，但厂商音频实现可能耦合这些控制，需要逐机验证远端双向声音，异常时切回原有策略。
+Shizuku 服务断开时，旧服务会等到系统音频回到正常模式且 PCM 会话关闭，两者持续空闲至少 400 毫秒才恢复音频状态并释放独占锁。仅关闭 AirSIM 界面或出现一次音频错误不会触发这项清理。若无法确认系统通话状态，会保留已有的桥。新服务最多等待约 2 秒获取锁，超时会报告占用，不强制结束旧进程。
 
 恢复失败会保留原始状态并退避重试；App 失联后由权限服务的租约触发恢复。同一次开机内权限进程异常退出，可在下次取得音频桥控制权时恢复已保存状态。底层系统调用持续阻塞或权限进程被强杀期间无法承诺立即恢复。详见 [PR #55 集成及验证记录](../../docs/reviews/2026-11-28-pr55-integration.md)。
 
@@ -74,6 +76,8 @@ Android AirSIM「设置 → 默认通话卡」支持选择已启用的 SIM/eSIM�
 - Agent 控制 token 已写入 App 私有存储。
 
 ## 构建与测试
+
+首次构建需要从 Maven Central 下载 JmDNS 3.5.10 和 SLF4J API 2.0.7。[依赖脚本](mdns-dependencies.sh)校验下载文件和缓存的 SHA-256，两个 APK 都包含相应的许可文本。发现、靠近配对、收件卡匹配和音频桥占用可分别用 `test-local-discovery.sh`、`test-nearby-pairing.sh`、`test-sms-ingress.sh` 和 `sh test-privileged-sms.sh` 在本目录检查。
 
 在仓库根目录运行：
 
@@ -139,11 +143,15 @@ AirSIM 会识别小米、Redmi、OPPO、OnePlus、realme、vivo、iQOO 和荣耀
 
 作为默认电话 App，AirSIM 还提供独立锁屏来电界面和通知接听/拒接/挂断入口；它不展示短信或设置内容。来电通知使用新的高优先级渠道，避免既有低优先级前台服务渠道无法升级的问题。系统若未授予全屏来电权限，会退化为可操作的横幅通知；是否亮屏以及锁屏操作仍需在每种目标机型上实测。
 
+## 双卡短信接收
+
+接收时按系统提供的订阅 ID、卡槽和本机收件号码核对活动 SIM。号码仅在系统提供且具备相应权限时可读。不同线索冲突时保留短信，接收卡记为未知。Standalone 对通知、短信广播和收件箱记录做关联时保留已知属于不同卡的消息。VoBLE 帧容量不足时按顺序省略运营商、本机号码和订阅 ID，完整信息仍保留在本地同步队列。
+
 ## 短信发送
 
 Standalone 与 AVF Bridge 发信前共用同一项设备能力检查。Android 13 起，系统声明 `android.hardware.telephony.messaging` 时直接通过。对于漏报该特性的固件和 Android 10–12，只有设备声明 `android.hardware.telephony` 且 `TelephonyManager` 确认支持短信时才通过，避免把仅支持蜂窝数据的设备当作短信设备。发送权限和短信 SIM 仍单独检查。
 
-iPhone 经 VoWLAN 或云端 Relay 提交发信请求后，AVF Agent 把 `send_sms` 命令交给 Android Bridge。Android Bridge 使用系统短信服务和默认短信 SIM 分段发送；每一段都收到系统「已发送」回执后，才向 Agent 回报成功。这个回执表示手机已把短信交给运营商网络，不代表收件人已收到。超时或失败时，请先在手机短信记录中核对，避免重复发送。短信命令与 Telecom 通话 ID 控制相互独立。
+iPhone 经 VoWLAN 或云端 Relay 提交发信请求后，AVF Agent 把 `send_sms` 命令交给 Android Bridge。Android Bridge 收到指定卡的命令后，先确认该账户唯一对应有效的短信订阅。指定卡不可用或映射冲突时会返回错误。只有未指定卡时才使用系统默认短信卡。经系统短信服务分段发送时，每一段都收到系统「已发送」回执后，才向 Agent 回报成功。这个回执表示手机已把短信交给运营商网络，不代表收件人已收到。超时或失败时，请先在手机短信记录中核对，避免重复发送。短信命令与 Telecom 通话 ID 控制相互独立。
 
 Shizuku 发信在 UserService 内清除传入的 Binder 调用身份，并在 `finally` 中恢复。shell 进程使用系统派生的 `com.android.shell` Context；API 30+ 补齐 `app_process` 缺少的电话服务注册表，API 31+ 使用 Context 创建指定 SIM 的 `SmsManager`。指定 SIM 初始化失败时返回错误，不降级到默认卡。Shizuku 返回 `ok` 仅表示 API 接受请求，不是运营商发送回执或收件人送达回执。
 
@@ -161,7 +169,7 @@ Shizuku 读收件箱不经 `ContentResolver`。UserService 是 `app_process` 起
 
 - Agent 配置仅接受 AVF 私网地址；AVF 网段由系统动态分配，不能固定为 `10.185.5.0/24`。App 优先根据 `avf_tap_fixed` 所在网段推断来宾地址，仍需在当前设备上验证。
 - bearer token 只保存在 Android 私有偏好设置中，不写入日志。
-- VoWLAN 仅绑定有效的三星热点地址，不监听通用网络接口。
+- VoWLAN 分别绑定符合策略的本地地址，不监听通配地址。Wi-Fi 和热点按实际可用端口分别发布服务，回环代理入口不对外广播。
 - 所有控制请求均执行路由白名单、消息大小、时间戳、随机数与 HMAC 校验。
 - 原始 PCM、配对明文和认证材料不得进入诊断日志。
 - Agent API 使用 AVF 端口 `8575`，救援安装服务使用 `8576`；两者复用首次引导生成的控制 token。
@@ -173,7 +181,7 @@ Shizuku 读收件箱不经 `ContentResolver`。UserService 是 `app_process` 起
 
 - 配对：Standalone 在 `GET /pair/v1/info` 返回 `capabilities.e2e_sms: 1`，Bonjour TXT 带 `e2e=1`。新版 iPhone 只在安卓和 Relay 都声明支持时，才把 32 字节的 `e2e_key`（base64url、无填充）放进加密的配对包；每次云端配对都会替换钥匙，不带钥匙的云端配对会删掉旧钥匙，本地模式配对不保留钥匙。Relay 回滚到不认识 `e2e` 的版本时，加密短信留在队列里等待，不会被丢弃。安卓在任何模式下都会在 `registerPairing` 之前删掉它；只有 Standalone 会按「iPhone 设备编号＋Relay 地址」把它存进单独的偏好文件 `e2e_sms_keys`。经 `/api/push/register` 等其他途径带来的 `e2e_key` 一律丢弃。AVF 模式不声明、不保存。
 - 配对确认：新版本在保存注册与短信密钥后返回 `registration_proof`，使用 claim 内的新 VoWLAN 密钥做 HMAC-SHA256，绑定原始注册明文 SHA-256、session、client public key 和 agent ID。iPhone 验证后即可保存短信密钥，无须等待 PCM 网关启动；该回执不证明通话路由在线。旧版本缺少回执时仍使用签名网关验证路径。两端需一起更新；已有密钥丢失时需要重新完成一次云端配对。
-- 上传：当前云端注册有钥匙时，`/v1/events/sms` 只带 `event`、`delivery_id`、`timestamp` 和 `e2e` 信封（AES-256-GCM，附加数据绑定设备、Agent 和去重编号），不带发件人、正文和接收卡槽。信封里的明文 JSON 依次是 `sender`、`content`、`timestamp`、`truncated`，已知接收卡槽时再加 `sim_slot`（如 `SIM 1`，明文上传时它在外层）。明文超过 2,400 字节时按码点截断，并标记 `truncated`。无法加密的短信留在队列里，绝不改发明文。Relay 返回 `{"error":"invalid encrypted SMS"}` 或 `{"error":"encrypted SMS too large"}` 时视为最终拒绝。
+- 上传：当前云端注册有钥匙时，`/v1/events/sms` 只带 `event`、`delivery_id`、`timestamp` 和 `e2e` 信封（AES-256-GCM，附加数据绑定设备、Agent 和去重编号），不带发件人、正文和接收卡槽。信封内的 JSON 包含 `sender`、`content`、`timestamp` 和 `truncated`。已知的接收卡信息随信封加密，包括 `sim_slot`、`sim_sub_id`、`sim_number` 和 `sim_carrier`。旧版明文上传只携带卡槽，不添加收件号码、订阅 ID 或运营商。明文超过 2,400 字节时按码点截断，并标记 `truncated`。无法加密的短信留在队列里，绝不改发明文。Relay 返回 `{"error":"invalid encrypted SMS"}` 或 `{"error":"encrypted SMS too large"}` 时视为最终拒绝。
 - 去重编号：有钥匙时使用 `HMAC-SHA256(delivery-id 子密钥, 发件人\0时间\0正文)`，Relay 无法拿常见验证码去比对反推。同一事件经云端与局域网交付时使用同一编号。通知时间可能与短信时间不同。Standalone 将跨来源关联与短信队列原子保存：发件人、正文、接收时间（5 秒内）及已知 SIM 不冲突且只有一个候选时，通知与广播／收件箱扫描共用首条交付编号；晚到的原始短信补齐 SIM，不产生第二次云端提醒。关联最多保存 512 条、24 小时，匹配窗口不随扫描延迟扩大；同内容的两条原始短信不会合并，双卡歧义保留记录。仅通知可用时直接交付，不再按同正文拦截 5 分钟。已推送的系统通知不会被追溯改写，SIM 补全在后续 App 同步时生效。没有钥匙时沿用原编号算法。
 - 注册上传：不论是否加密，`/v1/devices/register` 都只上传 Relay 读取的 14 个字段；VoWLAN 和 E2E 钥匙、通知转发配置、Relay 地址和安卓身份信息不再离开手机。
 - 依赖 Relay 支持（`/healthz` 的 `capabilities.e2e_sms`）和新版 iPhone App。任何一端没更新，iPhone 都不会下发钥匙，短信照旧明文上传。`sh android/phone-control-app/test-e2e-sms.sh` 运行加密、配对钥匙、注册白名单和上传正文的 JVM 测试，加密结果与 Node 独立计算的向量逐字节对照。

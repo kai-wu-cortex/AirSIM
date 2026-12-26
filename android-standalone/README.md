@@ -1,5 +1,13 @@
 # AirSIM Android Standalone
 
+## 当前源码中的改动（尚未发布）
+
+- **VoWLAN 配对**　两台手机接入同一 Wi-Fi，或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 打开「自动发现配对」。[靠近配对](../docs/nearby-pairing.md)用蓝牙发现附近设备，核对两端六位数字后分别确认，通话仍走 VoWLAN。蓝牙不可用时可改用[局域网发现](../docs/private-wlan-discovery.md)或手动输入地址、端口和一次性配对码。
+- **双卡短信**　接收时核对系统提供的订阅、卡槽和收件本机号码。信息冲突时保留短信并将接收卡标为未知，不按默认卡或发件人推断。发送时若指定的卡已失效或无法唯一匹配，会提示重新选卡，避免从另一张卡发出。
+- **Shizuku 重启**　服务断开后，旧音频桥会等到系统通话和 PCM 会话都空闲再释放资源，方便新服务接手。若重启后仍提示音频桥被占用，请等本次通话结束，再检查 Shizuku 授权并重试启动音频桥。
+
+建议同时更新 Android 和 iPhone 以使用靠近配对和完整的收件卡信息。已发布安装包请查阅 [GitHub Releases](https://github.com/kai-wu-cortex/AirSIM/releases)。
+
 2026-11-08：[Apps v0.9.8.24](../docs/releases/0.9.8.24.md)，Android Standalone `0.9.8.24（135）`。包含云端音频缓冲、兼容端短信加密、SIM 与未接通知和运营商语音开关；AVF Linux Agent 未更新，不能仅通过更新 Bridge 获得新媒体能力。发布及实机验证范围见说明；以下旧版本记录保留追溯。
 
 ## 通用安卓应用与机型适配
@@ -170,7 +178,7 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
 ## 安装与首次配置
 
 1. 安装 APK，并启动 Shizuku；无线调试重启后通常需要重新启动 Shizuku。
-2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并按页面提示设为默认电话 App。可选择授权「读取短信」作为收件箱兜底：首次授权只记录当前收件箱位置，之后仅扫描新短信；拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
+2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并按页面提示设为默认电话 App。可选择授权「读取短信」作为收件箱兜底。首次扫描范围见[短信补收与提醒](#短信补收与提醒)。拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
    `读取手机状态/号码` 权限用于把 SIM 号码显示在 iPhone 的已配对 Agent 列表；运营商未写入本机号码或拒绝号码权限时，iPhone 会显示“号码未提供”。指定默认通话卡需要电话状态权限。
 3. 小米 HyperOS 无法弹出默认电话选择页时，先在 Shizuku 中授权 AirSIM，再让 App 自动执行系统角色设置；无需手动运行 ADB 命令。
 4. **Shizuku 13.6.0 在 HyperOS 3 上存在 PCM 启动回归**：PCM 子进程会反复启动即退出，必须使用 Shizuku 13.5.4 或等待上游修复。详见 [Shizuku 13.6.0 PCM 回归](../docs/shizuku-13.6.0-pcm-regression.md)。
@@ -241,6 +249,7 @@ adb install -r android-standalone/build/android/AirSIM-Android-Standalone-debug.
 - iPhone 可拨号、接听、拒接、挂断和发送 DTMF；
 - Android 与 iPhone 双向通话音频都从预期设备输出，没有回到小米本机听筒；
 - 短信发送结果以 Android 系统回执为准，并由收件方确认实际收到；
+- 让同一发件人分别向两张卡发送相同内容，检查 iPhone 保留两条记录并标明各自的接收卡。分别用两张卡回复，核对收件方看到的实际发件号码；
 - 分别测试同网 VoWLAN 与异网 Relay，通话中不切换传输路径。
 - 单独选择 VoBLE 后关闭 Wi-Fi，确认拨出、呼入和双向音频不访问 Relay；再验证三秒内同通话恢复和超时终止。
 
