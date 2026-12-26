@@ -714,6 +714,19 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
                 .toString().getBytes(StandardCharsets.UTF_8));
     }
 
+    // SMS bodies are also queued in full for LAN sync. If adding optional
+    // receiving-line fields would overflow a BLE frame, shed only those fields
+    // on this transport's private copy. Never send an incomplete SMS as complete.
+    private static byte[] smsPayload(JSONObject body, int limit) {
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        for (String key : new String[]{"sim_carrier", "sim_number", "sim_sub_id"}) {
+            if (payload.length <= limit) break;
+            if (body.remove(key) != null) payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        }
+        if (payload.length > limit) throw new IllegalArgumentException("SMS exceeds BLE message capacity");
+        return payload;
+    }
+
     private void sendControl(
             String deviceId, byte[] sessionId, String callId, long generation,
             String command, JSONObject body) throws Exception {
@@ -721,7 +734,14 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
         body.put("timestamp_ms", timestamp);
         byte[] nonce = new byte[12];
         random.nextBytes(nonce);
-        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] payload;
+        if ("sms_event".equals(command)) {
+            int overhead = VoBLEProtocol.encodeControl(new VoBLEProtocol.ControlEnvelope(
+                    command, "", generation, sessionId, nonce, new byte[0], new byte[16])).length;
+            payload = smsPayload(body, gatt.messageCapacity(deviceId) - overhead);
+        } else {
+            payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        }
         VoBLEProtocol.ControlEnvelope unsigned = new VoBLEProtocol.ControlEnvelope(
                 command, callId == null ? "" : callId, generation,
                 sessionId, nonce, payload, new byte[16]);

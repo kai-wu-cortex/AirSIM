@@ -103,6 +103,48 @@ public final class SMSCompatibilityTests {
         SMSCommandExecutor.setSuccessObserver(null);
         SMSCommandExecutor.setRootSender(null);
         SMSCommandExecutor.setPrivilegedSender(null);
-        System.out.println("SMSCompatibilityTests passed (API 29–36, shared executor and VoBLE fallback, no SMS sent)");
+        for (int sdk : new int[]{34, 35, 36}) {
+            Build.VERSION.SDK_INT = sdk;
+            explicitAccountNeverFallsBack(sendContext);
+        }
+        System.out.println("SMSCompatibilityTests passed (API 29–36, explicit SIM 2, shared executor and VoBLE fallback, no SMS sent)");
+    }
+
+    private static void explicitAccountNeverFallsBack(Context context) {
+        context.grant(android.Manifest.permission.READ_PHONE_STATE);
+        var component = new android.content.ComponentName("phone", "ConnectionService");
+        var one = new android.telecom.PhoneAccountHandle(component, "one");
+        var two = new android.telecom.PhoneAccountHandle(component, "two");
+        var telecom = new android.telecom.TelecomManager();
+        telecom.enabled = java.util.List.of(one, two);
+        for (var handle : telecom.enabled) telecom.accounts.put(handle, new android.telecom.PhoneAccount(
+                handle, "Carrier", android.telecom.PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION));
+        context.setSystemService(android.telecom.TelecomManager.class, telecom);
+        var dualSim = new TelephonyManager() {
+            @Override public int getSubscriptionId(android.telecom.PhoneAccountHandle handle) {
+                return handle.equals(one) ? 7 : 73;
+            }
+        };
+        dualSim.smsCapable = Build.VERSION.SDK_INT < 35;
+        dualSim.deviceSmsCapable = Build.VERSION.SDK_INT >= 35;
+        context.setSystemService(TelephonyManager.class, dualSim);
+        String key = DefaultCallAccount.snapshot(context).accounts().get(1).key();
+        var command = new AgentCommand("fixture4", "send_sms", "", "10086", "synthetic", key);
+        java.util.List<Integer> attempts = new java.util.ArrayList<>();
+        SMSCommandExecutor.setRootSender((n,b,s) -> { attempts.add(s); return "unavailable"; });
+        SMSCommandExecutor.setPrivilegedSender((n,b,s) -> { attempts.add(s); return "ok:1"; });
+        try {
+            if (!SMSCommandExecutor.execute(context, command).success()
+                    || !SMSCommandExecutor.sendFromVoBLE(context, "fixture5", "10086", "synthetic", key).equals("ok:1"))
+                throw new AssertionError("explicit SIM 2 unavailable");
+            telecom.enabled = java.util.List.of(one);
+            if (SMSCommandExecutor.execute(context, command).success()) throw new AssertionError("removed SIM dispatched");
+            telecom.enabled = java.util.List.of(two, two);
+            if (SMSCommandExecutor.execute(context, command).success()) throw new AssertionError("duplicate SIM dispatched");
+            if (!attempts.equals(java.util.List.of(73, 73, 73, 73))) throw new AssertionError("wrong subscription " + attempts);
+        } finally {
+            SMSCommandExecutor.setRootSender(null);
+            SMSCommandExecutor.setPrivilegedSender(null);
+        }
     }
 }

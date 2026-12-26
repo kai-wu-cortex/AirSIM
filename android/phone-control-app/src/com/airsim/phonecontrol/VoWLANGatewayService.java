@@ -40,7 +40,15 @@ public final class VoWLANGatewayService extends Service {
     private final NotificationUpdateGate notificationGate = new NotificationUpdateGate();
     private volatile boolean running;
     private final VoWLANNetworkRecoveryGate networkRecovery = new VoWLANNetworkRecoveryGate();
-    private final Map<Network, String> wifiNetworks = new HashMap<>();
+    private record WifiLink(String name, List<String> hosts) {}
+    private final Map<Network, WifiLink> wifiNetworks = new HashMap<>();
+    private final HotspotDiscoveryPublisher hotspotDiscovery = new HotspotDiscoveryPublisher();
+    private final DiscoveryMulticastLease discoveryMulticast = new DiscoveryMulticastLease();
+    // Registering/closing JmDNS can block. Never wait for it on the UI or gateway thread.
+    private final ExecutorService discoveryWorker = Executors.newSingleThreadExecutor();
+    private volatile Map<String, DirectGatewayRoutes.Ports> desiredRoutes = Map.of();
+    private volatile long discoveryGeneration;
+    private final java.util.concurrent.atomic.AtomicBoolean discoveryQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private final Object networkSignal = new Object();
     private boolean networkWakeRequested;
     private ConnectivityManager connectivity;
@@ -140,7 +148,10 @@ public final class VoWLANGatewayService extends Service {
             try {
                 if (networkRecovery.consume(android.os.SystemClock.elapsedRealtime())) {
                     // Re-register discovery only. Never tear down a working control/PCM socket.
-                    invalidateAdvertisementForNetworkChange();
+                    synchronized (this) {
+                        discoveryGeneration++;
+                        invalidateAdvertisementForNetworkChange();
+                    }
                     BridgeLog.watchdog("vowlan_network_recovery action=republish_discovery sockets=preserved");
                 }
                 NetworkSnapshot network;
@@ -216,23 +227,23 @@ public final class VoWLANGatewayService extends Service {
         connectivity = getSystemService(ConnectivityManager.class);
         if (connectivity == null) return;
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network network) { changed(network, "available", false); }
-            @Override public void onLost(Network network) { changed(network, "", true); }
+            @Override public void onAvailable(Network network) { changed(network, null, false); }
+            @Override public void onLost(Network network) { changed(network, null, true); }
             @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
                 List<String> addresses = new ArrayList<>();
                 for (android.net.LinkAddress address : properties.getLinkAddresses()) {
                     if (address.getAddress() instanceof Inet4Address) addresses.add(address.getAddress().getHostAddress());
                 }
                 java.util.Collections.sort(addresses);
-                changed(network, properties.getInterfaceName() + ":" + addresses, false);
+                changed(network, new WifiLink(properties.getInterfaceName(), List.copyOf(addresses)), false);
             }
-            private void changed(Network network, String link, boolean lost) {
+            private void changed(Network network, WifiLink link, boolean lost) {
                 synchronized (wifiNetworks) {
                     if (!running) return;
                     if (lost) wifiNetworks.remove(network);
-                    else if (!"available".equals(link) || !wifiNetworks.containsKey(network)) wifiNetworks.put(network, link);
+                    else if (link != null || !wifiNetworks.containsKey(network)) wifiNetworks.put(network, link);
                     List<String> signatures = new ArrayList<>();
-                    for (Map.Entry<Network, String> item : wifiNetworks.entrySet()) {
+                    for (var item : wifiNetworks.entrySet()) {
                         signatures.add(item.getKey().getNetworkHandle() + ":" + item.getValue());
                     }
                     java.util.Collections.sort(signatures);
@@ -283,7 +294,8 @@ public final class VoWLANGatewayService extends Service {
             BridgeLog.info("vowlan_preferred_port_occupied control_port=" + pair.controlPort()
                     + " pcm_port=" + pair.pcmPort());
         }
-        BridgeLog.info("vowlan_ready host=" + address.getHostAddress() + " control_port=" + pair.controlPort()
+        BridgeLog.info("vowlan_ready interface=" + VoWLANListenerPlan.interfaceForHost(address.getHostAddress())
+                + " control_port=" + pair.controlPort()
                 + " pcm_port=" + pair.pcmPort());
         return pair;
     }
@@ -296,12 +308,50 @@ public final class VoWLANGatewayService extends Service {
         }
         VoWLANGatewaySet.Announcement next = gateways.reconcile(addresses, ip -> startListeners(ip, avf),
                 DirectCallOwnership::disconnectHost,
-                (host, error) -> BridgeLog.error("vowlan_listener_failed host=" + host, error));
+                (host, error) -> BridgeLog.info("vowlan_listener_failed interface=" + VoWLANListenerPlan.interfaceForHost(host)
+                        + " reason=" + error.getClass().getSimpleName()));
+        var live = VoWLANListenerPlan.liveRoutes(addresses, DIRECT_ROUTES);
+        java.util.Set<String> clients = new java.util.HashSet<>();
+        synchronized (wifiNetworks) {
+            for (WifiLink link : wifiNetworks.values()) if (link != null) clients.addAll(link.hosts());
+        }
+        next = VoWLANListenerPlan.systemAnnouncement(next, live, clients);
+        syncDiscovery(live);
         if (!next.equals(published)) {
             invalidateAdvertisementForNetworkChange();
             published = next;
         }
         if (next.primary() != null) retryAdvertisement(next);
+    }
+
+    // Called under the service lock. Revisit identical snapshots to retry failed interfaces.
+    private void syncDiscovery(Map<String, DirectGatewayRoutes.Ports> routes) {
+        if (discoveryWorker.isShutdown()) return;
+        if (routes.isEmpty() && desiredRoutes.isEmpty()) return;
+        if (routes.isEmpty()) discoveryGeneration++;
+        desiredRoutes = routes;
+        // Coalesce snapshots while a slow registration is running. The queued task always
+        // consumes the latest state, including the final empty snapshot on shutdown.
+        if (!discoveryQueued.compareAndSet(false, true)) return;
+        discoveryWorker.execute(() -> {
+            discoveryQueued.set(false);
+            long generation = discoveryGeneration;
+            var snapshot = desiredRoutes;
+            if (!running || snapshot.isEmpty()) {
+                try { hotspotDiscovery.close(); }
+                finally { discoveryMulticast.close(); }
+                return;
+            }
+            try {
+                discoveryMulticast.acquire(this);
+                hotspotDiscovery.sync(snapshot, AndroidAgentIdentity.agentID(this),
+                        AndroidAgentIdentity.deviceName(), android.os.Build.MANUFACTURER, android.os.Build.MODEL,
+                        RuntimeMode.isStandalone(this) ? "standalone" : "avf", generation,
+                        () -> running && generation == discoveryGeneration && snapshot.equals(desiredRoutes));
+            } catch (RuntimeException error) {
+                BridgeLog.info("vowlan_interface_discovery_failed reason=" + error.getClass().getSimpleName());
+            }
+        });
     }
 
     private void advertise(VoWLANGatewaySet.Announcement live) {
@@ -320,16 +370,22 @@ public final class VoWLANGatewayService extends Service {
         info.setAttribute("model", android.os.Build.MODEL);
         live.writeTo((key, value) -> info.setAttribute(key, value));
         info.setAttribute("caps", "control,pcm");
+        String label = VoWLANListenerPlan.interfaceForHost(live.primary().host());
         advertisement = new NsdManager.RegistrationListener() {
             @Override public void onServiceRegistered(NsdServiceInfo ignored) {
+                if (advertisement != this) return;
                 advertisementEpoch.completed(epoch, true);
+                BridgeLog.info("vowlan_advertisement_registered provider=nsd interface=" + label);
             }
             @Override public void onRegistrationFailed(NsdServiceInfo ignored, int code) {
+                if (advertisement != this) return;
                 advertisementEpoch.completed(epoch, false);
-                BridgeLog.info("vowlan_advertisement_failed code=" + code);
+                BridgeLog.info("vowlan_advertisement_failed nsd_error=" + code + " provider=nsd interface=" + label);
             }
             @Override public void onServiceUnregistered(NsdServiceInfo ignored) {}
-            @Override public void onUnregistrationFailed(NsdServiceInfo ignored, int code) {}
+            @Override public void onUnregistrationFailed(NsdServiceInfo ignored, int code) {
+                BridgeLog.info("vowlan_advertisement_unregister_failed nsd_error=" + code);
+            }
         };
         getSystemService(NsdManager.class).registerService(info, NsdManager.PROTOCOL_DNS_SD, advertisement);
     }
@@ -345,12 +401,16 @@ public final class VoWLANGatewayService extends Service {
         }
         advertisement = null;
         try { advertise(live); }
-        catch (RuntimeException error) { BridgeLog.error("vowlan_advertisement_failed_manual_available", error); }
+        catch (RuntimeException error) {
+            BridgeLog.info("vowlan_advertisement_failed_manual_available provider=nsd reason="
+                    + error.getClass().getSimpleName() + " retry_ms=15000");
+        }
     }
 
     private synchronized void stopGateways() {
         if (published != null) invalidateAdvertisementForNetworkChange();
         published = null;
+        syncDiscovery(Map.of());
         gateways.stop();
     }
 
@@ -398,7 +458,10 @@ public final class VoWLANGatewayService extends Service {
         currentDiagnosticState = value;
         if (!value.equals(lastDiagnosticState)) {
             lastDiagnosticState = value;
-            BridgeLog.info("vowlan_state " + value);
+            BridgeLog.info("vowlan_state primary=" + (live != null && live.primary() != null)
+                    + " secondary=" + (live != null && live.lan() != null)
+                    + " avf=" + (avf != null) + " paired=" + paired + " agent_ready=" + agentReady
+                    + " pcm_ready=" + pcmReady + " dialer_role=" + dialerRoleHeld);
         }
     }
 
@@ -411,7 +474,8 @@ public final class VoWLANGatewayService extends Service {
             socket.connect(new InetSocketAddress(address, port), 500);
             return true;
         } catch (Exception error) {
-            BridgeLog.debug("pcm_probe_failed address=" + address.getHostAddress() + " port=" + port
+            BridgeLog.debug("pcm_probe_failed interface=" + VoWLANListenerPlan.interfaceForHost(address.getHostAddress())
+                    + " port=" + port
                     + " error=" + error.getClass().getSimpleName());
             return false;
         }
@@ -439,6 +503,7 @@ public final class VoWLANGatewayService extends Service {
         synchronized (networkSignal) { networkSignal.notifyAll(); }
         worker.shutdownNow();
         stopGateways();
+        discoveryWorker.shutdown();
         super.onDestroy();
     }
 }

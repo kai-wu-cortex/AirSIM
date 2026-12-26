@@ -25,6 +25,7 @@ CP="$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR"
   "$ROOT/src/com/airsim/phonecontrol/VoWLANPairingStore.java" \
   "$ROOT/test/com/airsim/phonecontrol/VoWLANPairingStoreTests.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneAgentStore.java" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneSMSStore.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSRecentDeliveryIDs.java" \
   "$ROOT/test/com/airsim/phonecontrol/PureLocalSMSStoreTests.java" \

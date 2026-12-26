@@ -1,7 +1,10 @@
 package com.airsim.phonecontrol;
 
+import android.content.Context;
+import android.os.IBinder;
 import java.io.*;
 import java.lang.reflect.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 public final class PCMOwnershipTests {
@@ -49,7 +52,89 @@ public final class PCMOwnershipTests {
         Field desired = ShizukuBridgeUserService.class.getDeclaredField("bridgeDesired");
         desired.setAccessible(true);
         check(!desired.getBoolean(late), "restart captured before shutdown re-enabled the stopped supervisor");
+        serverDeathAndHandover();
+        serverReconnect();
         System.out.println("PCM ownership tests passed: " + checks + " assertions (no phone processes or audio)");
+    }
+    private static void serverDeathAndHandover() throws Exception {
+        var owner = configured();
+        var replacement = configured();
+        var server = new Server();
+        var next = new Server();
+        var exit = new CountDownLatch(1);
+        set(owner, "exitProcess", (Runnable) exit::countDown);
+        set(owner, "serviceContext", new Context("airsim.test.ownership"));
+        Context.audio.mode = 2;
+        Server dead = new Server();
+        dead.alive = false;
+        check(startFailure(replacement, dead).contains("unavailable"), "already dead server took ownership");
+        check(!startFailure(owner, server).contains("ownership already held"), "owner could not acquire lock");
+        var child = new Child();
+        set(owner, "bridgeProcess", child);
+        check(startWithServer(owner, server).contains("service_revision=17"), "wrong service revision");
+        check(server.links == 1, "repeated start registered duplicate server callbacks");
+        check(startFailure(owner, next).contains("still active"), "healthy server replaced by another server");
+        server.die();
+        check(startFailure(replacement, next).contains("ownership already held"), "took over during a call");
+        check(child.alive && exit.getCount() == 1, "lost call on Shizuku restart");
+        synchronized (owner) {
+            Field field = ShizukuBridgeUserService.class.getDeclaredField("pcmEvidence");
+            field.setAccessible(true);
+            PCMHealthEvidence evidence = (PCMHealthEvidence) field.get(owner);
+            evidence.observe("{\"event\":\"client_ready\"}");
+            evidence.observe("{\"event\":\"uplink_error\"}");
+            Context.audio.mode = 0;
+        }
+        check(!exit.await(950, TimeUnit.MILLISECONDS), "active PCM session interrupted after carrier returned idle");
+        synchronized (owner) {
+            Field field = ShizukuBridgeUserService.class.getDeclaredField("pcmEvidence");
+            field.setAccessible(true);
+            ((PCMHealthEvidence) field.get(owner)).observe("{\"event\":\"client_closed\"}");
+        }
+        check(!startFailure(replacement, next).contains("ownership already held"), "idle owner never handed over");
+        check(exit.await(1, TimeUnit.SECONDS) && child.stops == 1, "owner shutdown incomplete");
+        replacement.shutdown();
+    }
+    private static void serverReconnect() throws Exception {
+        var owner = configured();
+        var old = new Server();
+        var current = new Server();
+        var exit = new CountDownLatch(1);
+        set(owner, "exitProcess", (Runnable) exit::countDown);
+        set(owner, "serviceContext", new Context("airsim.test.ownership"));
+        startFailure(owner, old);
+        var child = new Child();
+        set(owner, "bridgeProcess", child);
+        Context.audio.mode = 0;
+        Context.serviceMissing = true;
+        old.die();
+        check(!exit.await(950, TimeUnit.MILLISECONDS), "unknown carrier state treated as idle");
+        synchronized (owner) {
+            Context.serviceMissing = false;
+            check(startWithServer(owner, current).contains("pcm=running"), "fresh server could not adopt live child");
+        }
+        check(!exit.await(950, TimeUnit.MILLISECONDS) && child.alive, "delayed death retired a reconnected service");
+        owner.shutdown();
+    }
+    private static String startWithServer(ShizukuBridgeUserService service, Server server) throws Exception {
+        Method start = ShizukuBridgeUserService.class.getDeclaredMethod("startWithServer", IBinder.class);
+        start.setAccessible(true);
+        return (String) start.invoke(service, server);
+    }
+    private static String startFailure(ShizukuBridgeUserService service, Server server) throws Exception {
+        try { startWithServer(service, server); throw new AssertionError("expected unavailable PCM"); }
+        catch (InvocationTargetException error) {
+            if (!(error.getCause() instanceof IOException)) throw error;
+            return error.getCause().getMessage();
+        }
+    }
+    private static final class Server implements IBinder {
+        volatile boolean alive = true;
+        int links;
+        DeathRecipient recipient;
+        public boolean isBinderAlive() { return alive; }
+        public void linkToDeath(DeathRecipient value, int flags) { links++; recipient = value; }
+        void die() { alive = false; recipient.binderDied(); }
     }
     private static ShizukuBridgeUserService configured() throws Exception {
         var service = new ShizukuBridgeUserService();

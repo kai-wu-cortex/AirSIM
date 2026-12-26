@@ -19,8 +19,28 @@ final class SMSNotificationFallback {
     private static final Pattern UNREAD_COUNT = Pattern.compile(
             "^[\\[［]\\s*[1-9][0-9]{0,5}\\s*[条條]\\s*[\\]］]\\s*");
 
+    // Keep only a digest of the receiving number in the receipt ledger after
+    // an ACK. Carrier names aren't stable or unique enough for correlation.
+    record Line(String slot, int subID, String numberHash) {
+        boolean compatible(Line other) {
+            return (slot.isEmpty() || other.slot.isEmpty() || slot.equals(other.slot))
+                    && (subID < 0 || other.subID < 0 || subID == other.subID)
+                    && (numberHash.isEmpty() || other.numberHash.isEmpty() || numberHash.equals(other.numberHash));
+        }
+
+        Line fillingFrom(Line other) {
+            return new Line(slot.isEmpty() ? other.slot : slot, subID < 0 ? other.subID : subID,
+                    numberHash.isEmpty() ? other.numberHash : numberHash);
+        }
+    }
+
     record Receipt(String canonicalID, String nativeID, String notificationID,
-                   String fingerprint, long receivedAt, long savedAt, String simSlot) {
+                   String fingerprint, long receivedAt, long savedAt, Line line) {
+        Receipt(String canonicalID, String nativeID, String notificationID, String fingerprint,
+                long receivedAt, long savedAt, String simSlot) {
+            this(canonicalID, nativeID, notificationID, fingerprint, receivedAt, savedAt, new Line(simSlot, -1, ""));
+        }
+
         boolean contains(String id) { return id.equals(nativeID) || id.equals(notificationID); }
     }
 
@@ -72,6 +92,13 @@ final class SMSNotificationFallback {
         return digits.isEmpty() || digits.equals("+") ? "" : digits;
     }
 
+    static String lineNumberKey(String value) {
+        String digits = phoneNumber(value);
+        // Compare the entire subscriber number, never a masked value or last four digits.
+        if (digits.matches("(?:\\+86|0086|86)1[3-9][0-9]{9}")) return digits.substring(digits.length() - 11);
+        return digits.matches("[+]?[0-9]{7,20}") ? digits : "";
+    }
+
     static String notificationSender(String title, String telAddress) {
         String number = phoneNumber(telAddress);
         return number.isEmpty() ? title : number;
@@ -95,7 +122,7 @@ final class SMSNotificationFallback {
 
     static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
                          long receivedAt, String simSlot) throws Exception {
-        return match(receipts, nativeSMS, fingerprint, receivedAt, simSlot, "", "");
+        return match(receipts, nativeSMS, fingerprint, receivedAt, new Line(simSlot, -1, ""), "", "");
     }
 
     // These are matching candidates only. A carrier's display name cannot by
@@ -117,7 +144,7 @@ final class SMSNotificationFallback {
     }
 
     static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
-                         long receivedAt, String simSlot, String sender, String content) throws Exception {
+                         long receivedAt, Line line, String sender, String content) throws Exception {
         if (fingerprint.isEmpty() || receivedAt <= 0) return null;
         List<String> candidates = new ArrayList<>();
         candidates.add(fingerprint);
@@ -132,7 +159,7 @@ final class SMSNotificationFallback {
             if (!candidates.contains(receipt.fingerprint())
                     || receipt.receivedAt() < receivedAt - window
                     || receipt.receivedAt() > receivedAt + window) continue;
-            if (!simSlot.isEmpty() && !receipt.simSlot().isEmpty() && !simSlot.equals(receipt.simSlot())) continue;
+            if (!line.compatible(receipt.line())) continue;
             // Never guess which SIM/message owns a notification when more than one fits.
             if (candidate != null) return null;
             candidate = receipt;

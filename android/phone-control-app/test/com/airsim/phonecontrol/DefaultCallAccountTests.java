@@ -24,6 +24,7 @@ public final class DefaultCallAccountTests {
         android29UsesSupportedSubscriptionLookup();
         modernLookupFallsBackOnlyToExactAccount();
         smsSelectionDistinguishesMissingAndUnmapped();
+        smsRejectsAmbiguousOrDefaultRoutes();
         authorizedResolverPreservesExactKeyAndPermissionGate();
         supportsMoreThanTwoAccountsAndKeepsIdentityAcrossReordering();
         telecomNumbersSurviveSubscriptionFailureWithoutCrossingAccounts();
@@ -174,6 +175,7 @@ public final class DefaultCallAccountTests {
         telephony.subscriptionId = 7;
         SubscriptionManager subscriptions = new SubscriptionManager();
         subscriptions.info = new SubscriptionInfo();
+        subscriptions.info.subscriptionId = 7;
         subscriptions.info.slot = 1;
         subscriptions.info.embedded = true;
         subscriptions.info.number = "+10000000000";
@@ -206,6 +208,7 @@ public final class DefaultCallAccountTests {
             telephony.subscriptionId = 9;
             SubscriptionManager subscriptions = new SubscriptionManager();
             subscriptions.info = new SubscriptionInfo();
+            subscriptions.info.subscriptionId = 9;
             subscriptions.info.number = "+10000000001";
             context.setSystemService(TelephonyManager.class, telephony);
             context.setSystemService(SubscriptionManager.class, subscriptions);
@@ -264,6 +267,33 @@ public final class DefaultCallAccountTests {
         try { DefaultCallAccount.smsSubscription(new DefaultCallAccount.Snapshot(List.of(), "权限不可用"), "two");
             throw new AssertionError("permission denied accepted"); }
         catch (IllegalStateException e) { assertEquals("权限不可用", e.getMessage()); }
+    }
+
+    private static void smsRejectsAmbiguousOrDefaultRoutes() {
+        var a = new DefaultCallAccount.Account("a", "SIM 1", "", handle("a"), 0, 0, "", false, false, false);
+        var b = new DefaultCallAccount.Account("b", "SIM 2", "", handle("b"), 1, 0, "", false, false, false);
+        var marker = new DefaultCallAccount.Account("default", "SIM", "", handle("default"), 0,
+                Integer.MAX_VALUE, "", false, false, false);
+        assertEquals(0, DefaultCallAccount.smsSubscription(new DefaultCallAccount.Snapshot(List.of(a), ""), "a"));
+        assertFails(() -> DefaultCallAccount.smsSubscription(new DefaultCallAccount.Snapshot(List.of(a, b), ""), "b"));
+        assertFails(() -> DefaultCallAccount.smsSubscription(new DefaultCallAccount.Snapshot(List.of(a, a), ""), "a"));
+        assertFails(() -> DefaultCallAccount.smsSubscription(new DefaultCallAccount.Snapshot(List.of(marker), ""), "default"));
+        var context = context(telecom(handle("opaque")));
+        var telephony = new TelephonyManager();
+        context.setSystemService(TelephonyManager.class, telephony);
+        telephony.subscriptionId = Integer.MAX_VALUE;
+        assertEquals(-1, DefaultCallAccount.snapshot(context).accounts().get(0).subscriptionId());
+        telephony.subscriptionId = 42;
+        var subscriptions = new SubscriptionManager();
+        subscriptions.info = new SubscriptionInfo();
+        subscriptions.info.subscriptionId = 73;
+        subscriptions.info.number = "+12025550101";
+        context.grant(Manifest.permission.READ_PHONE_NUMBERS);
+        context.setSystemService(SubscriptionManager.class, subscriptions);
+        var mismatched = DefaultCallAccount.snapshot(context).accounts().get(0);
+        assertEquals(-1, mismatched.subscriptionId());
+        assertEquals(-1, mismatched.slotIndex());
+        assertEquals("", mismatched.number());
     }
 
     private static void authorizedResolverPreservesExactKeyAndPermissionGate() {

@@ -23,6 +23,7 @@ mkdir -p "$OUT"
   "$ROOT"/test/gateway-lifecycle/android/app/Service.java \
   "$ROOT"/test/gateway-lifecycle/com/airsim/phonecontrol/RuntimeMode.java \
   "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
+  "$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEGattServer.java \
   "$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEGatewayService.java \
   "$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEMediaSession.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoBLEGatewayMuteLifecycleTests.java

@@ -29,7 +29,7 @@ public final class DefaultCallAccount {
     /** Metadata for the exact enabled account, read by the already-authorized service. */
     record SIMMetadata(int subscriptionId, int slotIndex, String carrierName,
                        boolean embedded, boolean defaultVoice) {
-        boolean valid() { return subscriptionId >= 0 && slotIndex >= 0 && slotIndex < 8; }
+        boolean valid() { return validSubscription(subscriptionId) && slotIndex >= 0 && slotIndex < 8; }
     }
     interface MetadataResolver { SIMMetadata resolve(String accountKey); }
     private static volatile MetadataResolver metadataResolver;
@@ -72,10 +72,18 @@ public final class DefaultCallAccount {
                     subscriptionId = subscriptionForAccount(telephony, handle);
                     SubscriptionResolver resolver = subscriptionResolver;
                     if (subscriptionId < 0 && resolver != null) subscriptionId = resolver.resolve(key);
+                    if (!validSubscription(subscriptionId)) subscriptionId = -1;
                     if (subscriptions != null && subscriptionId >= 0) {
                         SubscriptionInfo info = subscriptions.getActiveSubscriptionInfo(subscriptionId);
+                        if (info != null && info.getSubscriptionId() != subscriptionId) {
+                            // A vendor returning the default line for a scoped lookup
+                            // must not turn that line into this account's SMS route.
+                            info = null;
+                            subscriptionId = -1;
+                        }
                         if (info != null) {
                             slotIndex = info.getSimSlotIndex();
+                            if (slotIndex < 0 || slotIndex >= 8) slotIndex = -1;
                             embedded = info.isEmbedded();
                             CharSequence carrier = info.getCarrierName();
                             carrierName = carrier == null ? "" : carrier.toString();
@@ -134,12 +142,17 @@ public final class DefaultCallAccount {
         }
     }
 
+    static boolean validSubscription(int id) {
+        // Android DEFAULT_SUBSCRIPTION_ID is a routing request, never a specific SIM.
+        return id >= 0 && id < Integer.MAX_VALUE;
+    }
+
     private static int subscriptionForAccount(TelephonyManager telephony, PhoneAccountHandle handle) {
         if (telephony == null) return -1;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 int id = telephony.getSubscriptionId(handle);
-                if (id >= 0) return id;
+                if (validSubscription(id)) return id;
             } catch (RuntimeException ignored) {
                 // Some OEMs fail the direct lookup while exact-account scoping works.
             }
@@ -148,21 +161,29 @@ public final class DefaultCallAccount {
             TelephonyManager scoped = telephony.createForPhoneAccountHandle(handle);
             if (scoped == null) return -1;
             int id = Integer.parseInt(scoped.getNetworkSpecifier());
-            return id >= 0 ? id : -1;
+            return validSubscription(id) ? id : -1;
         } catch (RuntimeException ignored) { return -1; }
     }
 
     /** Never replace an explicit SMS SIM with a default or another enabled card. */
     static int smsSubscription(Snapshot snapshot, String key) {
         if (!snapshot.error().isEmpty()) throw new IllegalStateException(snapshot.error());
+        String ambiguous = "系统返回的短信卡信息有冲突，请刷新卡槽后重新选择";
+        Account selected = null;
         for (Account account : snapshot.accounts()) {
             if (!key.equals(account.key())) continue;
-            if (account.subscriptionId() < 0) {
-                throw new IllegalStateException("所选短信卡仍存在，但系统未提供短信订阅信息；请检查安卓电话权限与 SIM 状态后重试");
-            }
-            return account.subscriptionId();
+            if (selected != null) throw new IllegalStateException(ambiguous);
+            selected = account;
         }
-        throw new IllegalStateException("所选短信卡槽已关闭或移除，请刷新卡槽后重新选择");
+        if (selected == null) throw new IllegalStateException("所选短信卡槽已关闭或移除，请刷新卡槽后重新选择");
+        if (!validSubscription(selected.subscriptionId())) {
+            throw new IllegalStateException("所选短信卡仍存在，但系统未提供短信订阅信息；请检查安卓电话权限与 SIM 状态后重试");
+        }
+        for (Account account : snapshot.accounts()) {
+            if (account != selected && account.subscriptionId() == selected.subscriptionId())
+                throw new IllegalStateException(ambiguous);
+        }
+        return selected.subscriptionId();
     }
 
     private static String accountNumber(PhoneAccount account) {

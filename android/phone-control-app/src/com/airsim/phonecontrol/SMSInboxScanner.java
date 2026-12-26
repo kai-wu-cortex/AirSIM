@@ -121,9 +121,8 @@ final class SMSInboxScanner {
         // The original carrier time still identifies the matching SMS broadcast.
         long timestamp = SMSDeliveryIdentity.providerTimestamp(sentAt, receivedAt);
         String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context), sender, content, timestamp);
-        JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
-                deliveryID, sender == null ? "" : sender, content,
-                Instant.ofEpochMilli(timestamp).toString(), LocalSubscriptions.incomingSMSSlot(subscriptionID)));
+        JSONObject event = LocalSubscriptions.incoming(context, subscriptionID).event(
+                UUID.randomUUID().toString(), deliveryID, sender, content, Instant.ofEpochMilli(timestamp).toString());
         if (RuntimeMode.isStandalone(context)) {
             event.put("sms_source", "native").put("sms_received_at", receivedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());

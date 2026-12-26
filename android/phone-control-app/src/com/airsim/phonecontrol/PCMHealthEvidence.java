@@ -8,7 +8,7 @@ final class PCMHealthEvidence {
         "client_ready", "pcm_stats", "voice_tx_route_verified", "voice_tx_route_unverified",
         "session_error", "uplink_error", "downlink_error", "client_closed", "audio_capabilities", "voice_tx_route_observed", "capture_route_observed", "audio_profile", "handsfree");
     private String event = "waiting";
-    private boolean initialized, routeVerified;
+    private boolean initialized, routeVerified, sessionOpen;
     private long downBytes, downPeak, upBytes, upPeak;
     private String failureEvent = "none", failurePhase = "unknown", failureCode = "unknown", failureClass = "unknown";
     private int failures;
@@ -24,7 +24,10 @@ final class PCMHealthEvidence {
     PCMHealthEvidence() { this(() -> System.nanoTime() / 1_000_000L); }
     PCMHealthEvidence(java.util.function.LongSupplier clock) { this.clock = clock; }
 
+    synchronized boolean sessionOpen() { return sessionOpen; }
+
     synchronized void reset() {
+        sessionOpen = false;
         handsfree = "off"; event = "waiting"; clearAudio(); clearFailure();
         capabilityQuery = txRoute = rxRoute = txFormat = "unknown";
     }
@@ -46,6 +49,11 @@ final class PCMHealthEvidence {
         while (matcher.find()) fields.put(matcher.group(1), matcher.group(2) != null ? matcher.group(2) : matcher.group(3));
         String next = fields.get("event");
         if (!EVENTS.contains(next == null ? "" : next)) return;
+        // The bridge emits handsfree immediately after a valid hello (also for
+        // early media). An audio error alone does not mean the client disconnected.
+        if (next.equals("handsfree") || next.equals("audio_initializing") || next.equals("client_ready"))
+            sessionOpen = true;
+        if (next.equals("client_closed")) sessionOpen = false;
         if (next.equals("handsfree")) {
             handsfree = choice(fields.get("result"), "off", "active", "sdk", "api", "mode", "context",
                     "permission", "unsupported", "capture", "playback", "tx_route", "ended", "interrupted", "rejected");

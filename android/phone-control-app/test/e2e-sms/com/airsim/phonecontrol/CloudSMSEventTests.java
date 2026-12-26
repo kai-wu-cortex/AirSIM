@@ -28,6 +28,7 @@ public final class CloudSMSEventTests {
         }
         plaintextWithoutKey();
         encryptedHasNoPlaintext();
+        receivingLineFitsEnvelope();
         noPlaintextFallback();
         deliveryIDFollowsKey();
         System.out.println("Cloud SMS event tests passed: " + cases + " cases");
@@ -71,6 +72,26 @@ public final class CloudSMSEventTests {
             CloudSMSEvent.body(withoutAgent, source(), TIMESTAMP, E2ESMSCrypto.keys(KEY));
             throw new AssertionError("an SMS that cannot be sealed must not produce a body");
         } catch (org.json.JSONException expected) { /* stays pending, never plaintext */ }
+        cases++;
+    }
+
+    private static void receivingLineFitsEnvelope() throws Exception {
+        var value = source().put("sim_sub_id", 42).put("sim_number", "+12025550101")
+                .put("sim_carrier", "示例 \"移动\"").put("content", "😀短信".repeat(900));
+        var legacy = CloudSMSEvent.body(identity(), value, TIMESTAMP, null);
+        var sealed = CloudSMSEvent.body(identity(), value, TIMESTAMP, E2ESMSCrypto.keys(KEY));
+        for (var payload : new JSONObject[]{legacy, sealed}) {
+            if (payload.has("sim_sub_id") || payload.has("sim_number") || payload.has("sim_carrier")
+                    || payload.toString().contains("12025550101")) throw new AssertionError("clear recipient metadata");
+        }
+        String aad = "AirSIM-E2E/v1|incoming_sms|iphone-air|android-A|" + value.getString("delivery_id");
+        String text = open(sealed.getJSONObject("e2e"), aad);
+        if (text.getBytes(StandardCharsets.UTF_8).length > E2ESMSCrypto.PLAINTEXT_LIMIT)
+            throw new AssertionError("SMS and receiving line must fit one encrypted payload");
+        var sms = new JSONObject(text);
+        equal(true, sms.getBoolean("truncated"), "keep truncation flag");
+        for (String key : new String[]{"sim_slot", "sim_sub_id", "sim_number", "sim_carrier"})
+            equal(value.get(key), sms.get(key), "sealed " + key);
         cases++;
     }
 

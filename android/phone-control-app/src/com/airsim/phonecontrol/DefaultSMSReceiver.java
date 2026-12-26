@@ -28,7 +28,7 @@ public final class DefaultSMSReceiver extends BroadcastReceiver {
               if (part.getMessageBody() != null) body.append(part.getMessageBody());
             String content = SMSNotificationFallback.unpad(body.toString());
             if (content.isEmpty()) return;
-            int sub = LocalSubscriptions.from(intent);
+            int sub = LocalSubscriptions.incoming(app, intent.getExtras()).subscriptionId();
             long date = parts[0].getTimestampMillis();
             if (date <= 0) date = System.currentTimeMillis();
             if (LocalSMSProvider.incoming(app, sender, content, date, sub))

@@ -44,6 +44,10 @@ public final class ShizukuBridgeUserService extends Binder {
     private boolean bridgeDesired;
     private volatile boolean shuttingDown;
     private android.net.LocalServerSocket bridgeOwnership;
+    // A strong reference keeps the server death notification registered for the
+    // whole lifetime of the PCM owner, even after the AirSIM UI process exits.
+    private IBinder shizukuServer;
+    private Runnable exitProcess = () -> System.exit(0);
     private Context serviceContext;
     private volatile LocalOutputMuteController outputMute;
     private volatile boolean outputFallback;
@@ -88,7 +92,8 @@ public final class ShizukuBridgeUserService extends Binder {
         data.enforceInterface(PrivilegedBridgeProtocol.DESCRIPTOR);
         try {
             String result = switch (code) {
-                case PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE -> ensureBridgeStarted();
+                case PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE ->
+                        data.dataAvail() > 0 ? startWithServer(data.readStrongBinder()) : ensureBridgeStarted();
                 case PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT -> handsfreePermit(data.readInt());
                 case PrivilegedBridgeProtocol.TRANSACTION_STATUS -> status();
                 case PrivilegedBridgeProtocol.TRANSACTION_SET_LOCAL_OUTPUT_MUTED -> {
@@ -269,7 +274,7 @@ public final class ShizukuBridgeUserService extends Binder {
                             .put("body", cursor.getString(2) == null ? "" : cursor.getString(2))
                             .put("date", cursor.getLong(3))
                             .put("date_sent", cursor.getLong(4))
-                            .put("sub_id", cursor.getInt(5)));
+                            .put("sub_id", cursor.isNull(5) ? -1 : cursor.getInt(5)));
                 }
                 return rows.toString();
             });
@@ -298,10 +303,60 @@ public final class ShizukuBridgeUserService extends Binder {
         }
     }
 
+    // RootBridgeMain and pre-update clients send no server Binder. They keep
+    // the original exclusive lock and never attempt to retire another owner.
+    private synchronized String startWithServer(IBinder server) throws IOException, RemoteException {
+        verifyIdentity();
+        if (shuttingDown) throw new IOException("privileged service is stopping");
+        if (server == null || !server.isBinderAlive()) throw new IOException("Shizuku server unavailable");
+        if (shizukuServer != server) {
+            if (shizukuServer != null && shizukuServer.isBinderAlive())
+                throw new IOException("another Shizuku server is still active");
+            server.linkToDeath(() -> {
+                Thread retire = new Thread(() -> retireAfterServerDeath(server), "AirSIM-PCM-owner");
+                retire.setDaemon(true);
+                retire.start();
+            }, 0);
+            shizukuServer = server;
+        }
+        return ensureBridgeStarted();
+    }
+
+    private void retireAfterServerDeath(IBinder dead) {
+        var idle = new PhoneAudioBridgeProcessPolicy.IdleWindow();
+        boolean reported = false;
+        for (;;) {
+            synchronized (this) {
+                if (shuttingDown || shizukuServer != dead || dead.isBinderAlive()) return;
+                boolean carrierIdle = false;
+                try {
+                    carrierIdle = audioOperations.run(() -> shellAudioManager().getMode()) == AudioManager.MODE_NORMAL;
+                } catch (Exception unavailable) {
+                    if (!reported) Log.w(TAG, "Shizuku server lost; call state unavailable, retaining PCM", unavailable);
+                }
+                boolean pcmIdle;
+                synchronized (lock) {
+                    pcmIdle = bridgeProcess == null || !bridgeProcess.isAlive() || !pcmEvidence.sessionOpen();
+                }
+                if (idle.canRelease(carrierIdle, pcmIdle, System.nanoTime() / 1_000_000L)) {
+                    Log.i(TAG, "Shizuku server lost; idle PCM owner shutting down");
+                    destroy(); // Restores audio before releasing this service's ownership socket.
+                    return;
+                }
+                if (!reported) Log.i(TAG, "Shizuku server lost; waiting for idle PCM and carrier");
+                reported = true;
+            }
+            try { Thread.sleep(400); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+        }
+    }
+
     private synchronized String ensureBridgeStarted() throws IOException {
         synchronized (lock) {
             verifyIdentity();
             if (shuttingDown) throw new IOException("privileged service is stopping");
+            if (shizukuServer != null && !shizukuServer.isBinderAlive())
+                throw new IOException("Shizuku server disconnected");
             bridgeDesired = true;
             if (bridgeProcess != null && bridgeProcess.isAlive()) return statusLocked();
             if (sourceApk.isEmpty()) throw new IOException("application source path unavailable");
@@ -313,9 +368,7 @@ public final class ShizukuBridgeUserService extends Binder {
             }
             // A supervisor must own the bridge before it can retire any PCM
             // process. Root and Shizuku must never kill each other's live child.
-            if (bridgeOwnership == null) {
-                bridgeOwnership = new android.net.LocalServerSocket("airsim-pcm-owner-" + packageName);
-            }
+            if (bridgeOwnership == null) bridgeOwnership = acquireBridgeOwnership();
         }
         // Recovery belongs to the exclusive PCM owner. A second supervisor must
         // never restore a journal belonging to the first supervisor's live call.
@@ -356,6 +409,29 @@ public final class ShizukuBridgeUserService extends Binder {
             monitor.start();
             Log.i(TAG, "PCM bridge process started");
             return statusLocked();
+        }
+    }
+
+    private android.net.LocalServerSocket acquireBridgeOwnership() throws IOException {
+        String name = "airsim-pcm-owner-" + packageName;
+        long started = System.nanoTime();
+        for (;;) {
+            if (shizukuServer != null && !shizukuServer.isBinderAlive())
+                throw new IOException("Shizuku server disconnected");
+            try { return new android.net.LocalServerSocket(name); }
+            catch (IOException busy) {
+                // A socket or a shared shell UID cannot identify an abandoned owner.
+                // Give the previous service time to release itself, never kill its PID.
+                if (shizukuServer == null || System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(2)) {
+                    Log.w(TAG, "PCM ownership unavailable; existing owner left untouched", busy);
+                    throw busy;
+                }
+                try { Thread.sleep(50); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted waiting for PCM ownership", interrupted);
+                }
+            }
         }
     }
 
@@ -760,7 +836,7 @@ public final class ShizukuBridgeUserService extends Binder {
         LocalAudioIsolationController isolation = localIsolation;
         LocalOutputMuteController volume = outputMute;
         return "uid=" + Process.myUid()
-                + " service_revision=16"
+                + " service_revision=17"
                 + " pcm=" + (bridgeProcess != null && bridgeProcess.isAlive() ? "running" : "stopped")
                 + " local_output=" + (isolation != null && isolation.verified() ? (isolation.controlsMic() ? "isolated" : "output_zero")
                     : volume != null && volume.isVerifiedMinimum() ? "minimum"
@@ -777,8 +853,8 @@ public final class ShizukuBridgeUserService extends Binder {
 
     public void destroy() {
         shutdown();
-        if (shutdownComplete.getCount() == 0) System.exit(0);
-        else new Thread(() -> { awaitShutdown(); System.exit(0); }, "AirSIM-audio-exit").start();
+        if (shutdownComplete.getCount() == 0) exitProcess.run();
+        else new Thread(() -> { awaitShutdown(); exitProcess.run(); }, "AirSIM-audio-exit").start();
     }
 
     synchronized void shutdown() {

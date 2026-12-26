@@ -43,4 +43,19 @@ final class PhoneAudioBridgeProcessPolicy {
         }
         return false;
     }
+
+    // During call setup or teardown, carrier mode and the PCM session can change
+    // in either order. Require a quiet interval before releasing our own service.
+    static final class IdleWindow {
+        private Long idleSinceMillis;
+
+        boolean canRelease(boolean carrierIdle, boolean pcmIdle, long nowMillis) {
+            if (!carrierIdle || !pcmIdle) {
+                idleSinceMillis = null;
+                return false;
+            }
+            if (idleSinceMillis == null) idleSinceMillis = nowMillis;
+            return nowMillis - idleSinceMillis >= 400;
+        }
+    }
 }

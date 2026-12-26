@@ -109,6 +109,10 @@ if not code.isdecimal() or int(code) <= 0 or code != bridge.get(android + "versi
     raise SystemExit("FAIL: Standalone and bridge APK version codes must be positive and match")
 if standalone.get(android + "versionName") != bridge.get(android + "versionName"):
     raise SystemExit("FAIL: Standalone and bridge APK version names must match")
+for manifest in (standalone, bridge):
+    if not any(p.get(android + "name") == "android.permission.CHANGE_WIFI_MULTICAST_STATE"
+               for p in manifest.findall("uses-permission")):
+        raise SystemExit("FAIL: Wi-Fi and hotspot discovery require multicast permission")
 VERSION_CHECK
 assert_contains "$MANIFEST" 'android:versionName="0.9.12"' \
   'standalone version name does not match the current Android candidate'
@@ -128,6 +132,7 @@ assert_not_contains "$MANIFEST" 'AgentWatchdogService' \
   'standalone APK must not declare the AVF watchdog'
 
 "$ROOT/../android/phone-control-app/test.sh"
+sh "$ROOT/../android/phone-control-app/test-sms-ingress.sh"
 "$ROOT/../android/phone-audio-bridge/build.sh"
 
 "$ROOT/build.sh" >/dev/null
@@ -144,6 +149,21 @@ sh "$ROOT/../android/phone-control-app/test-gateway-lifecycle.sh"
 sh "$ROOT/../android/phone-control-app/test-owned-dial.sh"
 sh "$ROOT/../android/phone-control-app/test-pure-local-integration.sh"
 APK="$ROOT/build/android/AirSIM-Android-Standalone-debug.apk"
+python3 - "$APK" "$ROOT/../android/phone-control-app" <<'DISCOVERY_APK'
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+with ZipFile(sys.argv[1]) as apk:
+    for name in ("JmDNS-LICENSE.txt", "SLF4J-LICENSE.txt"):
+        asset = "assets/third-party-mdns/" + name
+        if apk.read(asset) != (Path(sys.argv[2]) / asset).read_bytes():
+            raise SystemExit("FAIL: discovery license missing or stale in APK: " + name)
+    dex = [apk.read(path) for path in apk.namelist() if path.startswith("classes") and path.endswith(".dex")]
+    for name in (b"Ljavax/jmdns/impl/JmDNSImpl;", b"Lorg/slf4j/LoggerFactory;"):
+        if not any(name in image for image in dex):
+            raise SystemExit("FAIL: discovery runtime missing from APK: " + name.decode())
+print("Discovery APK dependency and license checks passed")
+DISCOVERY_APK
 APKANALYZER=${APKANALYZER:-$(command -v apkanalyzer || true)}
 if [ -z "$APKANALYZER" ]; then
   echo "FAIL: apkanalyzer is required to verify the built role manifest" >&2

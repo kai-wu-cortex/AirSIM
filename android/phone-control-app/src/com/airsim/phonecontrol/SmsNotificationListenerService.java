@@ -68,29 +68,29 @@ public final class SmsNotificationListenerService extends NotificationListenerSe
         String address = SMSNotificationFallback.notificationSender(sender, identity.address());
         if (address.isEmpty()) return;
         String notificationKey = sbn.getKey();
-        String simSlot = LocalSubscriptions.incomingSMSSlot(extras);
         // A title-only notification can be a carrier name, and often has no
         // SIM. Give the PDU and authorised provider the first opportunity to
         // supply the canonical event before any cloud alert leaves the phone.
         FALLBACK.schedule(() -> {
             if (!isEnabled(application)) return;
-            if (simSlot.isEmpty() || SMSNotificationFallback.phoneNumber(address).isEmpty()) {
+            LocalSubscriptions.Incoming sim = LocalSubscriptions.incoming(application, extras);
+            if (sim.slot().isEmpty() || SMSNotificationFallback.phoneNumber(address).isEmpty()) {
                 SMSInboxScanner.scanAfterNotification(application);
             }
-            forward(application, address, body, timestamp, postedAt, notificationKey, simSlot);
+            forward(application, address, body, timestamp, postedAt, notificationKey, sim);
         }, NATIVE_GRACE_MS, TimeUnit.MILLISECONDS);
     }
 
     private static void forward(Context context, String address, String body, long timestamp,
-                                long postedAt, String key, String simSlot) {
+                                long postedAt, String key, LocalSubscriptions.Incoming sim) {
         try {
             if (!isEnabled(context)) return;
             // Message timestamp + notification identity survives reposts. Do not suppress
             // every identical body for five minutes: it can be a second real SMS/SIM.
             String deliveryID = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(context),
-                    "notification:" + key + "\0" + address + "\0" + simSlot, body, timestamp);
-            JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
-                    deliveryID, address, body, Instant.ofEpochMilli(timestamp).toString(), simSlot))
+                    "notification:" + key + "\0" + address + "\0" + sim.slot(), body, timestamp);
+            JSONObject event = sim.event(UUID.randomUUID().toString(),
+                    deliveryID, address, body, Instant.ofEpochMilli(timestamp).toString())
                     .put("sms_source", "notification").put("sms_received_at", postedAt);
             StandaloneAgentGateway.get(context).sendSMSEvent(event.toString());
             BridgeLog.info("sms_notification_received");
