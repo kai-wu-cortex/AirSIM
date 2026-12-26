@@ -21,11 +21,15 @@ struct SMSNavigationFixture {
     }
 
     static func fromLaunchEnvironment() -> Self? {
-        guard ProcessInfo.processInfo.environment["AIRSIM_UI_FIXTURE"] == "sms-navigation" else { return nil }
+        // A plain xcodebuild test launches the unit-test host without UI launch
+        // variables. Keep its real polling, Watch and discovery tasks dormant
+        // while each test drives its own model (including real Bonjour tests).
+        let isUnitTestHost = NSClassFromString("XCTestCase") != nil
+        guard isUnitTestHost || ProcessInfo.processInfo.environment["AIRSIM_UI_FIXTURE"] == "sms-navigation" else { return nil }
         var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         // The unit-test host also uses this inert root view. Its routing tests
         // must be able to write preferences; reserve UI overrides for UI runners.
-        if NSClassFromString("XCTestCase") == nil {
+        if !isUnitTestHost {
             arguments[ConnectionModePreference.key] = AirSIMConnectionMode.bluetooth.rawValue
             arguments[CloudSignalingPreference.key] = false
         }
@@ -50,6 +54,18 @@ struct SMSNavigationFixture {
         if ProcessInfo.processInfo.environment["AIRSIM_STORE_SCREENSHOTS"] != "1" {
             history.saveMessages([SMSMessage(sender: "sms-navigation-fixture", content: content,
                 code: nil, timestamp: Date(timeIntervalSince1970: 1_790_000_000), deliveryID: "navigation-fixture")])
+        }
+        if ProcessInfo.processInfo.environment["AIRSIM_UI_DUAL_SMS"] == "1" {
+            PairedAndroidDeviceStore.remember(.init(id: "sms-sim-fixture", deviceName: "Redmi",
+                agentKind: "standalone", customName: "工作手机"), defaults: defaults)
+            let samples = (1...2).map { (index: Int) in
+                SMSMessage(sender: "10086", content: "line-\(index)-only", code: nil,
+                           timestamp: Date(timeIntervalSince1970: 1_790_000_000),
+                           deliveryID: "line-\(index)", sourceAgentID: "sms-sim-fixture",
+                           simSlot: "SIM \(index)", simSubID: index, simNumber: "202555010\(index)",
+                           simCarrier: "示例运营商")
+            }
+            history.saveMessages(samples)
         }
         if ProcessInfo.processInfo.environment["AIRSIM_UI_MESSAGES_DESIGN"] == "1" {
             let samples = [
@@ -97,7 +113,7 @@ struct SMSNavigationFixture {
         let contactCache = ContactCacheStore(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-UI-contacts-\(UUID().uuidString).json"))
         let model = AppModel(contactStore: ContactStore(fetcher: NavigationContactFetcher(), cache: contactCache),
-                             historyStore: history)
+                             historyStore: history, pairedDeviceDefaults: defaults)
         model.messages = history.loadMessages()
         if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_NOTIFICATION"] == "1" {
             IncomingSMSPresentationRequest.markPending(sender: "sms-navigation-fixture")

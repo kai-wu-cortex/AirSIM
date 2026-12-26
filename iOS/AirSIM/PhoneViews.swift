@@ -319,6 +319,7 @@ struct DialPadView: View {
                             if agentSection == .current, let currentAgent {
                                 DialPadCurrentAgentCard(
                                     agent: currentAgent,
+                                    brand: model.deviceBrand(for: currentAgent),
                                     agentCount: pairedAgents.count,
                                     cloudModeEnabled: CloudModePreference.isEnabled(),
                                     simSlots: model.simSlots(for: currentAgent.id),
@@ -574,6 +575,7 @@ private struct PairedAgentListPresentation: Identifiable {
 
 private struct DialPadCurrentAgentCard: View {
     let agent: AndroidAgentPresentation
+    let brand: DeviceBrand
     let agentCount: Int
     let cloudModeEnabled: Bool
     let simSlots: [AndroidSIMSlot]
@@ -588,11 +590,7 @@ private struct DialPadCurrentAgentCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "smartphone")
-                    .font(.headline)
-                    .foregroundStyle(.green)
-                    .frame(width: 34, height: 34)
-                    .background(Color.green.opacity(0.12), in: Circle())
+                DeviceBrandMark(brand: brand, size: 34)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -706,6 +704,7 @@ private struct AgentTransportPill: View {
 }
 
 private struct PairedAndroidAgentsView: View {
+    @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     let agents: [AndroidAgentPresentation]
     let cloudModeEnabled: Bool
@@ -718,7 +717,8 @@ private struct PairedAndroidAgentsView: View {
                     selectAgent(agent.id)
                 } label: {
                     VStack(alignment: .leading, spacing: 9) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(spacing: 10) {
+                        DeviceBrandMark(brand: model.deviceBrand(for: agent), size: DeviceBrandMark.listSize)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(agent.deviceName)
                                 .font(.headline)
@@ -727,9 +727,9 @@ private struct PairedAndroidAgentsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                            Image(systemName: agent.isCurrent ? "checkmark.circle.fill" : "circle")
-                                .font(.title3)
-                                .foregroundStyle(agent.isCurrent ? .green : .secondary)
+                        Image(systemName: agent.isCurrent ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(agent.isCurrent ? .green : .secondary)
                     }
                     HStack(spacing: 8) {
                         AgentTransportPill(title: "VoWLAN", online: agent.vowlanOnline, enabled: true)
@@ -831,12 +831,276 @@ enum DialToneTiming {
 
 // MARK: - 最近通话
 
+// Give each action a single circular surface, even next to other toolbar items.
+@ToolbarContentBuilder
+private func phoneRoundAction<Content: View>(
+    _ placement: ToolbarItemPlacement, @ViewBuilder content: () -> Content
+) -> some ToolbarContent {
+    if #available(iOS 26.0, *) {
+        ToolbarItem(placement: placement) { content().buttonStyle(.plain) }
+            .sharedBackgroundVisibility(.hidden)
+    } else {
+        ToolbarItem(placement: placement) { content().buttonStyle(.plain) }
+    }
+}
+
+private struct PhoneRoundActionSurface: ViewModifier {
+    static let diameter: CGFloat = 44
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let icon = content
+            .font(.system(size: 16, weight: .medium))
+            .imageScale(.medium)
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(.white)
+            .frame(width: Self.diameter, height: Self.diameter)
+            .contentShape(Circle())
+        let ink = Color(red: 0.16, green: 0.21, blue: 0.29)
+        if #available(iOS 26.0, *), !reduceTransparency, contrast == .standard {
+            let glass: Glass = scheme == .dark ? .regular : .regular.tint(ink.opacity(0.76))
+            icon.glassEffect(glass.interactive(), in: Circle())
+        } else {
+            icon.background(contrast == .increased ? Color.black : ink, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(scheme == .dark ? 0.35 : 0), lineWidth: 1))
+        }
+    }
+}
+
+/// Scope a handoff to the destination toolbar. A quick reversal must not allow
+/// an older animation to settle the newly selected tab.
+struct InboxToolbarMotion {
+    let id = UUID()
+    let destination: PhoneTab
+    private(set) var showingSource = true
+
+    init?(from: PhoneTab, to: PhoneTab) {
+        guard (from == .recents && to == .messages) || (from == .messages && to == .recents) else { return nil }
+        destination = to
+    }
+
+    func usesSource(on tab: PhoneTab) -> Bool {
+        destination == tab && showingSource
+    }
+
+    mutating func advance(id: UUID) {
+        guard self.id == id else { return }
+        showingSource = false
+    }
+}
+
+/// Each tab owns its navigation stack. Recreate only the previous symbols in the
+/// incoming toolbar so the list, search field and navigation title stay put.
+private struct InboxLeadingSymbol: View {
+    let showsRecording: Bool
+    let arriving: Bool
+
+    var body: some View {
+        let symbol = Image(systemName: showsRecording != arriving ? "waveform" : "ellipsis")
+        if #available(iOS 26, *) {
+            symbol.contentTransition(.symbolEffect(.replace))
+                .animation(arriving ? nil : .smooth(duration: 0.22), value: arriving)
+        } else {
+            symbol
+        }
+    }
+}
+
+private struct InboxTrailingActions: View {
+    @Binding var motion: InboxToolbarMotion?
+    let hasUnread: Bool
+    var onMarkSeen: (() -> Void)? = nil
+    var selectionDisabled = false
+    let primaryAction: () -> Void
+
+    @Namespace private var glass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var isRecents: Bool { onMarkSeen != nil }
+    private var tab: PhoneTab { isRecents ? .recents : .messages }
+    private var arriving: Bool { motion?.usesSource(on: tab) == true }
+    private var mailSymbol: String { hasUnread ? "envelope.badge" : "envelope.open" }
+    private static let gap: CGFloat = 12
+
+    var body: some View {
+        if #available(iOS 26, *), !reduceMotion, !reduceTransparency, contrast == .standard {
+            let expanded = isRecents != arriving
+            let diameter = PhoneRoundActionSurface.diameter
+            // Keep both surfaces alive while their centers converge. The gap
+            // at rest is larger than the fusion distance, so they fully separate.
+            GlassEffectContainer(spacing: Self.gap - 2) {
+                ZStack(alignment: .trailing) {
+                    if isRecents || motion?.destination == tab {
+                        mail(expanded: expanded)
+                            .glassEffectID("mail", in: glass)
+                            .glassEffectTransition(.matchedGeometry)
+                            .padding(.trailing, expanded ? diameter + Self.gap : 0)
+                            .allowsHitTesting(isRecents && motion?.destination != tab)
+                            .accessibilityHidden(!isRecents || motion?.destination == tab)
+                    }
+                    primary(expanded: expanded)
+                        .glassEffectID("primary", in: glass)
+                        .glassEffectTransition(.matchedGeometry)
+                }
+                .frame(width: diameter * 2 + Self.gap, height: diameter, alignment: .trailing)
+            }
+            .background {
+                // Only request a frame while the destination is displaying
+                // the source layout. Tab construction can take multiple frames.
+                if let request = motion, request.usesSource(on: tab) {
+                    TimelineView(.animation) { tick in
+                        Color.clear.onChange(of: tick.date) {
+                            guard motion?.id == request.id, arriving else { return }
+                            withAnimation(.spring(duration: 0.36, bounce: 0.18), completionCriteria: .removed) {
+                                motion?.advance(id: request.id)
+                            } completion: {
+                                if motion?.id == request.id { motion = nil }
+                            }
+                        }
+                    }
+                    .id(request.id)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+        } else {
+            HStack(spacing: Self.gap) {
+                if isRecents { mail(expanded: true) }
+                primary(expanded: isRecents)
+            }
+            .onAppear { if motion?.destination == tab { motion = nil } }
+        }
+    }
+
+    @ViewBuilder private func mail(expanded: Bool) -> some View {
+        let symbol = Image(systemName: mailSymbol)
+            .opacity(expanded ? 1 : 0)
+            .modifier(PhoneRoundActionSurface())
+        if let onMarkSeen {
+            Button(action: onMarkSeen) {
+                symbol
+            }
+            .accessibilityLabel(L10n.t(hasUnread ? "将全部未接来电标为已读" : "没有未读的未接来电"))
+            .accessibilityIdentifier("recents.markAllSeen")
+        } else {
+            // A disappearing envelope on Messages must never carry a call action.
+            symbol
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func primary(expanded: Bool) -> some View {
+        Button(action: primaryAction) {
+            let icon = Image(systemName: expanded ? "checkmark" : "square.and.pencil")
+            if #available(iOS 26, *), !reduceMotion {
+                icon.contentTransition(.symbolEffect(.replace)).modifier(PhoneRoundActionSurface())
+            } else {
+                icon.modifier(PhoneRoundActionSurface())
+            }
+        }
+        .allowsHitTesting(!arriving)
+        .disabled(selectionDisabled)
+        .accessibilityLabel(L10n.t(isRecents ? "选择通话记录" : "新信息"))
+        .accessibilityIdentifier(isRecents ? "recents.select" : "sms-compose")
+    }
+}
+
+/// A filter may remove a selection before the selection binding catches up.
+/// Never turn that stale selection into a request to mark everything read.
+struct InboxSelectionTargets {
+    let marksAll: Bool
+    let readIDs: Set<String>
+    let deleteIDs: Set<String>
+
+    // nil means nothing was chosen. An empty set can mean the selected
+    // conversation disappeared when the phone refreshed its messages.
+    init(visible: Set<String>, selected: Set<String>?, unread: Set<String>) {
+        marksAll = selected == nil
+        deleteIDs = selected?.intersection(visible) ?? []
+        readIDs = (marksAll ? visible : deleteIDs).intersection(unread)
+    }
+}
+
+/// Let the system group, size and position the two bottom controls, including
+/// its scroll edge treatment and the home indicator / keyboard safe areas.
+private struct InboxSelectionToolbar: ToolbarContent {
+    let targets: InboxSelectionTargets
+    let readIdentifier: String
+    let deleteIdentifier: String
+    let markRead: (Set<String>) -> Void
+    let delete: (Set<String>) -> Void
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .bottomBar) {
+            Button(L10n.t(targets.marksAll ? "全部已读" : "已读")) {
+                markRead(targets.readIDs)
+            }
+            .accessibilityLabel(L10n.t(targets.marksAll ? "全部标为已读" : "标为已读"))
+            .tint(Color.primary)
+            .accessibilityIdentifier(readIdentifier)
+            .disabled(targets.readIDs.isEmpty)
+        }
+        if #available(iOS 26, *) {
+            ToolbarSpacer(.flexible, placement: .bottomBar)
+        } else {
+            ToolbarItem(placement: .bottomBar) { Spacer() }
+        }
+        ToolbarItem(placement: .bottomBar) {
+            Button(role: .destructive) {
+                delete(targets.deleteIDs)
+            } label: {
+                Label(L10n.t("删除"), systemImage: "trash")
+            }
+            .labelStyle(.iconOnly)
+            .tint(Color.primary)
+            .accessibilityIdentifier(deleteIdentifier)
+            .disabled(targets.deleteIDs.isEmpty)
+        }
+    }
+}
+
+private struct CallReadNotice: Identifiable {
+    let id = UUID()
+    let count: Int?
+    var text: String {
+        guard let count else { return L10n.t("未能保存已读状态，请重试") }
+        return count == 0 ? L10n.t("没有未读的未接来电")
+            : String(format: L10n.t("已将 %d 通未接来电标为已读"), count)
+    }
+}
+
+// Snapshot individual calls. A later call from a selected number must never
+// become part of the selection without another tap.
+struct RecentCallSelection {
+    private(set) var ids: Set<String> = []
+
+    mutating func toggle(_ records: Set<String>) {
+        if records.isSubset(of: ids) { ids.subtract(records) }
+        else { ids.formUnion(records) }
+    }
+
+    mutating func retainVisible(_ visible: Set<String>) {
+        ids.formIntersection(visible)
+    }
+}
+
 struct RecentsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var contacts: ContactStore
     @EnvironmentObject private var settings: AppSettings
     let onCall: (CallRecord) -> Void
     let onMessage: (String) -> Void
+    @Binding var showingDetail: Bool
+    @Binding var toolbarMotion: InboxToolbarMotion?
+    private var toolbarArriving: Bool { toolbarMotion?.usesSource(on: .recents) == true }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var readNotice: CallReadNotice?
+    @State private var selection: RecentCallSelection?
     @State private var pendingDeletion: Set<String> = []
     @State private var confirmingDeletion = false
     @State private var searchText = ""
@@ -847,9 +1111,11 @@ struct RecentsView: View {
         }
     }
     var body: some View {
+        let visibleGroups = groups
+        let visibleIDs = selection == nil ? Set<String>() : Set(visibleGroups.flatMap { $0.records.map(\.id) })
         NavigationStack {
             List {
-                Picker("通话记录筛选", selection: $missedOnly) {
+                Picker(L10n.t("通话记录筛选"), selection: $missedOnly) {
                     Text(L10n.t("全部")).tag(false)
                     Text(L10n.t("未接来电")).tag(true)
                 }
@@ -860,106 +1126,223 @@ struct RecentsView: View {
                                      bottom: 12, trailing: PhoneListMetrics.horizontalInset))
                 .accessibilityIdentifier("recents.filter")
 
-                if groups.isEmpty {
-                    EmptyStateView(title: searchText.isEmpty ? (missedOnly ? "暂无未接来电" : L10n.t("暂无通话记录")) : "未找到匹配号码",
+                if visibleGroups.isEmpty {
+                    EmptyStateView(title: searchText.isEmpty ? L10n.t(missedOnly ? "暂无未接来电" : "暂无通话记录") : L10n.t("未找到匹配号码"),
                                    systemImage: searchText.isEmpty ? (missedOnly ? "phone.badge.checkmark" : "phone.arrow.up.right") : "magnifyingglass")
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
-                ForEach(groups) { group in
-                    let lines = model.recentCallSIMPresentation(for: group.latest).listLines(
-                        hideUnknownSIM: settings.hideUnknownSIMInRecents,
-                        region: PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil))
-                    NavigationLink {
-                        detail(group.id)
-                    } label: {
-                        HStack(spacing: PhoneListMetrics.avatarSpacing) {
-                            InitialAvatar(name: contacts.displayName(for: group.latest.number),
-                                photoData: group.latest.number.flatMap { contacts.contact(for: $0)?.photoData },
-                                fallbackContent: RecentAvatarPolicy.content(contactName: group.latest.number.flatMap { contacts.contact(for: $0)?.name }),
-                                size: PhoneListMetrics.avatarSize)
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(contacts.displayName(for: group.latest.number))
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(group.latest.missed ? Color.red : Color.primary)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(group.latest.startedAt, format: .dateTime.month(.abbreviated).day())
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
-                                        .accessibilityLabel(Text(group.latest.startedAt, style: .date))
-                                }
-                                if let sim = lines.sim {
-                                    Text(sim).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                                }
-                                if let origin = lines.origin {
-                                    Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                HStack(spacing: 6) {
-                                    Text([L10n.t(group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出"),
-                                          String(format: L10n.t("%d 次通话"), group.records.count)].joined(separator: " · "))
-                                        .foregroundStyle(.secondary)
-                                    if group.records.contains(where: { model.unseenMissedCallIDs.contains($0.id) }) {
-                                        Text("未查看").foregroundStyle(.red)
-                                    }
-                                }
-                                .font(.caption2)
-                                .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(minHeight: PhoneListMetrics.rowHeight)
-
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(.init(top: 0, leading: PhoneListMetrics.horizontalInset,
-                                         bottom: 0, trailing: PhoneListMetrics.horizontalInset))
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in PhoneListMetrics.separatorLeading }
-                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                        if group.records.contains(where: { model.unseenMissedCallIDs.contains($0.id) }) {
-                            Button { model.markMissedCallsSeen(group.records) } label: { Label("标为已读", systemImage: "checkmark") }
-                        }
-                    }
-                    .swipeActions(allowsFullSwipe: false) {
-                        Button(role: .destructive) { pendingDeletion = RecentCallGroup.grouped(model.callHistory).first { $0.id == group.id }?.recordIDs ?? group.recordIDs; confirmingDeletion = true } label: { Label("删除全部记录", systemImage: "trash") }
-                    }
+                ForEach(visibleGroups) { group in
+                    let highlighted = selection.map { !$0.ids.isDisjoint(with: group.recordIDs) } ?? false
+                    recentRow(group)
+                        .listRowBackground(highlighted ? Color(uiColor: .tertiarySystemFill) : Color.clear)
+                        .listRowInsets(.init(top: 0, leading: PhoneListMetrics.horizontalInset,
+                                             bottom: 0, trailing: PhoneListMetrics.horizontalInset))
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in PhoneListMetrics.separatorLeading }
                 }
             }
             .listStyle(.plain)
+            .phoneListScrollEdges()
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, PhoneListMetrics.rowHeight)
             .background(PhoneBackdrop())
             .navigationTitle(L10n.t("最近通话"))
+            .navigationBarTitleDisplayMode(selection == nil ? .automatic : .inline)
+            .toolbar(selection == nil ? .automatic : .hidden, for: .tabBar)
+            .toolbar(selection == nil ? .automatic : .visible, for: .bottomBar)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.t("搜索号码"))
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    NavigationLink {
-                        CallRecordingLibraryView()
-                    } label: {
-                        Label(L10n.t("通话录音"), systemImage: "waveform")
-                    }
-                    .accessibilityIdentifier("recents.recordings")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { model.markMissedCallsSeen() } label: {
-                        Image(systemName: "checkmark.circle")
-                    }
-                        .accessibilityLabel("将全部未接来电标为已读")
-                        .accessibilityIdentifier("recents.markAllSeen")
-                        .disabled(model.unseenMissedCallIDs.isEmpty)
-                }
-            }
-            .confirmationDialog("删除该号码的全部本机通话记录？", isPresented: $confirmingDeletion, titleVisibility: .visible) {
-                Button("删除 \(pendingDeletion.count) 条记录", role: .destructive) {
+            .toolbar { recentsToolbar(visibleIDs: visibleIDs, isEmpty: visibleGroups.isEmpty) }
+            .overlay(alignment: .bottom) { readFeedback }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection != nil)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: readNotice?.id)
+            .onChange(of: visibleIDs) { selection?.retainVisible($0) }
+            .onChange(of: missedOnly) { _ in resetSelection() }
+            .onChange(of: searchText) { _ in resetSelection() }
+            .onAppear { showingDetail = false }
+            .onDisappear { selection = nil; readNotice = nil }
+            .confirmationDialog(L10n.t(selection == nil ? "删除该号码的全部本机通话记录？" : "删除所选本机通话记录？"),
+                                isPresented: $confirmingDeletion, titleVisibility: .visible) {
+                Button(String(format: L10n.t("删除 %d 条记录"), pendingDeletion.count), role: .destructive) {
                     model.deleteCallHistory(ids: pendingDeletion)
                     pendingDeletion = []
+                    selection = nil
                 }
-            } message: { Text("仅删除此 iPhone 的通话记录，已保存的录音和安卓系统记录会保留。") }
+                Button(L10n.t("取消"), role: .cancel) { pendingDeletion = [] }
+            } message: {
+                Text(L10n.t("仅删除此 iPhone 的通话记录，已保存的录音和安卓系统记录会保留。"))
+            }
         }
     }
+
+    private func markSeen(_ records: [CallRecord]? = nil) {
+        let notice = CallReadNotice(count: model.markMissedCallsSeen(records))
+        if notice.count != nil { selection = nil }
+        readNotice = notice
+        UIAccessibility.post(notification: .announcement, argument: notice.text)
+    }
+
+    @ViewBuilder private var readFeedback: some View {
+        if let notice = readNotice {
+            Label(notice.text, systemImage: notice.count == nil ? "exclamationmark.circle" : "checkmark.circle.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .padding(.horizontal, 12).padding(.bottom, 10)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(notice.text)
+                .accessibilityIdentifier("recents.readFeedback")
+                .allowsHitTesting(false)
+                .task(id: notice.id) {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled, readNotice?.id == notice.id else { return }
+                    readNotice = nil
+                }
+        }
+    }
+
+    private func resetSelection() {
+        if selection != nil { selection = RecentCallSelection() }
+    }
+
+    @ToolbarContentBuilder
+    private func recentsToolbar(visibleIDs: Set<String>, isEmpty: Bool) -> some ToolbarContent {
+        if let current = selection {
+            let targets = InboxSelectionTargets(visible: visibleIDs, selected: current.ids.isEmpty ? nil : current.ids,
+                                                unread: model.unseenMissedCallIDs)
+            ToolbarItem(placement: .topBarLeading) {
+                let all = !isEmpty && visibleIDs.isSubset(of: current.ids)
+                Button(L10n.t(all ? "取消全选" : "全选")) { selection?.toggle(visibleIDs) }
+                    .disabled(isEmpty)
+                    .accessibilityIdentifier("recents.selectAll")
+            }
+            ToolbarItem(placement: .principal) {
+                Text(String(format: L10n.t("已选 %d 条"), targets.deleteIDs.count))
+                    .font(.headline).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("recents.selectionCount")
+            }
+            phoneRoundAction(.topBarTrailing) {
+                Button { selection = nil } label: {
+                    Image(systemName: "xmark").modifier(PhoneRoundActionSurface())
+                }
+                .accessibilityLabel(L10n.t("取消选择"))
+                .accessibilityIdentifier("recents.cancelSelection")
+            }
+            InboxSelectionToolbar(targets: targets, readIdentifier: "recents.markSelectionSeen",
+                                  deleteIdentifier: "recents.deleteSelection") { ids in
+                markSeen(model.callHistory.filter { ids.contains($0.id) })
+            } delete: { ids in
+                pendingDeletion = ids
+                confirmingDeletion = true
+            }
+        } else {
+            phoneRoundAction(.topBarLeading) {
+                NavigationLink {
+                    CallRecordingLibraryView().onAppear { showingDetail = true }
+                } label: {
+                    InboxLeadingSymbol(showsRecording: true, arriving: toolbarArriving)
+                        .modifier(PhoneRoundActionSurface())
+                }
+                .accessibilityLabel(L10n.t("通话录音"))
+                .accessibilityIdentifier("recents.recordings")
+                .allowsHitTesting(!toolbarArriving)
+            }
+            phoneRoundAction(.topBarTrailing) {
+                InboxTrailingActions(motion: $toolbarMotion, hasUnread: !model.unseenMissedCallIDs.isEmpty,
+                                     onMarkSeen: { markSeen() }, selectionDisabled: isEmpty) {
+                    readNotice = nil
+                    selection = RecentCallSelection()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func recentRow(_ group: RecentCallGroup) -> some View {
+        if let current = selection {
+            let ids = group.recordIDs
+            let selected = ids.isSubset(of: current.ids)
+            let partial = !selected && !ids.isDisjoint(with: current.ids)
+            Button { selection?.toggle(ids) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : partial ? "minus.circle.fill" : "circle")
+                        .font(.system(size: 20))
+                        .foregroundStyle(selected || partial ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
+                    recentLabel(group)
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("recents.selectionRow")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityValue(partial ? L10n.t("部分已选") : "")
+        } else {
+            NavigationLink { detail(group.id).onAppear { showingDetail = true } } label: { recentLabel(group) }
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    if !group.recordIDs.isDisjoint(with: model.unseenMissedCallIDs) {
+                        Button { markSeen(group.records) } label: {
+                            Label(L10n.t("标为已读"), systemImage: "checkmark")
+                        }
+                    }
+                }
+                .swipeActions(allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        pendingDeletion = RecentCallGroup.grouped(model.callHistory).first { $0.id == group.id }?.recordIDs ?? group.recordIDs
+                        confirmingDeletion = true
+                    } label: { Label(L10n.t("删除全部记录"), systemImage: "trash") }
+                }
+        }
+    }
+
+    private func recentLabel(_ group: RecentCallGroup) -> some View {
+        let hasUnread = group.records.contains { model.unseenMissedCallIDs.contains($0.id) }
+        let lines = model.recentCallSIMPresentation(for: group.latest).listLines(
+            hideUnknownSIM: settings.hideUnknownSIMInRecents,
+            region: PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil))
+        return HStack(spacing: PhoneListMetrics.avatarSpacing) {
+            InitialAvatar(name: contacts.displayName(for: group.latest.number),
+                photoData: group.latest.number.flatMap { contacts.contact(for: $0)?.photoData },
+                fallbackContent: RecentAvatarPolicy.content(contactName: group.latest.number.flatMap { contacts.contact(for: $0)?.name }),
+                size: PhoneListMetrics.avatarSize)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(contacts.displayName(for: group.latest.number))
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(hasUnread ? Color.red : Color.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(group.latest.startedAt, format: .dateTime.month(.abbreviated).day())
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
+                        .accessibilityLabel(Text(group.latest.startedAt, style: .date))
+                }
+                if let sim = lines.sim {
+                    Text(sim).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if let origin = lines.origin {
+                    Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    Text([L10n.t(group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出"),
+                          String(format: L10n.t("%d 次通话"), group.records.count)].joined(separator: " · "))
+                        .foregroundStyle(.secondary)
+                    if hasUnread {
+                        Text(L10n.t("未查看")).foregroundStyle(.red)
+                    }
+                }
+                .font(.caption2)
+                .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: PhoneListMetrics.rowHeight)
+    }
+
     private func quickAction(_ title: String, _ symbol: String) -> some View {
         VStack(spacing: 7) {
             Image(systemName: symbol).font(.title3)
@@ -1029,7 +1412,7 @@ struct SMSConversationListState {
     var showingComposer = false
     var showingClearConfirmation = false
     var editMode: EditMode = .inactive
-    var selectedConversations: Set<String> = []
+    var selectedConversations: Set<SMSConversationKey> = []
     var pendingDeletion: Set<String> = []
     var showingDeleteConfirmation = false
 
@@ -1045,19 +1428,34 @@ struct SMSConversationListState {
 struct SMSConversationListToolbar: ToolbarContent {
     @EnvironmentObject private var model: AppModel
     @Binding var state: SMSConversationListState
+    @Binding var toolbarMotion: InboxToolbarMotion?
+    private var toolbarArriving: Bool { toolbarMotion?.usesSource(on: .messages) == true }
 
     var body: some ToolbarContent {
-        ToolbarItem(id: "sms-navigation-leading", placement: .topBarLeading) {
-            SMSCompactActionsMenu(menu: actionsMenu)
-                .frame(width: 44, height: 44)
-
-        }
-        phoneMorphingToolbarItem(placement: .topBarTrailing, id: "top-action-trailing-primary") {
-            Button { state.showingComposer = true } label: {
-                Image(systemName: "square.and.pencil")
+        phoneRoundAction(.topBarLeading) {
+            ZStack {
+                InboxLeadingSymbol(showsRecording: false, arriving: toolbarArriving)
+                    .accessibilityHidden(true)
+                SMSCompactActionsMenu(menu: actionsMenu)
             }
-            .accessibilityLabel(L10n.t("新信息"))
-            .accessibilityIdentifier("sms-compose")
+            .modifier(PhoneRoundActionSurface())
+            .allowsHitTesting(!toolbarArriving)
+        }
+        phoneRoundAction(.topBarTrailing) {
+            if state.editMode.isEditing {
+                Button {
+                    state.selectedConversations = []
+                    state.editMode = .inactive
+                } label: {
+                    Image(systemName: "xmark").modifier(PhoneRoundActionSurface())
+                }
+                .accessibilityLabel(L10n.t("取消选择"))
+                .accessibilityIdentifier("sms.cancelSelection")
+            } else {
+                InboxTrailingActions(motion: $toolbarMotion, hasUnread: !model.unseenMissedCallIDs.isEmpty) {
+                    state.showingComposer = true
+                }
+            }
         }
     }
     private var actionsMenu: UIMenu {
@@ -1069,24 +1467,23 @@ struct SMSConversationListToolbar: ToolbarContent {
         let refresh = UIAction(title: L10n.t("刷新短信"), image: UIImage(systemName: "arrow.clockwise")) { _ in
             Task { await model.refreshMessages() }
         }
+        if state.editMode.isEditing {
+            // Keep edits scoped to visible conversations via the bottom toolbar.
+            let menu = UIMenu(children: [toggle, refresh])
+            menu.preferredElementSize = .small
+            return menu
+        }
         let markRead = UIAction(title: L10n.t("全部已读"), image: UIImage(systemName: "checkmark.circle"),
                                 attributes: model.unreadMessageIDs.isEmpty ? [.disabled] : []) { _ in
             model.markMessagesRead(model.messages)
         }
-        var management: [UIMenuElement] = []
-        if state.editMode.isEditing {
-            management.append(UIAction(title: L10n.t("删除所选会话"), image: UIImage(systemName: "trash"),
-                attributes: state.selectedConversations.isEmpty ? [.destructive, .disabled] : [.destructive]) { _ in
-                state.requestDelete(Set(model.messages.filter { state.selectedConversations.contains($0.sender) }.map(\.id)))
-            })
-        }
-        management.append(UIAction(title: L10n.t("清空全部短信"), image: UIImage(systemName: "trash"),
-                                   attributes: model.messages.isEmpty ? [.destructive, .disabled] : [.destructive]) { _ in
+        let clear = UIAction(title: L10n.t("清空全部短信"), image: UIImage(systemName: "trash"),
+                             attributes: model.messages.isEmpty ? [.destructive, .disabled] : [.destructive]) { _ in
             state.pendingDeletion = Set(model.messages.map(\.id))
             state.showingClearConfirmation = true
-        })
+        }
         let menu = UIMenu(children: [UIMenu(options: .displayInline, children: [toggle, refresh, markRead]),
-                                    UIMenu(options: .displayInline, children: management)])
+                                    UIMenu(options: .displayInline, children: [clear])])
         menu.preferredElementSize = .small
         return menu
     }
@@ -1096,10 +1493,17 @@ struct SMSConversationListToolbar: ToolbarContent {
 /// Native compact menu metrics, with the same glass toolbar shell as compose.
 private struct SMSCompactActionsMenu: UIViewRepresentable {
     let menu: UIMenu
+
+    // The native menu receives touches itself. Match the button, not just
+    // its SwiftUI background, to the full circular hit area.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        let diameter = PhoneRoundActionSurface.diameter
+        return CGSize(width: diameter, height: diameter)
+    }
+
     func makeUIView(context: Context) -> UIButton {
+        // SwiftUI draws the morphing symbol. UIKit owns the whole menu hit target.
         let button = UIButton(type: .system)
-        button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold), forImageIn: .normal)
         button.showsMenuAsPrimaryAction = true
         button.accessibilityLabel = L10n.t("短信操作")
         button.accessibilityIdentifier = "sms-list-actions"
@@ -1108,11 +1512,12 @@ private struct SMSCompactActionsMenu: UIViewRepresentable {
     func updateUIView(_ button: UIButton, context: Context) { button.menu = menu }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
-    func smsInboxScrollEdge() -> some View {
+    func phoneListScrollEdges() -> some View {
         if #available(iOS 26.0, *) {
-            scrollEdgeEffectStyle(.soft, for: .top)
+            scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                .scrollEdgeEffectHidden(false, for: .bottom)
         } else {
             self
         }
@@ -1177,19 +1582,23 @@ struct MessagesView: View {
     @EnvironmentObject private var contacts: ContactStore
     @Binding var pendingRecipient: String?
     @Binding var state: SMSConversationListState
-    let openConversation: (String) -> Void
+    let openConversation: (SMSConversationKey) -> Void
 
-    private var conversations: [(sender: String, messages: [SMSMessage])] {
-        Dictionary(grouping: model.messages, by: \.sender)
-            .map { ($0.key, $0.value.sorted { $0.timestamp < $1.timestamp }) }
-            .filter { sender, messages in
-                PhoneContentSearch.smsMatches(sender: sender, contactName: contacts.contact(for: sender)?.name,
-                    messages: messages, query: state.searchText)
+    private var conversations: [(key: SMSConversationKey, messages: [SMSMessage])] {
+        Dictionary(grouping: model.messages, by: \.conversationKey)
+            .map { (key: $0.key, messages: SMSConversationPresentation.chronological($0.value)) }
+            .filter { key, messages in
+                let query = state.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                return PhoneContentSearch.smsMatches(sender: key.sender, contactName: contacts.contact(for: key.sender)?.name,
+                    messages: messages, query: query)
+                    || key.agentID.flatMap { model.smsDeviceName(for: $0) }?.localizedStandardContains(query) == true
+                    || messages.contains { $0.simNumber?.localizedStandardContains(query) == true }
             }
             .sorted { lhs, rhs in
                 let lhsDate = lhs.messages.last?.timestamp ?? .distantPast
                 let rhsDate = rhs.messages.last?.timestamp ?? .distantPast
-                return lhsDate == rhsDate ? lhs.sender < rhs.sender : lhsDate > rhsDate
+                if lhsDate != rhsDate { return lhsDate > rhsDate }
+                return (lhs.messages.last?.id ?? "") < (rhs.messages.last?.id ?? "")
             }
     }
 
@@ -1207,16 +1616,16 @@ struct MessagesView: View {
                         ? L10n.t("暂无短信") : L10n.t("未找到匹配的短信"), systemImage: "message")
                         .listRowBackground(Color.clear)
                 } else {
-                    ForEach(conversations, id: \.sender) { conversation in
+                    ForEach(conversations, id: \.key) { conversation in
                         Group {
                             if state.editMode.isEditing {
-                                MessageConversationRow(sender: conversation.sender, messages: conversation.messages, searchQuery: state.searchText)
+                                MessageConversationRow(sender: conversation.key.sender, messages: conversation.messages, searchQuery: state.searchText)
                             } else {
                                 Button {
-                                    openConversation(conversation.sender)
+                                    openConversation(conversation.key)
                                 } label: {
                                     HStack(spacing: 8) {
-                                        MessageConversationRow(sender: conversation.sender, messages: conversation.messages, searchQuery: state.searchText)
+                                        MessageConversationRow(sender: conversation.key.sender, messages: conversation.messages, searchQuery: state.searchText)
                                         Image(systemName: "chevron.right")
                                             .font(.footnote.weight(.semibold))
                                             .foregroundStyle(.tertiary)
@@ -1236,7 +1645,7 @@ struct MessagesView: View {
                         .alignmentGuide(.listRowSeparatorLeading) { _ in
                             PhoneListMetrics.separatorLeading
                         }
-                        .tag(conversation.sender)
+                        .tag(conversation.key)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 state.requestDelete(Set(conversation.messages.map(\.id)))
@@ -1246,8 +1655,15 @@ struct MessagesView: View {
                 }
             }
             .listStyle(.plain)
-            .smsInboxScrollEdge()
+            .phoneListScrollEdges()
             .scrollDismissesKeyboard(.interactively)
+            .toolbar(state.editMode.isEditing ? .hidden : .automatic, for: .tabBar)
+            .toolbar(state.editMode.isEditing ? .visible : .automatic, for: .bottomBar)
+            .toolbar {
+                if state.editMode.isEditing {
+                    conversationSelectionToolbar(conversations)
+                }
+            }
             .onChange(of: state.searchText) { _ in state.selectedConversations = [] }
             .environment(\.editMode, $state.editMode)
             .scrollContentBackground(.hidden)
@@ -1279,12 +1695,32 @@ struct MessagesView: View {
                 Button("删除", role: .destructive) {
                     model.deleteMessages(ids: state.pendingDeletion)
                     state.selectedConversations = []
+                    state.editMode = .inactive
                     state.pendingDeletion = []
                 }
                 Button("取消", role: .cancel) { state.pendingDeletion = [] }
             } message: {
                 Text("仅删除此 iPhone 上的所选记录，不删除安卓系统短信。新收到的短信不受影响。")
             }
+        }
+    }
+
+    private func conversationSelectionToolbar(
+        _ conversations: [(key: SMSConversationKey, messages: [SMSMessage])]
+    ) -> some ToolbarContent {
+        let keys = state.selectedConversations
+        let visible = Set(conversations.lazy.flatMap(\.messages).map(\.id))
+        let selected = keys.isEmpty ? nil : Set(conversations.lazy.filter { keys.contains($0.key) }
+            .flatMap(\.messages).map(\.id))
+        let targets = InboxSelectionTargets(visible: visible, selected: selected, unread: model.unreadMessageIDs)
+        return InboxSelectionToolbar(targets: targets, readIdentifier: "sms.markSelectionRead",
+                                     deleteIdentifier: "sms.deleteSelection") { ids in
+            model.markMessagesRead(model.messages.filter { ids.contains($0.id) })
+            guard model.unreadMessageIDs.isDisjoint(with: ids) else { return }
+            state.selectedConversations = []
+            state.editMode = .inactive
+        } delete: { ids in
+            state.requestDelete(ids)
         }
     }
 
@@ -1309,6 +1745,14 @@ struct MessagesView: View {
 
         private var unreadCount: Int {
             messages.filter { model.unreadMessageIDs.contains($0.id) }.count
+        }
+
+        private func deliveryLabel(for message: SMSMessage) -> String {
+            SMSConversationPresentation.deliveryLabel(
+                message, english: L10n.effectiveLanguage == .en,
+                metadata: SMSDeliveryMetadata(carrierName: message.simCarrier, number: message.simNumber,
+                    deviceName: message.sourceAgentID.flatMap { model.smsDeviceName(for: $0) })
+            )
         }
 
         var body: some View {
@@ -1343,7 +1787,11 @@ struct MessagesView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if let latest = previewMessage {
-                        Text(SMSConversationPresentation.deliveryLabel(latest, english: L10n.effectiveLanguage == .en)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Text(deliveryLabel(for: latest))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1402,9 +1850,10 @@ struct MessageThreadView: View {
     @Environment(\.inAppCallOverlayVisible) private var callOverlayVisible
     @State private var showingConversationInfo = false
     @State private var isVisible = false
-    // The parent keys this view by the original sender. Keep the draft
-    // alive if a late modem delivery replaces an open MIUI preview.
-    @State var sender: String
+    // Keep the draft when a later modem delivery corrects a MIUI preview.
+    @State var conversation: SMSConversationKey
+    @State private var chosenLine: SMSReplyLine?
+    private var sender: String { conversation.sender }
     var usesSystemBack = true
     var returnMotion: SMSReturnMotion? = nil
     let onBack: () -> Void
@@ -1430,7 +1879,7 @@ struct MessageThreadView: View {
 
     private var messages: [SMSMessage] {
         model.messages
-            .filter { $0.sender == sender }
+            .filter { $0.conversationKey == conversation }
             .sorted { $0.timestamp < $1.timestamp }
     }
 
@@ -1439,12 +1888,64 @@ struct MessageThreadView: View {
         reply.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var replyAgentID: String? {
+        conversation.agentID ?? model.currentAndroidAgent?.id ?? AndroidAgentBindingPreference.selected()
+    }
+
+    private var replySlots: [AndroidSIMSlot] {
+        replyAgentID.map { model.smsSIMSlots(for: $0) } ?? []
+    }
+
+    private var replyLine: SMSReplyLine? {
+        guard let agentID = replyAgentID else { return nil }
+        let lines = replySlots.map { $0.smsLine(agentID: agentID) }
+        if let chosenLine {
+            return lines.contains(chosenLine) ? chosenLine : nil
+        }
+        guard let latest = messages.last else { return nil }
+        return SMSReplyLine.suggested(for: latest, candidates: lines)
+    }
+
     private var replyFeedback: SMSSubmissionFeedback? {
-        model.smsSubmissionFeedback(for: sender, at: feedbackClock)
+        model.smsSubmissionFeedback(for: sender, agentID: replyAgentID, at: feedbackClock)
+    }
+
+    @ViewBuilder private var replyPicker: some View {
+        if let agentID = replyAgentID {
+            let slots = replySlots
+            if let device = model.smsDeviceName(for: agentID) {
+                LabeledContent("设备", value: device)
+            }
+            if slots.isEmpty {
+                Text("请连接原设备并刷新 SIM 卡后再回复").foregroundStyle(.secondary)
+            } else {
+                let selected = replyLine
+                CompactSIMPicker(slots: slots, selectedID: selected?.accountID, select: { slot in
+                    chosenLine = slot.smsLine(agentID: agentID)
+                }) {
+                    Label(slots.first(where: { $0.id == selected?.accountID })?.displayName ?? "请选择发送卡",
+                          systemImage: "simcard")
+                }
+                .accessibilityIdentifier("sms.simSelector")
+                .disabled(sendingReply)
+            }
+        } else {
+            Text("请先选择发送设备").foregroundStyle(.secondary)
+        }
     }
 
     private var replyBar: some View {
         VStack(spacing: 6) {
+            if let line = replyLine {
+                Button { showingConversationInfo = true } label: {
+                    Label([model.smsDeviceName(for: line.agentID), line.slot, line.number]
+                        .compactMap { $0 }.joined(separator: " · "), systemImage: "simcard")
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button("选择回复线路") { showingConversationInfo = true }.font(.caption)
+            }
             if let feedback = replyFeedback {
                 SMSSubmissionFeedbackLabel(feedback: feedback, date: feedbackClock)
             }
@@ -1574,7 +2075,7 @@ struct MessageThreadView: View {
                     LabeledContent("号码", value: sender)
                         .textSelection(.enabled)
                 }
-                Section("发送线路") { SMSAccountPicker(recipient: sender) }
+                Section("发送线路") { replyPicker }
             }
             .navigationTitle("联系人与发送线路")
             .navigationBarTitleDisplayMode(.inline)
@@ -1592,11 +2093,20 @@ struct MessageThreadView: View {
         let body = trimmedReply
         guard !body.isEmpty, !sendingReply,
               (replyFeedback?.remainingSeconds(at: Date()) ?? 0) == 0 else { return }
+        guard let line = replyLine else {
+            showingConversationInfo = true
+            return
+        }
         let draft = reply
+        let recipient = sender
         sendingReply = true
         Task {
-            let sent = await model.sendSMS(to: sender, content: body)
-            if sent, reply == draft { reply = "" }
+            let sent = await model.sendSMS(to: recipient, content: body, replyLine: line)
+            if sent {
+                if reply == draft { reply = "" }
+                conversation = line.conversation(with: recipient)
+                chosenLine = nil
+            }
             sendingReply = false
         }
     }
@@ -1611,8 +2121,9 @@ struct MessageThreadView: View {
 
         .onChange(of: messages) { [previous = messages.last] rows in
             selection.reconcile(with: rows)
-            if rows.isEmpty, let previous, let corrected = model.correctedSMSSender(for: previous) {
-                sender = corrected
+            if rows.isEmpty, let previous, let corrected = model.correctedSMSConversation(for: previous) {
+                conversation = corrected
+                chosenLine = nil
             } else {
                 acknowledgeVisibleMessages()
             }
@@ -2645,7 +3156,7 @@ struct ActiveCallView: View {
 
     var body: some View {
         ZStack {
-            CallBackdrop()
+            PhoneBackdrop()
             GeometryReader { proxy in
                 let twoColumns = PhoneWindowLayout.usesTwoColumns(proxy.size,
                     accessibilitySize: dynamicTypeSize.isAccessibilitySize)
@@ -3012,27 +3523,6 @@ private struct CallCircleButton: View {
             .frame(minWidth: size)
         }
         .buttonStyle(.plain)
-    }
-}
-
-private struct CallBackdrop: View {
-    var body: some View {
-        ZStack {
-            Color(red: 0.008, green: 0.012, blue: 0.025)
-            RadialGradient(
-                colors: [Color.blue.opacity(0.24), .clear],
-                center: .topTrailing,
-                startRadius: 10,
-                endRadius: 420
-            )
-            RadialGradient(
-                colors: [Color.cyan.opacity(0.12), .clear],
-                center: .bottomLeading,
-                startRadius: 20,
-                endRadius: 360
-            )
-        }
-        .ignoresSafeArea()
     }
 }
 

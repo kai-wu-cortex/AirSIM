@@ -3,6 +3,60 @@ import XCTest
 import UIKit
 @testable import AirSIM
 
+final class InboxToolbarMotionTests: XCTestCase {
+    func testOnlyDirectInboxSwitchesAnimateAndOnlyOnDestination() throws {
+        for from in PhoneTab.allCases {
+            for to in PhoneTab.allCases {
+                let request = InboxToolbarMotion(from: from, to: to)
+                if Set([from, to]) == Set([PhoneTab.recents, .messages]) {
+                    var motion = try XCTUnwrap(request)
+                    XCTAssertTrue(motion.usesSource(on: to))
+                    XCTAssertFalse(motion.usesSource(on: from))
+                    motion.advance(id: motion.id)
+                    XCTAssertFalse(motion.usesSource(on: to))
+                } else {
+                    XCTAssertNil(request)
+                }
+            }
+        }
+    }
+
+    func testLateFrameDoesNotCompleteReversedTransition() throws {
+        let previous = try XCTUnwrap(InboxToolbarMotion(from: .recents, to: .messages))
+        var current = try XCTUnwrap(InboxToolbarMotion(from: .messages, to: .recents))
+        current.advance(id: previous.id)
+        XCTAssertTrue(current.usesSource(on: .recents))
+        current.advance(id: current.id)
+        XCTAssertFalse(current.usesSource(on: .recents))
+    }
+}
+
+final class InboxSelectionTargetsTests: XCTestCase {
+    func testReadAllOnlyTouchesVisibleUnreadRecordsAndNeverEnablesDeletion() {
+        let targets = InboxSelectionTargets(visible: ["a", "b"], selected: nil, unread: ["b", "hidden"])
+        XCTAssertTrue(targets.marksAll)
+        XCTAssertEqual(targets.readIDs, ["b"])
+        XCTAssertTrue(targets.deleteIDs.isEmpty)
+    }
+
+    func testSelectedReadAndDeleteHaveDifferentScopes() {
+        let targets = InboxSelectionTargets(visible: ["a", "b", "new"], selected: ["a", "b", "hidden"],
+                                            unread: ["b", "new", "hidden"])
+        XCTAssertFalse(targets.marksAll)
+        XCTAssertEqual(targets.readIDs, ["b"])
+        XCTAssertEqual(targets.deleteIDs, ["a", "b"])
+    }
+
+    func testStaleSelectionNeverBecomesReadAll() {
+        for stale in [Set<String>(), ["gone"]] {
+            let targets = InboxSelectionTargets(visible: ["other"], selected: stale, unread: ["other"])
+            XCTAssertFalse(targets.marksAll)
+            XCTAssertTrue(targets.readIDs.isEmpty)
+            XCTAssertTrue(targets.deleteIDs.isEmpty)
+        }
+    }
+}
+
 final class RecentCallGroupingUpgradeTests: XCTestCase {
     private func record(_ id: String, _ number: String?, _ time: Double) -> CallRecord {
         CallRecord(id: id, index: 0, direction: "incoming", state: "ended", number: number,
@@ -24,6 +78,58 @@ final class RecentCallGroupingUpgradeTests: XCTestCase {
         XCTAssertNotEqual(RecentCallGroup.normalizedNumber("12345678"), RecentCallGroup.normalizedNumber("87654321"))
         XCTAssertEqual(RecentCallGroup.normalizedNumber("10086#1"), "10086#1")
     }
+    func testRecentsSelectionSnapshotsIndividualCallsWhenTheSameNumberCallsAgain() throws {
+        let original = [record("old", "13800138000", 1), record("second", "+86 13800138000", 2)]
+        var selection = RecentCallSelection()
+        selection.toggle(try XCTUnwrap(RecentCallGroup.grouped(original).first).recordIDs)
+        let updated = try XCTUnwrap(RecentCallGroup.grouped(original + [record("new", "13800138000", 3)]).first)
+        selection.retainVisible(updated.recordIDs)
+        XCTAssertEqual(selection.ids, ["old", "second"])
+        selection.toggle(updated.recordIDs)
+        XCTAssertEqual(selection.ids, ["old", "second", "new"])
+        selection.toggle(updated.recordIDs)
+        XCTAssertTrue(selection.ids.isEmpty)
+    }
+
+    func testRecentsSelectionDoesNotReselectHiddenOrRemovedCalls() {
+        var selection = RecentCallSelection()
+        selection.toggle(["a", "b"])
+        selection.toggle(["c"])
+        selection.retainVisible(["b", "c", "d"])
+        selection.retainVisible(["a", "b", "c", "d"])
+        XCTAssertEqual(selection.ids, ["b", "c"])
+        selection.toggle(["b"])
+        XCTAssertEqual(selection.ids, ["c"])
+        selection.retainVisible([])
+        XCTAssertTrue(selection.ids.isEmpty)
+    }
+
+    @MainActor func testReadButtonCountsOnlyNewMissedCallsAndPreservesBadgeOnFailure() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalHistoryStore(directoryURL: directory)
+        let model = AppModel(historyStore: store)
+        var a = record("a", "10086", 1)
+        var b = record("b", "10010", 2)
+        a.missed = true
+        b.missed = true
+        let answered = record("c", "10086", 3)
+        model.callHistory = [a, b, answered]
+        XCTAssertEqual(model.markMissedCallsSeen([a, answered]), 1)
+        XCTAssertEqual(model.markMissedCallsSeen([a]), 0)
+        XCTAssertEqual(model.unseenMissedCallIDs, ["b"])
+        let file = directory.appendingPathComponent("history-attention.json")
+        let saved = try Data(contentsOf: file)
+        try Data("invalid".utf8).write(to: file)
+        XCTAssertNil(model.markMissedCallsSeen())
+        XCTAssertEqual(model.unseenMissedCallIDs, ["b"])
+        try saved.write(to: file)
+        XCTAssertEqual(model.markMissedCallsSeen(), 1)
+        XCTAssertTrue(model.unseenMissedCallIDs.isEmpty)
+        XCTAssertEqual(model.markMissedCallsSeen(), 0)
+        XCTAssertEqual(model.callHistory.count, 3)
+    }
+
     @MainActor func testGroupDeletionPersistsWithoutDeletingOtherNumbers() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

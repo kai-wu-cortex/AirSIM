@@ -134,6 +134,23 @@ struct VoBLEAndroidSMS: Equatable, Sendable {
     let deliveryID: String
     let simSlot: String
     let receivedAtMS: Int64?
+    var simSubID: Int? = nil
+    var simNumber: String? = nil
+    var simCarrier: String? = nil
+}
+
+extension VoBLEAndroidSMS {
+    init(body: [String: Any]) {
+        let subID = (body["sim_sub_id"] as? NSNumber).flatMap {
+            CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0 as? Int
+        }
+        let line = SMSLineSnapshot(slot: body["sim_slot"] as? String, subID: subID,
+                                   number: body["sim_number"] as? String, carrier: body["sim_carrier"] as? String)
+        self.init(sender: body["sender"] as? String ?? "", content: body["content"] as? String ?? "",
+                  timestamp: body["timestamp"] as? String ?? "", deliveryID: body["delivery_id"] as? String ?? "",
+                  simSlot: line.slot ?? "", receivedAtMS: (body["received_at_ms"] as? NSNumber)?.int64Value,
+                  simSubID: line.subID, simNumber: line.number, simCarrier: line.carrier)
+    }
 }
 
 enum VoBLECentralError: LocalizedError, Equatable {
@@ -1017,13 +1034,7 @@ final class VoBLECentralController: NSObject, ObservableObject, VoBLECentralCont
                     direction: body["direction"] as? String ?? "", state: body["state"] as? String ?? "",
                     number: body["number"] as? String ?? ""))
             } else if envelope.command == "sms_event" {
-                onSMS?(VoBLEAndroidSMS(
-                    sender: body["sender"] as? String ?? "",
-                    content: body["content"] as? String ?? "",
-                    timestamp: body["timestamp"] as? String ?? "",
-                    deliveryID: body["delivery_id"] as? String ?? "",
-                    simSlot: body["sim_slot"] as? String ?? "",
-                    receivedAtMS: (body["received_at_ms"] as? NSNumber)?.int64Value))
+                onSMS?(VoBLEAndroidSMS(body: body))
             }
         } catch { errorMessage = error.localizedDescription }
     }

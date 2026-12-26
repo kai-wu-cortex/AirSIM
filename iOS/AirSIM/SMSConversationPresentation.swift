@@ -40,6 +40,100 @@ struct SMSTimelineItem: Equatable, Identifiable {
     var id: String { message.id }
 }
 
+/// Conversation identity is independent of the currently selected device and
+/// its live SIM roster. Keep old slot-only history separate from a new SIM.
+struct SMSConversationKey: Hashable {
+    enum Line: Hashable {
+        case number(String), subscription(Int), slot(String), unknown
+    }
+
+    let sender: String
+    let agentID: String?
+    let line: Line
+
+    init(sender: String, agentID: String?, number: String?, subID: Int?, slot: String?) {
+        self.sender = sender
+        self.agentID = agentID?.isEmpty == false ? agentID : nil
+        if let number = SMSLineSnapshot.numberKey(number) {
+            line = .number(number)
+        } else if let subID, subID >= 0, subID < Int(Int32.max) {
+            line = .subscription(subID)
+        } else if let slot = E2ESMSPush.simSlot(slot) {
+            line = .slot(slot)
+        } else {
+            line = .unknown
+        }
+    }
+
+    static func notification(sender: String, messageID: String?, in messages: [SMSMessage]) -> Self? {
+        if let messageID {
+            return messages.first { !$0.isOutgoing && $0.id == messageID }?.conversationKey
+        }
+        // Legacy notifications only have a sender. Never open a different line by recency.
+        let keys = Set(messages.lazy.filter { $0.sender == sender }.map(\.conversationKey))
+        return keys.count == 1 ? keys.first : nil
+    }
+}
+
+extension SMSMessage {
+    var conversationKey: SMSConversationKey {
+        SMSConversationKey(sender: sender, agentID: sourceAgentID, number: simNumber,
+                           subID: simSubID, slot: simSlot)
+    }
+}
+
+/// An explicit, device-scoped account. An opaque handle alone may refer to a
+/// different SIM after a refresh, so the sender revalidates the whole choice.
+struct SMSReplyLine: Equatable {
+    let agentID: String
+    let accountID: String
+    let number: String?
+    let subID: Int?
+    let slot: String?
+
+    func conversation(with sender: String) -> SMSConversationKey {
+        SMSConversationKey(sender: sender, agentID: agentID, number: number, subID: subID, slot: slot)
+    }
+
+    static func suggested(for message: SMSMessage, candidates: [Self]) -> Self? {
+        guard let agentID = message.conversationKey.agentID else { return nil }
+        let lines = candidates.filter { $0.agentID == agentID && !$0.accountID.isEmpty }
+        let number = SMSLineSnapshot.numberKey(message.simNumber)
+        let sub = message.simSubID.flatMap { (0..<Int(Int32.max)).contains($0) ? $0 : nil }
+        let matches = lines.filter { line in
+            let liveNumber = SMSLineSnapshot.numberKey(line.number)
+            if let number, let liveNumber, number != liveNumber { return false }
+            if let sub, let liveSub = line.subID, sub != liveSub { return false }
+            if sub != nil || number != nil {
+                return (sub != nil && sub == line.subID) || (number != nil && number == liveNumber)
+            }
+            // Old messages can only provide a physical slot. Never use the
+            // account ID, the position in the array or the default SMS SIM.
+            guard let slot = E2ESMSPush.simSlot(message.simSlot) else { return false }
+            return slot == line.slot
+        }
+        guard matches.count == 1, let only = matches.first,
+              lines.filter({ $0.accountID == only.accountID }).count == 1 else { return nil }
+        return only
+    }
+}
+
+/// Verified sender metadata for an inbox row.  This small presentation value
+/// keeps the SMS presentation core independent from the app's Android roster
+/// model, so the same formatting code can be exercised by the lightweight
+/// presentation test target.
+struct SMSDeliveryMetadata: Equatable {
+    let carrierName: String?
+    let number: String?
+    let deviceName: String?
+
+    init(carrierName: String? = nil, number: String? = nil, deviceName: String? = nil) {
+        self.carrierName = carrierName
+        self.number = number
+        self.deviceName = deviceName
+    }
+}
+
 enum SMSConversationPresentation {
     private static let formatters = SMSConversationTimestampFormatters()
 
@@ -66,6 +160,25 @@ enum SMSConversationPresentation {
         return "\(message.isOutgoing ? "Via" : "Received on") \(line)"
     }
 
+    /// The device alias may change. Carrier and local number come from
+    /// the message snapshot, never from a later occupant of the same slot.
+    static func deliveryLabel(
+        _ message: SMSMessage,
+        english: Bool,
+        metadata: SMSDeliveryMetadata?
+    ) -> String {
+        var values = [deliveryLabel(message, english: english)]
+        if let metadata {
+            if let carrier = metadata.carrierName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !carrier.isEmpty { values.append(carrier) }
+            if let number = metadata.number?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !number.isEmpty { values.append(number) }
+            if let device = metadata.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !device.isEmpty { values.append(device) }
+        }
+        return values.joined(separator: " · ")
+    }
+
     static func timestamp(
         _ date: Date,
         relativeTo now: Date = Date(),
@@ -75,7 +188,7 @@ enum SMSConversationPresentation {
         formatters.string(from: date, relativeTo: now, calendar: calendar, locale: locale)
     }
 
-    fileprivate static func chronological(_ messages: [SMSMessage]) -> [SMSMessage] {
+    static func chronological(_ messages: [SMSMessage]) -> [SMSMessage] {
         messages.sorted {
             if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
             return $0.id < $1.id

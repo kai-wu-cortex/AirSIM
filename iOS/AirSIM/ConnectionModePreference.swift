@@ -134,6 +134,14 @@ struct PairedAndroidDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let deviceName: String
     let agentKind: String?
+    /// A user-provided label used only for presentation. The stable Agent ID
+    /// and the reported hardware name remain unchanged for pairing and routing.
+    var customName: String? = nil
+
+    var displayName: String {
+        let value = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? deviceName : value
+    }
 }
 
 enum PairedAndroidDeviceStore {
@@ -170,8 +178,30 @@ enum PairedAndroidDeviceStore {
             defaults.set(UUID().uuidString, forKey: identityRevisionKey)
         }
         var values = records(defaults: defaults).filter { $0.id != record.id }
-        values.append(record)
+        var incoming = record
+        // Pairing refreshes report the hardware name and must not erase a
+        // label the user chose in Settings.
+        if incoming.customName == nil,
+           let previous = records(defaults: defaults).first(where: { $0.id == record.id }) {
+            incoming.customName = previous.customName
+        }
+        values.append(incoming)
         defaults.set(try? JSONEncoder().encode(values), forKey: recordsKey)
+    }
+
+    static func setCustomName(_ name: String?, for agentID: String,
+                              defaults: UserDefaults = .standard) {
+        identityLock.lock(); defer { identityLock.unlock() }
+        guard !agentID.isEmpty, permits(agentID, defaults: defaults) else { return }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var values = records(defaults: defaults)
+        guard let index = values.firstIndex(where: { $0.id == agentID }) else { return }
+        values[index].customName = trimmed.isEmpty ? nil : String(trimmed.prefix(64))
+        defaults.set(try? JSONEncoder().encode(values), forKey: recordsKey)
+    }
+
+    static func displayName(for agentID: String, defaults: UserDefaults = .standard) -> String? {
+        records(defaults: defaults).first(where: { $0.id == agentID })?.displayName
     }
     static func forget(_ id: String, defaults: UserDefaults = .standard) {
         identityLock.lock(); defer { identityLock.unlock() }

@@ -526,17 +526,28 @@ final class VoBLEMultiDeviceTests: XCTestCase {
         XCTAssertNil(hub.selected.central.authenticatedIdentity)
     }
 
-    func testUnboundBluetoothPeersExposeDialDeviceSelectionAndBindOnlyChosenPhone() {
+    func testUnboundBluetoothPeersExposeDialDeviceSelectionAndBindOnlyChosenPhone() throws {
+        let suite = "AirSIMTests.ble-selection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previousTarget = CloudAgentTargetStore.last()
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.bluetooth); AndroidAgentBindingPreference.set(nil)
-        defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            if let previousTarget { CloudAgentTargetStore.remember(previousTarget) }
+            else { CloudAgentTargetStore.forget() }
+            ConnectionModePreference.set(previous)
+            AndroidAgentBindingPreference.set(binding)
+        }
         let hub = VoBLEDeviceHub(radio: VoBLERadioController(io: RadioIOProbe()), pairingStore: MemoryPairings())
         let a = hub.prepare(peripheralID: UUID()), b = hub.prepare(peripheralID: UUID())
         authenticate(a.central, as: "selector-A"); authenticate(b.central, as: "selector-B")
-        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), bluetoothHub: hub)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            bluetoothHub: hub, pairedDeviceDefaults: defaults)
         defer { model.stop() }
         XCTAssertNil(model.currentAndroidAgent)
         XCTAssertEqual(model.pairedAndroidAgents.count, 2)
+        XCTAssertEqual(Set(model.pairedAndroidAgents.map(\.id)), ["selector-A", "selector-B"])
         XCTAssertEqual(DialPadAgentSection.make(mode: .bluetooth, hasCurrent: model.currentAndroidAgent != nil,
             pairedCount: model.pairedAndroidAgents.count), .selection)
         model.bindAndroidAgent("selector-B")

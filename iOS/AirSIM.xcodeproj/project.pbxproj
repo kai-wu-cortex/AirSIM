@@ -77,6 +77,12 @@
 		A10000000000000000000016 /* AirSIMLiveActivityExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* AirSIMLiveActivityExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000017 /* LocalHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* LocalHistoryStore.swift */; };
 		A10000000000000000000018 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* AppIcon.icon */; };
+		AF8B00000000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000001 /* Assets.xcassets */; };
+		AF8B00000000000000000002 /* DeviceBrandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000002 /* DeviceBrandTests.swift */; };
+		AF8B00000000000000000003 /* DeviceBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000003 /* DeviceBrand.swift */; };
+		AF8B00000000000000000004 /* DeviceBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000003 /* DeviceBrand.swift */; };
+		AF8B00000000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000001 /* Assets.xcassets */; };
+		AF8C00000000000000000002 /* NearbyPairingBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */; };
 		A1000000000000000000001A /* VoIPPushController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001B /* VoIPPushController.swift */; };
 		A1000000000000000000001B /* WatchCallCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* WatchCallCoordinator.swift */; };
 		A1000000000000000000001C /* WatchCallPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* WatchCallPayload.swift */; };
@@ -93,6 +99,7 @@
 		A1000000000000000000002A /* AgentVerboseTraceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002A /* AgentVerboseTraceView.swift */; };
 		A1000000000000000000002C /* SamsungPairingCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002C /* SamsungPairingCrypto.swift */; };
 		A1000000000000000000002D /* SamsungPairingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002D /* SamsungPairingClient.swift */; };
+		AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8C00000000000000000001 /* NearbyPairingBrowser.swift */; };
 		A1000000000000000000002E /* SamsungPairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002E /* SamsungPairingView.swift */; };
 		A1000000000000000000002F /* VoWLANAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002F /* VoWLANAuth.swift */; };
 		A10000000000000000000030 /* VoWLANController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000030 /* VoWLANController.swift */; };
@@ -245,6 +252,10 @@
 		B10000000000000000000017 /* AirSIMLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirSIMLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000018 /* LocalHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHistoryStore.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		BF8B00000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BF8B00000000000000000002 /* DeviceBrandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceBrandTests.swift; sourceTree = "<group>"; };
+		BF8B00000000000000000003 /* DeviceBrand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceBrand.swift; sourceTree = "<group>"; };
+		BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyPairingBrowserTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000001B /* VoIPPushController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoIPPushController.swift; sourceTree = "<group>"; };
 		B1000000000000000000001C /* AirSIM.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AirSIM.entitlements; sourceTree = "<group>"; };
 		B1000000000000000000001D /* WatchCallCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchCallCoordinator.swift; sourceTree = "<group>"; };
@@ -262,6 +273,7 @@
 		B1000000000000000000002A /* AgentVerboseTraceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentVerboseTraceView.swift; sourceTree = "<group>"; };
 		B1000000000000000000002C /* SamsungPairingCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingCrypto.swift; sourceTree = "<group>"; };
 		B1000000000000000000002D /* SamsungPairingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingClient.swift; sourceTree = "<group>"; };
+		BF8C00000000000000000001 /* NearbyPairingBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyPairingBrowser.swift; sourceTree = "<group>"; };
 		B1000000000000000000002E /* SamsungPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingView.swift; sourceTree = "<group>"; };
 		B1000000000000000000002F /* VoWLANAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANAuth.swift; sourceTree = "<group>"; };
 		B10000000000000000000030 /* VoWLANController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANController.swift; sourceTree = "<group>"; };
@@ -377,6 +389,7 @@
 				B1000000000000000000002A /* AgentVerboseTraceView.swift */,
 				B1000000000000000000002C /* SamsungPairingCrypto.swift */,
 				B1000000000000000000002D /* SamsungPairingClient.swift */,
+				BF8C00000000000000000001 /* NearbyPairingBrowser.swift */,
 				B1E2E0000000000000000001 /* E2ESMS.swift */,
 				B1E2E0000000000000000003 /* E2EKeyStore.swift */,
 				B1E2E0000000000000000004 /* E2ESMSPush.swift */,
@@ -410,6 +423,7 @@
 				B1000000000000000000000A /* AirSIMSetupView.swift */,
 				B10000000000000000000018 /* LocalHistoryStore.swift */,
 				B10000000000000000000019 /* AppIcon.icon */,
+				BF8B00000000000000000001 /* Assets.xcassets */,
 				B1000000000000000000000B /* Info.plist */,
 				B1000000000000000000001C /* AirSIM.entitlements */,
 			);
@@ -437,6 +451,7 @@
                 BCF320000000000000000001 /* CallerNumber.swift */,
                 BC4010000000000000000001 /* VoIPPushDelivery.swift */,
 				B10000000000000000000013 /* AirSIMLiveActivityShared.swift */,
+				BF8B00000000000000000003 /* DeviceBrand.swift */,
 				B1000000000000000000001E /* WatchCallPayload.swift */,
 			);
 			path = Shared;
@@ -456,6 +471,8 @@
 			isa = PBXGroup;
 			children = (
 				B30000000000000000000001 /* AirSIMTests.swift */,
+				BF8B00000000000000000002 /* DeviceBrandTests.swift */,
+				BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */,
                 BE1000000000000000000003,
                 BE1100000000000000000002,
                 B5C0A1000000000000000003 /* SMSConversationPresentationTests.swift */,
@@ -627,6 +644,7 @@
 			buildActionMask = 2147483647;
 			files = (A5A120260001000000000001, A5A120260001000000000005,
 				A10000000000000000000018 /* AppIcon.icon in Resources */,
+				AF8B00000000000000000001 /* Assets.xcassets in Resources */,
  AA3020000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -635,6 +653,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (A5A120260001000000000002,
+				AF8B00000000000000000005 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -673,6 +692,7 @@
 				A10000000000000000000010 /* BackgroundStandbyController.swift in Sources */,
 				A10000000000000000000044 /* CrashDiagnosticsStore.swift in Sources */,
 				A10000000000000000000011 /* AirSIMLiveActivityShared.swift in Sources */,
+				AF8B00000000000000000003 /* DeviceBrand.swift in Sources */,
 				A10000000000000000000012 /* LiveActivityController.swift in Sources */,
 				A10000000000000000000004 /* AppSettings.swift in Sources */,
                 A1A990000000000000000001,
@@ -708,6 +728,7 @@
 				A1000000000000000000002A /* AgentVerboseTraceView.swift in Sources */,
 				A1000000000000000000002C /* SamsungPairingCrypto.swift in Sources */,
 				A1000000000000000000002D /* SamsungPairingClient.swift in Sources */,
+				AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */,
 				A1E2E0000000000000000001 /* E2ESMS.swift in Sources */,
 				A1E2E0000000000000000003 /* E2EKeyStore.swift in Sources */,
 				A1E2E0000000000000000004 /* E2ESMSPush.swift in Sources */,
@@ -745,6 +766,7 @@
                 A71100000000000000000001 /* AirSIMWidgetSnapshot.swift in Sources */,
 				A10000000000000000000013 /* AirSIMLiveActivityWidget.swift in Sources */,
 				A10000000000000000000014 /* AirSIMLiveActivityShared.swift in Sources */,
+				AF8B00000000000000000004 /* DeviceBrand.swift in Sources */,
 				A10000000000000000000015 /* WiredHTTPTransport.swift in Sources */,
 				A10000000000000000000043 /* NetworkRoutePreferences.swift in Sources */,
 			);
@@ -756,6 +778,8 @@
 			files = (
  AA3020000000000000000002,
 				A30000000000000000000001 /* AirSIMTests.swift in Sources */,
+				AF8B00000000000000000002 /* DeviceBrandTests.swift in Sources */,
+				AF8C00000000000000000002 /* NearbyPairingBrowserTests.swift in Sources */,
                 AE1000000000000000000003,
                 AE1100000000000000000002,
                 A5C0A1000000000000000003 /* SMSConversationPresentationTests.swift in Sources */,

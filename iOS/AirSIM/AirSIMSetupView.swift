@@ -169,6 +169,28 @@ private struct PairedAndroidDeviceRows: View {
     }
 }
 
+private struct SettingsRowIcon: View {
+    static let side: CGFloat = 28
+    static let spacing: CGFloat = 12
+
+    let systemName: String
+    var foreground: Color = .blue
+    var tile: Color?
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: tile == nil ? 17 : 15, weight: .medium))
+            .foregroundStyle(foreground)
+            .frame(width: Self.side, height: Self.side)
+            .background {
+                if let tile {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tile)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 private struct PureLocalSlideControl: View {
     let enabled: Bool
     let busy: Bool
@@ -176,8 +198,9 @@ private struct PureLocalSlideControl: View {
     let action: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.dynamicTypeSize) private var typeSize
     @GestureState private var dragTranslation: CGFloat = 0
-    @Namespace private var glassNamespace
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var isInteractive: Bool { !busy && !blockedByCall }
     private var title: String {
@@ -190,26 +213,29 @@ private struct PureLocalSlideControl: View {
     private var tint: Color { enabled ? .green : .blue }
 
     var body: some View {
+        let statusLayout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 8))
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: enabled ? "network.badge.shield.half.filled" : "network")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 30, height: 30)
-                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body.weight(.semibold))
-                    Text(statusText).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                if busy { ProgressView().controlSize(.small) }
-                else {
-                    Text(enabled ? "已开启" : "已关闭")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(enabled ? Color.green : Color.secondary)
-                        .padding(.horizontal, 9).padding(.vertical, 5)
-                        .background((enabled ? Color.green : Color.secondary).opacity(0.1), in: Capsule())
+            HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: SettingsRowIcon.spacing) {
+                SettingsRowIcon(systemName: enabled ? "network.badge.shield.half.filled" : "network",
+                                foreground: tint, tile: tint.opacity(0.12))
+                statusLayout {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.body.weight(.semibold))
+                        Text(statusText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if busy { ProgressView().controlSize(.small) }
+                    else {
+                        Text(enabled ? "已开启" : "已关闭")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(enabled ? Color.green : Color.secondary)
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background((enabled ? Color.green : Color.secondary).opacity(0.1), in: Capsule())
+                            .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                    }
                 }
             }
 
@@ -226,41 +252,21 @@ private struct PureLocalSlideControl: View {
                 let restingOffset = enabled ? travel : 0
                 let movingOffset = enabled ? restingOffset - progress * travel : progress * travel
 
-                Group {
-                    if #available(iOS 26.0, *), !reduceTransparency {
-                        GlassEffectContainer(spacing: 6) {
-                            ZStack(alignment: .leading) {
-                                Capsule(style: .continuous)
-                                    .fill(.clear)
-                                    .glassEffect(
-                                        .regular.tint(tint.opacity(0.12)),
-                                        in: .capsule
-                                    )
-                                    .glassEffectID("pure-local-track", in: glassNamespace)
-
-                                sliderThumb(knob: knob)
-                                    .glassEffect(
-                                        .regular.tint(tint.opacity(enabled ? 0.72 : 0.58)).interactive(),
-                                        in: .circle
-                                    )
-                                    .glassEffectID("pure-local-thumb", in: glassNamespace)
-                                    .offset(x: inset + movingOffset)
-                            }
-                        }
-                    } else {
-                        ZStack(alignment: .leading) {
-                            Capsule(style: .continuous)
-                                .fill(reduceTransparency ? AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)) : AnyShapeStyle(.ultraThinMaterial))
-                                .overlay {
-                                    Capsule(style: .continuous)
-                                        .fill(tint.opacity(0.12))
-                                }
+                // Only the thumb moves. A second glass surface underneath
+                // would merge its edge into the track throughout the drag.
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(contrast == .increased ? 0.22 : 0.12))
+                    Group {
+                        if #available(iOS 26.0, *), !reduceTransparency, contrast == .standard {
+                            sliderThumb(knob: knob)
+                                .glassEffect(.regular.tint(tint.opacity(0.8)).interactive(), in: .circle)
+                        } else {
                             sliderThumb(knob: knob)
                                 .background(tint, in: Circle())
-                                .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
-                                .offset(x: inset + movingOffset)
                         }
                     }
+                    .offset(x: inset + movingOffset)
                 }
                 .contentShape(Capsule())
                 .gesture(
@@ -486,12 +492,110 @@ enum AirSIMSettingsPolicy {
 }
 
 
+fileprivate struct SettingsDeviceIdentity: Equatable {
+    let brand: DeviceBrand
+    let hardwareName: String
+    let status: String
+    let online: Bool
+
+    @MainActor init(_ device: AndroidAgentPresentation, model: AppModel) {
+        let reported = model.pairedDeviceRecords.first { $0.id == device.id }?.deviceName ?? device.deviceName
+        hardwareName = reported == device.deviceName ? "" : reported
+        brand = model.deviceBrand(for: device)
+        let routes = [device.vowlanOnline ? "VoWLAN" : nil,
+                      device.bluetoothOnline ? "VoBLE" : nil,
+                      device.cloudOnline ? "云端" : nil].compactMap { $0 }
+        online = !routes.isEmpty
+        var parts = device.isCurrent ? ["当前设备"] : [String]()
+        parts += routes.isEmpty ? [L10n.t("离线")] : routes
+        status = parts.joined(separator: " · ")
+    }
+}
+
+private struct SettingsDeviceLabel: View {
+    let name: String
+    let identity: SettingsDeviceIdentity
+    var featured = false
+    var battery: AndroidBatteryReading?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: SettingsRowIcon.spacing))
+        layout {
+            DeviceBrandMark(brand: identity.brand, size: featured ? DeviceBrandMark.featuredSize : DeviceBrandMark.listSize)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).font(featured ? .title3.weight(.semibold) : .body.weight(.medium))
+                if !identity.hardwareName.isEmpty {
+                    Text(identity.hardwareName).font(.subheadline).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: identity.online ? "checkmark.circle.fill" : "circle.dashed")
+                        .foregroundStyle(identity.online ? Color.green : Color.secondary)
+                        .accessibilityHidden(!identity.online)
+                        .accessibilityLabel(L10n.t("在线"))
+                    Text(identity.status).foregroundStyle(.secondary)
+                }
+                .font(featured ? .subheadline : .caption)
+                if let battery { AndroidDeviceBatteryLabel(reading: battery).font(.caption) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, featured ? 6 : 3)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Commit on completion so storage trimming cannot eat spaces during editing,
+/// or change a row's sort order while the user is still naming the phone.
+private struct DeviceAliasRow: View {
+    @EnvironmentObject private var model: AppModel
+    let agentID: String
+    @FocusState.Binding var focused: Bool
+    @State private var draft: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            Text("自定义名称").fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+            TextField("例如：工作手机", text: Binding(
+                get: { draft ?? model.customDeviceName(for: agentID) },
+                set: { draft = $0 }
+            ))
+            .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
+            .textInputAutocapitalization(.words)
+            .autocorrectionDisabled()
+            .focused($focused)
+            .submitLabel(.done)
+            .onSubmit { focused = false }
+            .accessibilityLabel("自定义名称")
+            .accessibilityIdentifier("settings.deviceName")
+        }
+        .onChange(of: focused) { if !$0 { save() } }
+        .onDisappear { save() }
+    }
+
+    private func save() {
+        guard let draft else { return }
+        if draft != model.customDeviceName(for: agentID) {
+            model.setCustomDeviceName(draft, for: agentID)
+        }
+        self.draft = nil
+    }
+}
+
 /// Only visible home values participate in diffing. PCM counters, history updates
 /// and unrelated AppModel publications do not invalidate the scrolling sections.
 struct AirSIMSettingsHomeSnapshot: Equatable {
     let deviceID: String?
     let deviceName: String
-    let connectionDetail: String
+    fileprivate let identity: SettingsDeviceIdentity?
+    let deviceCount: Int
     var battery: AndroidBatteryReading? = nil
     let modeTitle: String
     let version: String
@@ -523,18 +627,30 @@ private struct AirSIMSettingsLink: View {
     let page: AirSIMSettingsPage
     let icon: String
     var detail: String? = nil
+    var tile: Color? = nil
+    var iconColumnWidth = SettingsRowIcon.side
 
     var body: some View {
+        if #available(iOS 26, *) {
+            link.listRowInsets(.vertical, 5)
+        } else {
+            link
+        }
+    }
+
+    private var link: some View {
         NavigationLink(value: page) {
-            Label {
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: SettingsRowIcon.spacing) {
+                SettingsRowIcon(systemName: icon, foreground: tile == nil ? .blue : .white, tile: tile)
+                    .frame(width: iconColumnWidth)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(page.title).foregroundStyle(.primary)
                     if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
                 }
-            } icon: {
-                Image(systemName: icon).foregroundStyle(.blue).frame(width: 26)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .accessibilityIdentifier("settings.link.\(page.id)")
     }
@@ -550,48 +666,41 @@ private struct AirSIMSettingsHomeContent: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
 
-    private func link(_ page: AirSIMSettingsPage, _ icon: String, detail: String? = nil) -> some View {
-        AirSIMSettingsLink(page: page, icon: icon, detail: detail)
-    }
-
     var body: some View {
         Form {
+            Section {
+                if let deviceID = snapshot.deviceID, let identity = snapshot.identity {
+                    NavigationLink(value: AirSIMSettingsPage.device(deviceID)) {
+                        SettingsDeviceLabel(name: snapshot.deviceName, identity: identity,
+                                            featured: true, battery: snapshot.battery)
+                    }
+                    .accessibilityIdentifier("settings.primaryDevice")
+                } else {
+                    AirSIMSettingsLink(page: .add, icon: "plus", detail: "连接你的安卓手机或 U30 Air", tile: .blue)
+                }
+                AirSIMSettingsLink(page: .connections, icon: "antenna.radiowaves.left.and.right",
+                    detail: snapshot.deviceCount == 0 ? snapshot.modeTitle :
+                        "\(snapshot.deviceCount) 台已配对 · \(snapshot.modeTitle)", tile: .blue)
+            }
+            Section {
+                AirSIMSettingsLink(page: .calls, icon: "phone.fill", tile: .green)
+                AirSIMSettingsLink(page: .widgets, icon: "rectangle.on.rectangle", tile: .indigo)
+                AirSIMSettingsLink(page: .preferences, icon: "paintpalette.fill", tile: .purple)
+            }
             Section {
                 PureLocalSlideControl(enabled: snapshot.pureLocalEnabled,
                     busy: snapshot.pureLocalBusy, blockedByCall: snapshot.callBusy) { current in
                     requestedPureLocalMode = !current
                 }
                 NavigationLink("了解纯本地模式", value: AirSIMSettingsPage.local)
-                    .font(.footnote)
+                    .font(.subheadline)
+                    .accessibilityIdentifier("settings.link.local")
                 if let error = snapshot.pureLocalError { Text(error).font(.footnote).foregroundStyle(.red) }
             }
             Section {
-                if let deviceID = snapshot.deviceID {
-                    NavigationLink(value: AirSIMSettingsPage.device(deviceID)) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(snapshot.deviceName).font(.headline)
-                                Text(snapshot.connectionDetail)
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                AndroidDeviceBatteryLabel(reading: snapshot.battery).font(.caption)
-                            }
-                        } icon: { Image(systemName: "iphone.radiowaves.left.and.right").foregroundStyle(.blue) }
-                        .padding(.vertical, 6)
-                    }
-                } else {
-                    link(.add, "iphone.badge.plus", detail: "连接你的安卓手机或 U30 Air")
-                }
-            }
-            Section {
-                link(.connections, "antenna.radiowaves.left.and.right", detail: snapshot.modeTitle)
-                link(.calls, "phone", detail: "来电通知、短信与转发")
-                link(.widgets, "rectangle.on.rectangle", detail: "桌面与锁屏展示")
-                link(.preferences, "paintpalette")
-            }
-            Section {
-                link(.androidDownload, "arrow.down.circle", detail: "Standalone · GitHub 正式版本")
-                link(.help, "questionmark.circle")
-                link(.about, "info.circle", detail: snapshot.version)
+                AirSIMSettingsLink(page: .androidDownload, icon: "arrow.down", detail: "Standalone · GitHub 正式版本", tile: .teal)
+                AirSIMSettingsLink(page: .help, icon: "stethoscope", tile: .blue)
+                AirSIMSettingsLink(page: .about, icon: "info", detail: snapshot.version, tile: .gray)
             }
         }
     }
@@ -652,6 +761,7 @@ struct AirSIMSettingsView: View {
     @State private var diagnosticCloudOnline: Bool?
     @FocusState private var networkPrefixesFocused: Bool
     @FocusState private var feedbackFocusedField: FeedbackFocusedField?
+    @FocusState private var deviceAliasFocused: Bool
 
     private enum FeedbackFocusedField: Hashable {
         case description
@@ -764,7 +874,11 @@ struct AirSIMSettingsView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("完成") { feedbackFocusedField = nil; networkPrefixesFocused = false }
+                    Button("完成") {
+                        feedbackFocusedField = nil
+                        networkPrefixesFocused = false
+                        deviceAliasFocused = false
+                    }
                 }
             }
     }
@@ -787,25 +901,28 @@ struct AirSIMSettingsView: View {
                 Text("安卓离线时不能确认跨端策略已同步，重连后请核对安卓状态。")
             }
         case .connections:
+            deviceListSection
             Section {
                 link(.mode, "arrow.triangle.branch", detail: selectedMode.title)
                 link(.relay, "cloud", detail: "服务器地址与音频缓冲")
+                link(.status, "waveform.path.ecg")
             }
-            deviceListSection
-            Section { link(.status, "waveform.path.ecg") }
         case .mode:
             Section {
                 ForEach(AirSIMConnectionMode.allCases) { mode in
                     Button { selectMode(mode) } label: {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: modeIcon(mode)).frame(width: 24).foregroundStyle(.blue)
+                        HStack(alignment: .firstTextBaseline, spacing: SettingsRowIcon.spacing) {
+                            SettingsRowIcon(systemName: modeIcon(mode))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(mode.title).foregroundStyle(.primary)
                                 Text(mode.detail).font(.caption).foregroundStyle(.secondary)
                             }
+                            .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
                             if selectedMode == mode { Image(systemName: "checkmark").foregroundStyle(.blue) }
-                        }.padding(.vertical, 6)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .disabled(!AirSIMSettingsPolicy.canSelect(mode, pureLocal: pureLocalEnabled, callBusy: updateCallBusy))
                     .accessibilityIdentifier("settings.mode.\(mode.rawValue)")
@@ -819,7 +936,7 @@ struct AirSIMSettingsView: View {
         case .add:
             Section {
                 Text("先在安卓 AirSIM 打开一次性配对窗口，再选择连接方式。")
-                link(.pairAuto, "wifi", detail: "同一 Wi-Fi 或安卓热点")
+                link(.pairAuto, "wifi", detail: "蓝牙靠近发现或局域网配对 · 同一 Wi-Fi 或安卓热点")
                 link(.pairManual, "network", detail: "手动 IP、Tailscale 或其他 VPN")
                 link(.bluetoothPair, "wave.3.right", detail: "在两端核对安全码")
                 link(.pairDomain, "lock.shield", detail: "试验性 · 需要可信 TLS 证书")
@@ -965,7 +1082,7 @@ struct AirSIMSettingsView: View {
                 link(.widgetGuide, "rectangle.on.rectangle")
             }
         case .networkGuide:
-            guideSection("局域网与热点", steps: ["两台设备连接同一 Wi-Fi，或让 iPhone 连接安卓热点。", "安卓开启一次性配对窗口；自动发现不可用时，使用安卓的 IP 与当前配对端口。", "配对身份验证与音频准备是不同步骤。网关已认证后仍需实测通话。"])
+            guideSection("局域网与热点", steps: ["两台设备连接同一 Wi-Fi，或让 iPhone 连接安卓热点。", "在安卓开启一次性配对，打开两端蓝牙。在自动发现页选择相同编号，核对两端数字后分别确认。", "也可选择局域网发现的设备并输入配对码，或手动填写安卓 IP 和本次配对端口。", "配对身份验证与音频准备是不同步骤。网关已认证后仍需实测通话。"])
             guideSection("Tailscale 与其他 VPN", steps: ["两端加入同一隧道，并允许相互访问。", "填写安卓在 VPN 内的地址，不是 iPhone 的地址。配对端口和控制、音频端口均需可达。", "Tailscale 的 100.64/10 已内置支持，无需打开 AirSIM 云端通话。"])
             Section { link(.pairManual, "network"); link(.localCheck, "stethoscope") }
         case .widgetGuide:
@@ -985,12 +1102,25 @@ struct AirSIMSettingsView: View {
         }
     }
 
+    private var settingsDevices: [AndroidAgentPresentation] {
+        func priority(_ device: AndroidAgentPresentation) -> Int {
+            if device.isCurrent { return 0 }
+            return device.cloudOnline || device.bluetoothOnline || device.vowlanOnline ? 1 : 2
+        }
+        return model.pairedDeviceHistory.sorted { lhs, rhs in
+            let a = priority(lhs), b = priority(rhs)
+            if a != b { return a < b }
+            let order = lhs.deviceName.localizedCaseInsensitiveCompare(rhs.deviceName)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+    }
+
     private var homeSnapshot: AirSIMSettingsHomeSnapshot {
-        let devices = model.pairedDeviceHistory
-        let device = devices.first(where: \.isCurrent) ?? devices.first
-        let connection = model.connectionModePresentation
+        let devices = settingsDevices
+        let device = devices.first
         return AirSIMSettingsHomeSnapshot(deviceID: device?.id,
-            deviceName: device?.deviceName ?? "", connectionDetail: connection.status + " · " + connection.title,
+            deviceName: device?.deviceName ?? "", identity: device.map { SettingsDeviceIdentity($0, model: model) },
+            deviceCount: devices.count,
             battery: device.flatMap { model.androidBattery(for: $0.id) },
             modeTitle: selectedMode.title, version: AppInformation.version,
             pureLocalEnabled: pureLocalEnabled, pureLocalBusy: pureLocalBusy,
@@ -1006,20 +1136,13 @@ struct AirSIMSettingsView: View {
 
     private var deviceListSection: some View {
         Section("已配对设备") {
-            ForEach(model.pairedDeviceHistory) { device in
+            ForEach(settingsDevices) { device in
                 NavigationLink(value: AirSIMSettingsPage.device(device.id)) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(device.deviceName)
-                        HStack(spacing: 6) {
-                            Text(device.isCurrent ? "当前设备" : "已配对")
-                            if !device.cloudOnline && !device.bluetoothOnline && !device.vowlanOnline {
-                                Text("· 离线")
-                            }
-                        }.font(.caption).foregroundStyle(.secondary)
-                    }.padding(.vertical, 4)
+                    SettingsDeviceLabel(name: device.deviceName, identity: SettingsDeviceIdentity(device, model: model))
                 }
+                .accessibilityIdentifier("settings.device.\(device.id)")
             }
-            link(.add, "plus.circle")
+            AirSIMSettingsLink(page: .add, icon: "plus.circle", iconColumnWidth: DeviceBrandMark.listSize)
         }
     }
 
@@ -1027,7 +1150,12 @@ struct AirSIMSettingsView: View {
     private func deviceSections(_ id: String) -> some View {
         if let device = model.pairedDeviceHistory.first(where: { $0.id == id }) {
             Section {
-                Text(device.deviceName).font(.title2.bold())
+                SettingsDeviceLabel(name: device.deviceName, identity: SettingsDeviceIdentity(device, model: model), featured: true)
+                DeviceAliasRow(agentID: id, focused: $deviceAliasFocused)
+            } footer: {
+                Text("名称仅在此 iPhone 上显示。清空后恢复设备上报名称。")
+            }
+            Section {
                 LabeledContent("电量") { AndroidDeviceBatteryLabel(reading: model.androidBattery(for: id)) }
                 LabeledContent("号码", value: device.phoneNumber ?? "运营商未提供号码")
                 LabeledContent("设备配对", value: "已保存")
@@ -1036,7 +1164,10 @@ struct AirSIMSettingsView: View {
                 LabeledContent("蓝牙", value: device.bluetoothOnline ? "在线" : "未连接")
                 LabeledContent("云端", value: device.cloudOnline ? "在线" : "尚未确认在线")
             }
-            Section { link(.deviceInfo(id), "info.circle"); link(.diagnostics, "stethoscope") }
+            Section {
+                link(.deviceInfo(id), "info.circle")
+                link(.diagnostics, "stethoscope")
+            }
             Section {
                 Button("忘记此设备", role: .destructive) { deviceDeletionError = nil; deletingDevice = device }
                     .disabled(deviceDeletionInProgress || updateCallBusy)

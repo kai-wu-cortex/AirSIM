@@ -104,7 +104,8 @@ for showNumbers in [true, false] {
  precondition(size == (showNumbers ? 4 : 6))
  for page in 0..<LiveActivityAgentPaging.pageCount(for: agents.count, pageSize:size) {
     let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents, currentID:"agent-99",
-                                             page:page, signals:currentSignals, showNumbers:showNumbers)
+                                             page:page, signals:currentSignals, showNumbers:showNumbers,
+                                             brandID: { $0.id == "agent-99" ? "xiaomi" : "samsung" })
     precondition((snapshot.currentSIMSignals ?? snapshot.agents.first(where: \.isCurrent)?.simSignals)?.first?.phoneNumber == "13800000000")
     precondition(snapshot.page == page && snapshot.pageSize == size)
     precondition(snapshot.agents.count == min(size, agents.count - page * size))
@@ -113,6 +114,8 @@ for showNumbers in [true, false] {
     let data = try JSONEncoder().encode(published(snapshot, showNumbers:showNumbers, privacy:false))
     precondition(data.count < 4096, "100 paired devices must not expand each ActivityKit update")
     let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from:data)
+    precondition(decoded.agentBrandID == "xiaomi")
+    precondition(decoded.agents?.allSatisfy { $0.brandID == ($0.id == "agent-99" ? "xiaomi" : "samsung") } == true)
     precondition(decoded.agentsArePage == true && decoded.agents?.map(\.id) == snapshot.agents.map(\.id))
     precondition(decoded.agentPageSize == size)
  }
@@ -132,7 +135,8 @@ for (showNumbers, privacy) in [(true,false),(true,true),(false,false)] {
     var maxBytes = 0
     for page in 0..<LiveActivityAgentPaging.pageCount(for:agents.count, pageSize:size) {
         let snapshot = LiveActivityAgentSnapshot(agent:nil, pairedAgentCount:agents.count, agents:agents,
-                                                 currentID:"agent-99", page:page, signals:largestSignals, showNumbers:showNumbers)
+                                                 currentID:"agent-99", page:page, signals:largestSignals, showNumbers:showNumbers,
+                                                 brandID: { _ in "motorola" })
         let state = published(snapshot, showNumbers:showNumbers, privacy:privacy)
         let data = try JSONEncoder().encode(state)
         maxBytes = max(maxBytes, data.count)

@@ -65,6 +65,8 @@ struct SMSMessage {
     var timestamp = Date()
     var simSlot: String?
     var receivedAtMS: Int64?
+    var simSubID: Int?
+    var simNumber: String?
     var isOutgoing = false
 }
 enum IncomingSMSNotificationTarget {
@@ -270,6 +272,14 @@ enum IncomingSMSNotificationTarget {
         let next = carrier("next", "10000", text, 4)
         receive(next)
         check(next.sound != nil && !center.removed.contains("paired"), "a consumed preview cannot hide a new SMS")
+        let previousCount = center.requests.count
+        for (id, sender, subID) in [("lineA", "10000", 41), ("lineB", "中国电信", 42)] {
+            let sms = SMSMessage(id: id, sourceAgentID: "redmi", deliveryID: id,
+                                 content: "双卡同文", sender: sender, simSubID: subID)
+            n.notify(message: sms, displayName: sender, appIsActive: false)
+        }
+        check(center.requests.count == previousCount + 2,
+              "two subscriptions with missing slot labels cannot suppress each other's alerts")
         print("Notification ownership: \(count) checks passed")
     }
 }

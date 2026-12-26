@@ -425,10 +425,18 @@ struct AndroidAgentPresentation: Equatable, Identifiable, Sendable {
     /// Pairing history remains visible when a transport drops an idle peer.
     /// Missing live data is explicitly offline, never an authorization to route a call.
     static func retainingSavedDevices(_ live: [Self], records: [PairedAndroidDeviceRecord]) -> [Self] {
-        var result = live
-        var ids = Set(live.map(\.id))
+        // A display alias is local presentation state and must win over the
+        // hardware name supplied by whichever transport is currently live.
+        let byID = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var result = live.map { item in
+            guard let record = byID[item.id] else { return item }
+            return .init(id: item.id, deviceName: record.displayName, phoneNumber: item.phoneNumber,
+                agentKind: item.agentKind, cloudOnline: item.cloudOnline, vowlanOnline: item.vowlanOnline,
+                bluetoothOnline: item.bluetoothOnline, isCurrent: item.isCurrent)
+        }
+        var ids = Set(result.map(\.id))
         for record in records where ids.insert(record.id).inserted {
-            result.append(.init(id: record.id, deviceName: record.deviceName, phoneNumber: nil,
+            result.append(.init(id: record.id, deviceName: record.displayName, phoneNumber: nil,
                 agentKind: record.agentKind, cloudOnline: false, vowlanOnline: false,
                 bluetoothOnline: false, isCurrent: false))
         }
@@ -501,6 +509,10 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
     var simSlot: String? = nil
     /// Actual Android arrival time. It does not participate in identity or timeline ordering.
     var receivedAtMS: Int64? = nil
+    /// Line metadata observed on Android when the message arrived or was sent.
+    var simSubID: Int? = nil
+    var simNumber: String? = nil
+    var simCarrier: String? = nil
 
     var receiptDate: Date {
         SMSAlertFreshness.receiptDate(timestamp: timestamp, receivedAtMS: receivedAtMS)
@@ -514,7 +526,7 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
         guard !isOutgoing, deliveryID?.isEmpty == false, content.last == "\0" else { return self }
         return Self(sender: sender, content: SMSCarrierDelivery.unpadded(content), code: code, timestamp: timestamp,
                     deliveryID: deliveryID, direction: direction, sourceAgentID: sourceAgentID, simSlot: simSlot,
-                    receivedAtMS: receivedAtMS)
+                    receivedAtMS: receivedAtMS, simSubID: simSubID, simNumber: simNumber, simCarrier: simCarrier)
     }
 
     var simDeliveryLabel: String {
@@ -525,7 +537,41 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
     /// 新版 Agent 用 delivery_id 对齐 APNs 与本地同步；旧版仍回退到内容指纹。
     var id: String {
         if let deliveryID, !deliveryID.isEmpty { return scopedIdentity("delivery:\(deliveryID)") }
-        return scopedIdentity("\(sender)\u{0}\(timestamp.timeIntervalSince1970)\u{0}\(content)\u{0}\(direction?.rawValue ?? SMSDirection.incoming.rawValue)")
+        return legacyIdentity(time: String(timestamp.timeIntervalSince1970)) + (lineKeys.first ?? "")
+    }
+
+    /// Legacy and locally sent messages have no delivery ID. Two SIMs can
+    /// exchange the same text with one short code within the same second.
+    var legacyKey: String {
+        legacyBase + (lineKeys.first ?? "")
+    }
+
+    /// A later Agent can provide an ID and line metadata that the original
+    /// legacy row lacked. Look up those aliases but only write the strongest
+    /// fingerprint so that two known lines never share a marker.
+    var legacyAliases: [String] {
+        let base = legacyBase
+        return lineKeys.map { base + $0 } + [base]
+    }
+
+    fileprivate var legacyBase: String {
+        legacyIdentity(time: String(Int64(timestamp.timeIntervalSince1970.rounded(.down))))
+    }
+
+    private func legacyIdentity(time: String) -> String {
+        scopedIdentity("\(sender)\u{0}\(time)\u{0}\(content)\u{0}\(direction?.rawValue ?? SMSDirection.incoming.rawValue)")
+    }
+
+    private var lineKeys: [String] {
+        var keys: [String] = []
+        if let number = SMSLineSnapshot.numberKey(simNumber) { keys.append("\u{0}number:\(number)") }
+        if let simSubID { keys.append("\u{0}sub:\(simSubID)") }
+        if let slot = E2ESMSPush.simSlot(simSlot) { keys.append("\u{0}slot:\(slot)") }
+        return keys
+    }
+
+    var lineSnapshot: SMSLineSnapshot {
+        SMSLineSnapshot(slot: simSlot, subID: simSubID, number: simNumber, carrier: simCarrier)
     }
 
     func scopedIdentity(_ value: String) -> String {
@@ -539,6 +585,25 @@ struct SMSMessage: Codable, Equatable, Sendable, Identifiable {
         case sourceAgentID = "source_agent_id"
         case simSlot = "sim_slot"
         case receivedAtMS = "received_at_ms"
+        case simSubID = "sim_sub_id"
+        case simNumber = "sim_number"
+        case simCarrier = "sim_carrier"
+    }
+}
+
+extension SMSMessage {
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        let line = try SMSLineSnapshot(from: decoder)
+        self.init(sender: try data.decode(String.self, forKey: .sender),
+                  content: try data.decode(String.self, forKey: .content),
+                  code: try data.decodeIfPresent(String.self, forKey: .code),
+                  timestamp: try data.decode(Date.self, forKey: .timestamp),
+                  deliveryID: try data.decodeIfPresent(String.self, forKey: .deliveryID),
+                  direction: try data.decodeIfPresent(SMSDirection.self, forKey: .direction),
+                  sourceAgentID: try data.decodeIfPresent(String.self, forKey: .sourceAgentID),
+                  simSlot: line.slot, receivedAtMS: try data.decodeIfPresent(Int64.self, forKey: .receivedAtMS),
+                  simSubID: line.subID, simNumber: line.number, simCarrier: line.carrier)
     }
 }
 
@@ -553,7 +618,8 @@ struct SMSCarrierCopies {
         var byKey: [SMSCarrierDelivery.Key: [SMSCarrierDelivery]] = [:]
         for message in messages where !message.isOutgoing && message.deliveryID?.isEmpty == false {
             guard let item = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.id,
-                sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
+                sender: message.sender, content: message.content, timestamp: message.timestamp,
+                simSlot: message.simSlot, simSubID: message.simSubID, simNumber: message.simNumber)
             else { continue }
             byID[message.id] = message
             byKey[item.key, default: []].append(item)
@@ -585,32 +651,37 @@ enum SMSHistoryPolicy {
     /// Legacy IDs contain subsecond Date values, while old ISO8601 files persist whole seconds.
     /// Prefer authoritative delivery IDs without multiplying the same legacy record on each save.
     static func deduplicated(_ records: [SMSMessage]) -> [SMSMessage] {
-        func legacyKey(_ message: SMSMessage) -> String {
-            message.scopedIdentity("\(message.sender)\u{0}\(Int64(message.timestamp.timeIntervalSince1970.rounded(.down)))\u{0}\(message.content)\u{0}\(message.direction?.rawValue ?? "incoming")")
-        }
         func preservingSIMLine(_ incoming: SMSMessage, _ existing: SMSMessage?) -> SMSMessage {
+            guard let existing else { return incoming }
             // A corrected native row can be replayed under the notification's
             // ID. A late copy of the old push must not undo its reply address.
-            if let existing, !existing.isOutgoing, !incoming.isOutgoing,
+            if !existing.isOutgoing, !incoming.isOutgoing,
                SMSCarrierDelivery.isPreview(incoming.sender, of: existing.sender) { return existing }
             var merged = incoming
-            if (merged.receivedAtMS ?? 0) <= 0 { merged.receivedAtMS = existing?.receivedAtMS }
-            let incomingLine = incoming.simSlot?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if incomingLine?.isEmpty != false,
-               let existingLine = existing?.simSlot?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !existingLine.isEmpty {
-                // APNs may omit a unique line label; do not erase the Agent copy's label.
-                merged.simSlot = existingLine
-            }
+            if (merged.receivedAtMS ?? 0) <= 0 { merged.receivedAtMS = existing.receivedAtMS }
+            let line = existing.lineSnapshot.enriched(with: incoming.lineSnapshot)
+            merged.simSlot = line.slot
+            merged.simSubID = line.subID
+            merged.simNumber = line.number
+            merged.simCarrier = line.carrier
             return merged
         }
-        let authoritativeLegacyKeys = Set(records.filter { $0.deliveryID?.isEmpty == false }.map(legacyKey))
+        // Most incoming batches are all stable IDs. Build legacy fingerprints
+        // only for records that can actually replace a legacy row.
+        let legacyBases = Set(records.lazy.filter { $0.deliveryID?.isEmpty != false }.map(\.legacyBase))
+        var authoritativeLegacyKeys = Set<String>()
+        if !legacyBases.isEmpty {
+            for record in records where record.deliveryID?.isEmpty == false && legacyBases.contains(record.legacyBase) {
+                authoritativeLegacyKeys.formUnion(record.legacyAliases)
+            }
+        }
         var byID: [String: SMSMessage] = [:]
         for message in records {
-            let legacy = legacyKey(message)
             if message.deliveryID?.isEmpty != false {
+                let legacy = message.legacyKey
                 if authoritativeLegacyKeys.contains(legacy) { continue }
-                byID["legacy:" + legacy] = message
+                let id = "legacy:" + legacy
+                byID[id] = preservingSIMLine(message, byID[id])
             } else {
                 byID[message.id] = preservingSIMLine(message, byID[message.id])
             }
@@ -625,8 +696,12 @@ enum SMSHistoryPolicy {
         to messages: [SMSMessage],
         limit: Int,
         sourceAgentID: String? = nil,
-        simSlot: String? = nil
+        simSlot: String? = nil,
+        simSubID: Int? = nil,
+        simNumber: String? = nil,
+        simCarrier: String? = nil
     ) -> [SMSMessage] {
+        let line = SMSLineSnapshot(slot: simSlot, subID: simSubID, number: simNumber, carrier: simCarrier)
         let sentMessage = SMSMessage(
             sender: recipient,
             content: content,
@@ -635,7 +710,10 @@ enum SMSHistoryPolicy {
             deliveryID: nil,
             direction: .outgoing,
             sourceAgentID: sourceAgentID,
-            simSlot: simSlot
+            simSlot: line.slot,
+            simSubID: line.subID,
+            simNumber: line.number,
+            simCarrier: line.carrier
         )
         return Array((messages + [sentMessage])
             .sorted { $0.timestamp > $1.timestamp }

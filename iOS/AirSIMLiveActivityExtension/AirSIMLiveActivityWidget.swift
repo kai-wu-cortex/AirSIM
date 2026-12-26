@@ -25,7 +25,7 @@ struct AirSIMLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     if usesAgentList(state) {
-                        agentListBrandMark
+                        agentListBrandMark(state)
                             .padding(.top, 2)
                             .padding(.leading, 2)
                     } else {
@@ -66,11 +66,11 @@ struct AirSIMLiveActivityWidget: Widget {
                     }
                 }
             } compactLeading: {
-                compactLeadingView(state)
+                deviceIdentity(state, size: 18)
             } compactTrailing: {
                 compactTrailingView(state)
             } minimal: {
-                LiveActivityConnectionIcon(mark: connectionMark(for: state), size: 14)
+                deviceIdentity(state, size: 16)
             }
             .keylineTint(connectionMark(for: state).color)
         }
@@ -98,10 +98,17 @@ struct AirSIMLiveActivityWidget: Widget {
     }
 
     @ViewBuilder
-    private func compactLeadingView(
-        _ state: AirSIMCallActivityAttributes.ContentState
+    private func deviceIdentity(
+        _ state: AirSIMCallActivityAttributes.ContentState, size: CGFloat
     ) -> some View {
-        LiveActivityConnectionIcon(mark: connectionMark(for: state), size: 17)
+        let mark = LiveActivityConnectionMark.resolve(state)
+        if let brand = state.currentDeviceBrand {
+            DeviceBrandMark(brand: brand, size: size)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel([state.agentDeviceName, mark.title].compactMap { $0 }.joined(separator: "，"))
+        } else {
+            LiveActivityConnectionIcon(mark: connectionMark(for: state), size: size)
+        }
     }
 
     @ViewBuilder
@@ -210,13 +217,19 @@ struct AirSIMLiveActivityWidget: Widget {
         }
     }
 
-    private var agentListBrandMark: some View {
-        Text("AirSIM")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .allowsTightening(true)
+    private func agentListBrandMark(_ state: AirSIMCallActivityAttributes.ContentState) -> some View {
+        HStack(spacing: 4) {
+            // Keep the selected phone visible when browsing a different page.
+            if state.currentDeviceBrand != nil, !displayAgents(state).contains(where: \.isCurrent) {
+                deviceIdentity(state, size: 14)
+            }
+            Text("AirSIM")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .allowsTightening(true)
+        }
     }
 
     private func agentListCount(
@@ -289,7 +302,7 @@ struct AirSIMLiveActivityWidget: Widget {
             vowlanOnline: vowlanIsOnline(state),
             bluetoothOnline: bluetoothIsOnline(state),
             cloudOnline: cloudIsOnline(state),
-            isCurrent: true, simSignals: state.agentSIMSignals
+            isCurrent: true, simSignals: state.agentSIMSignals, brandID: state.agentBrandID
         )]
     }
 
@@ -299,7 +312,7 @@ struct AirSIMLiveActivityWidget: Widget {
         let agents = displayAgents(state)
         return VStack(spacing: 3) {
             HStack(spacing: 8) {
-                agentListBrandMark
+                agentListBrandMark(state)
                 Spacer(minLength: 4)
                 agentListCount(state)
             }
@@ -450,7 +463,7 @@ struct AirSIMLiveActivityWidget: Widget {
             if let count = state.pairedAgentCount, count > 1 {
                 Text("\(count) 台")
             } else {
-                Image(systemName: state.phase == .cloudStandby ? "icloud.fill" : "smartphone")
+                deviceIdentity(state, size: 18)
             }
         }
         .font(.caption.weight(.semibold))
@@ -461,11 +474,7 @@ struct AirSIMLiveActivityWidget: Widget {
         _ state: AirSIMCallActivityAttributes.ContentState
     ) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "smartphone")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
-                .frame(width: 26, height: 26)
-                .background(Color.green.opacity(0.16), in: Circle())
+            deviceIdentity(state, size: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {

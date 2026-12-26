@@ -42,10 +42,12 @@ enum E2ESMS {
         /// The receiving SIM ("SIM 1"), which plaintext pushes carry in clear. Older Android
         /// builds leave it out.
         var simSlot: String? = nil
+        var simSubID: Int? = nil
+        var simNumber: String? = nil
+        var simCarrier: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case sender, content, timestamp, truncated
-            case simSlot = "sim_slot"
         }
     }
 
@@ -109,5 +111,90 @@ enum E2ESMS {
     private static func isBase64URL(_ byte: UInt8) -> Bool {
         (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte) || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
             || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) || byte == UInt8(ascii: "-") || byte == UInt8(ascii: "_")
+    }
+}
+
+extension E2ESMS.Plaintext {
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        let line = try SMSLineSnapshot(from: decoder)
+        self.init(sender: try data.decode(String.self, forKey: .sender),
+                  content: try data.decode(String.self, forKey: .content),
+                  timestamp: try data.decode(String.self, forKey: .timestamp),
+                  truncated: try data.decode(Bool.self, forKey: .truncated),
+                  simSlot: E2ESMSPush.simSlot(line.slot), simSubID: line.subID,
+                  simNumber: line.number, simCarrier: line.carrier)
+    }
+}
+
+/// The Android line at delivery time. An invalid optional field must never
+/// prevent opening a valid SMS or loading the rest of the inbox.
+struct SMSLineSnapshot: Decodable, Equatable, Sendable {
+    let slot: String?
+    let subID: Int?
+    let number: String?
+    let carrier: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case slot = "sim_slot"
+        case subID = "sim_sub_id"
+        case number = "sim_number"
+        case carrier = "sim_carrier"
+    }
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(slot: try? data.decode(String.self, forKey: .slot),
+                  subID: try? data.decode(Int.self, forKey: .subID),
+                  number: try? data.decode(String.self, forKey: .number),
+                  carrier: try? data.decode(String.self, forKey: .carrier))
+    }
+
+    init(slot: String?, subID: Int?, number: String?, carrier: String?) {
+        self.slot = slot // preserve opaque legacy labels on disk
+        self.subID = subID.flatMap { (0..<Int(Int32.max)).contains($0) ? $0 : nil }
+        self.number = Self.numberKey(number) == nil ? nil : number?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.carrier = carrier.flatMap {
+            let label = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty, label.utf8.count <= 256,
+                  label.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return label
+        }
+    }
+
+    /// Compare a complete line number, never a suffix or a masked placeholder.
+    static func numberKey(_ number: String?) -> String? {
+        guard let raw = number?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.utf8.count <= 64 else { return nil }
+        let digits = raw.filter { !" ()-.".contains($0) }
+        let value = digits.hasPrefix("+") ? digits.dropFirst() : digits[...]
+        guard (7...20).contains(value.utf8.count), value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        if digits.range(of: #"^(?:\+86|0086|86)1[3-9][0-9]{9}$"#, options: .regularExpression) != nil {
+            return String(value.suffix(11))
+        }
+        return digits
+    }
+
+    func conflicts(with other: Self) -> Bool {
+        if let subID, let peer = other.subID, subID != peer { return true }
+        if let key = Self.numberKey(number), let peer = Self.numberKey(other.number), key != peer { return true }
+        if let label = E2ESMSPush.simSlot(slot), let peer = E2ESMSPush.simSlot(other.slot), label != peer { return true }
+        return false
+    }
+
+    /// A late slot-only APNs copy must not replace a confirmed number or
+    /// subscription. Never assemble a line from conflicting observations.
+    func enriched(with other: Self) -> Self {
+        if conflicts(with: other) {
+            return other.evidence > evidence ? other : self
+        }
+        let label = E2ESMSPush.simSlot(slot) ?? E2ESMSPush.simSlot(other.slot)
+        let previous = slot?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self(slot: label ?? (previous?.isEmpty == false ? previous : other.slot),
+                    subID: subID ?? other.subID, number: number ?? other.number, carrier: carrier ?? other.carrier)
+    }
+
+    private var evidence: Int {
+        (number == nil ? 0 : 4) + (subID == nil ? 0 : 2) + (E2ESMSPush.simSlot(slot) == nil ? 0 : 1)
     }
 }

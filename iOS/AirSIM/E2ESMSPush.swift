@@ -172,7 +172,7 @@ struct SMSCarrierDelivery: Equatable, Sendable {
     let deliveryID: String
     let timestamp: Date
     let isPreview: Bool
-    private let slot: String?
+    private let line: SMSLineSnapshot
 
     static func isPreview(_ sender: String, of number: String) -> Bool {
         carriers[number] == sender
@@ -186,7 +186,8 @@ struct SMSCarrierDelivery: Equatable, Sendable {
     }
 
     init?(agentID: String?, deliveryID: String?, sender: String, content: String,
-          timestamp: Date, simSlot: String?, truncated: Bool = false) {
+          timestamp: Date, simSlot: String?, simSubID: Int? = nil, simNumber: String? = nil,
+          truncated: Bool = false) {
         guard !truncated, let agentID, !agentID.isEmpty, let deliveryID, !deliveryID.isEmpty else { return nil }
         let carrier = Self.carriers[sender]
         guard carrier != nil || Self.carriers.values.contains(sender) else { return nil }
@@ -200,15 +201,19 @@ struct SMSCarrierDelivery: Equatable, Sendable {
         key = Key(agent: agentID, carrier: carrier ?? sender, bodyDigest: Data(SHA256.hash(data: Data(body.utf8))))
         self.deliveryID = deliveryID
         self.timestamp = timestamp
-        slot = E2ESMSPush.simSlot(simSlot)
+        line = SMSLineSnapshot(slot: E2ESMSPush.simSlot(simSlot), subID: simSubID, number: simNumber, carrier: nil)
     }
 
     init?(info: [AnyHashable: Any], outcome: E2ESMSPush.Outcome) {
         guard info["event"] as? String == "incoming_sms" else { return nil }
         let sender: String, body: String, time: String, slot: String?, truncated: Bool
+        var subID: Int?
+        var number: String?
         switch outcome {
         case .decrypted(let sms):
             (sender, body, time, slot, truncated) = (sms.sender, sms.content, sms.timestamp, sms.simSlot, sms.truncated)
+            subID = sms.simSubID
+            number = sms.simNumber
         case .plaintext:
             guard let from = info["sender"] as? String, let content = info["content"] as? String,
                   let date = info["timestamp"] as? String else { return nil }
@@ -220,14 +225,15 @@ struct SMSCarrierDelivery: Equatable, Sendable {
         guard Self.carriers[sender] != nil || Self.carriers.values.contains(sender) else { return nil }
         guard let date = E2ESMSPush.parseTimestamp(time) else { return nil }
         self.init(agentID: info["agent_id"] as? String, deliveryID: info["delivery_id"] as? String,
-                  sender: sender, content: body, timestamp: date, simSlot: slot, truncated: truncated)
+                  sender: sender, content: body, timestamp: date, simSlot: slot, simSubID: subID,
+                  simNumber: number, truncated: truncated)
     }
 
     private func matches(_ other: Self) -> Bool {
         // Compare the original SMS times, not the order or delay of APNs.
         key == other.key && deliveryID != other.deliveryID && isPreview != other.isPreview
             && abs(timestamp.timeIntervalSince(other.timestamp)) <= 6
-            && (slot == nil || other.slot == nil || slot == other.slot)
+            && !line.conflicts(with: other.line)
     }
 
     /// Require a unique match in both directions, including dual-SIM bursts.

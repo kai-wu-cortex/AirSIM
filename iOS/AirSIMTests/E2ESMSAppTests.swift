@@ -16,6 +16,24 @@ final class SMSNotificationReadTests: XCTestCase {
                    deliveryID: delivery, direction: .incoming, sourceAgentID: agent)
     }
 
+    func testPendingNotificationTargetsDeliveryWithoutPersistingLegacyBody() throws {
+        let suite = "AirSIM.PendingSMS.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var sms = localMessage()
+        IncomingSMSPresentationRequest.markPending(sender: sms.sender, message: sms, defaults: defaults)
+        XCTAssertEqual(IncomingSMSPresentationRequest.consumeTarget(defaults: defaults)?.messageID, sms.id)
+        XCTAssertNil(IncomingSMSPresentationRequest.consumeTarget(defaults: defaults))
+        sms.deliveryID = nil
+        IncomingSMSPresentationRequest.markPending(sender: sms.sender, message: sms, defaults: defaults)
+        XCTAssertFalse(defaults.persistentDomain(forName: suite)?.values.contains {
+            ($0 as? String)?.contains(sms.content) == true
+        } ?? false)
+        let legacy = try XCTUnwrap(IncomingSMSPresentationRequest.consumeTarget(defaults: defaults))
+        XCTAssertEqual(legacy.sender, sms.sender)
+        XCTAssertNil(legacy.messageID)
+    }
+
     func testLocalNotificationOpensExactStoredMessageAndPersistsReadAcrossRestart() throws {
         try withHistory { store, directory in
             let opened = localMessage()
@@ -314,6 +332,63 @@ final class E2ESMSAppTests: XCTestCase {
         var plain = E2ESMSFixture.plaintextPush(agentID: "android-B")
         plain["sim_slot"] = "SIM 1"
         XCTAssertEqual(try IncomingRemoteSMS(userInfo: plain, keyStore: E2ESMSFixture.store()).simSlot, "SIM 1")
+    }
+
+    func testSameLineSnapshotFromSealedPushLocalSyncAndBluetooth() throws {
+        let body = #"{"sender":"10086","content":"fixture","timestamp":"2026-11-03T08:00:00Z","truncated":false,"sim_slot":"SIM 2","sim_sub_id":0,"sim_number":"+8613800000002","sim_carrier":"移动"}"#
+        var sealed = try E2ESMSFixture.sealedPush(body)
+        sealed["sim_slot"] = "SIM 1"
+        sealed["sim_sub_id"] = 42
+        sealed["sim_number"] = "13800000001"
+        sealed["sim_carrier"] = "untrusted"
+        let pushed = try IncomingRemoteSMS(userInfo: sealed, keyStore: E2ESMSFixture.store()).message
+        XCTAssertEqual(pushed.simSlot, "SIM 2")
+        XCTAssertEqual(pushed.simSubID, 0)
+        XCTAssertEqual(pushed.simNumber, "+8613800000002")
+        XCTAssertEqual(pushed.simCarrier, "移动")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let local = try decoder.decode(SMSMessage.self, from: Data(body.utf8))
+        XCTAssertEqual(local.lineSnapshot, pushed.lineSnapshot)
+        let ble = VoBLEAndroidSMS(body: try XCTUnwrap(E2ESMSFixture.json(body) as? [String: Any]))
+        XCTAssertEqual(ble.simSubID, pushed.simSubID)
+        XCTAssertEqual(ble.simSlot, pushed.simSlot)
+        XCTAssertEqual(ble.simNumber, pushed.simNumber)
+        XCTAssertEqual(ble.simCarrier, pushed.simCarrier)
+        let restored = try JSONDecoder().decode(SMSMessage.self, from: JSONEncoder().encode(pushed))
+        XCTAssertEqual(restored, pushed)
+    }
+
+    func testLegacyPushCannotAcquireUnsealedSubscriptionOrNumber() throws {
+        for var push in [try E2ESMSFixture.push(), E2ESMSFixture.plaintextPush(agentID: "android-B")] {
+            push["sim_sub_id"] = 9
+            push["sim_number"] = "+12025550101"
+            push["sim_carrier"] = "untrusted"
+            let message = try IncomingRemoteSMS(userInfo: push, keyStore: E2ESMSFixture.store()).message
+            XCTAssertNil(message.simSubID)
+            XCTAssertNil(message.simNumber)
+            XCTAssertNil(message.simCarrier)
+        }
+    }
+
+    func testInvalidLineFieldsDoNotDropAnOtherwiseValidSMS() throws {
+        for sub in ["-1", "2147483647", "true", "1.25", #""1""#, "null"] {
+            let body = #"{"sender":"10086","content":"fixture","timestamp":"2026-11-03T08:00:00Z","truncated":false,"sim_slot":true,"sim_sub_id":\#(sub),"sim_number":"138****0002","sim_carrier":"  "}"#
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let local = try decoder.decode(SMSMessage.self, from: Data(body.utf8))
+            let push = try IncomingRemoteSMS(userInfo: E2ESMSFixture.sealedPush(body), keyStore: E2ESMSFixture.store())
+            XCTAssertEqual(push.message.lineSnapshot, local.lineSnapshot)
+            XCTAssertEqual(push.message.content, "fixture")
+            XCTAssertNil(local.simSlot)
+            XCTAssertNil(local.simSubID)
+            XCTAssertNil(local.simNumber)
+            XCTAssertNil(local.simCarrier)
+            let ble = VoBLEAndroidSMS(body: try XCTUnwrap(E2ESMSFixture.json(body) as? [String: Any]))
+            XCTAssertNil(ble.simSubID)
+            XCTAssertNil(ble.simNumber)
+            XCTAssertNil(ble.simCarrier)
+        }
     }
 
     func testRegistrationNeverEncodesE2EKey() throws {

@@ -917,6 +917,9 @@ struct IncomingRemoteSMS: Equatable, Sendable {
     let receivedAtMS: Int64?
     let contentTruncated: Bool
     let simSlot: String?
+    let simSubID: Int?
+    let simNumber: String?
+    let simCarrier: String?
     let carrierDelivery: SMSCarrierDelivery?
 
     /// End-to-end encrypted pushes (issue #24) are opened with the agent's stored key; a plaintext
@@ -958,6 +961,10 @@ struct IncomingRemoteSMS: Equatable, Sendable {
         } else {
             simSlot = Self.nonEmpty(userInfo["sim_slot"] as? String)
         }
+        // These values are never part of a plaintext Relay envelope.
+        simSubID = decrypted?.simSubID
+        simNumber = decrypted?.simNumber
+        simCarrier = decrypted?.simCarrier
     }
 
     var message: SMSMessage {
@@ -970,7 +977,10 @@ struct IncomingRemoteSMS: Equatable, Sendable {
             direction: .incoming,
             sourceAgentID: agentID,
             simSlot: simSlot,
-            receivedAtMS: receivedAtMS
+            receivedAtMS: receivedAtMS,
+            simSubID: simSubID,
+            simNumber: simNumber,
+            simCarrier: simCarrier
         )
     }
 

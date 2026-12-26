@@ -71,6 +71,7 @@ enum LiveActivityAgentOrder {
 
 struct LiveActivityAgentSnapshot: Equatable {
     let deviceName: String?
+    let deviceBrandID: String?
     let phoneNumber: String?
     let agentKind: String?
     let pairedAgentCount: Int
@@ -91,13 +92,15 @@ struct LiveActivityAgentSnapshot: Equatable {
         page: Int = 0,
         revealingAgentID: String? = nil,
         signals: [String: [SIMSignalSummary]] = [:],
-        showNumbers: Bool = true
+        showNumbers: Bool = true,
+        brandID: (AndroidAgentPresentation) -> String? = { _ in nil }
     ) {
         let current = agent
             ?? agents.first(where: { $0.id == currentID })
             ?? agents.first(where: \.isCurrent)
             ?? agents.first
         deviceName = current?.deviceName
+        deviceBrandID = current.flatMap(brandID)
         phoneNumber = current?.phoneNumber
         agentKind = current?.agentKind
         self.pairedAgentCount = pairedAgentCount
@@ -137,7 +140,8 @@ struct LiveActivityAgentSnapshot: Equatable {
                 isCurrent: value.id == current?.id,
                 simSignals: signals[value.id]?.map { sim in
                     sim.signal?.lastKnownLevel(at: now) == nil ? sim.withoutSignal : sim
-                }
+                },
+                brandID: brandID(value)
             )
         }
         // The visible current row already supplies the compact island's SIMs.
@@ -174,6 +178,7 @@ enum LiveActivityStateBuilder {
                 phase: .offline,
                 startedAt: idleStartedAt,
                 agentDeviceName: agent?.deviceName,
+                agentBrandID: agent?.deviceBrandID,
                 agentPhoneNumber: agent?.phoneNumber,
                 agentKind: agent?.agentKind,
                 pairedAgentCount: agent?.pairedAgentCount,
@@ -206,6 +211,7 @@ enum LiveActivityStateBuilder {
             downloadBytesPerSecond: nil,
             uploadBytesPerSecond: nil,
             agentDeviceName: agent?.deviceName,
+            agentBrandID: agent?.deviceBrandID,
             agentPhoneNumber: agent?.phoneNumber,
             agentKind: agent?.agentKind,
             pairedAgentCount: agent?.pairedAgentCount,

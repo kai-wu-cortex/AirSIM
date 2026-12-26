@@ -18,5 +18,16 @@ for name in ('E2ESMS.swift','E2ESMSPush.swift','E2EKeyStore.swift','E2EPairing.s
     (source/name).write_text((root/'AirSIM'/name).read_text())
 for name in ('E2ESMSTests.swift','E2ESMSKeyContinuityTests.swift'):
     (tests/name).write_text((root/'AirSIMTests'/name).read_text().replace('@testable import AirSIM','@testable import SMSCore'))
+# Exercise the app's actual SMS transport decoders without loading CallKit or CoreBluetooth.
+models=(root/'AirSIM/APIModels.swift').read_text()
+push=(root/'AirSIM/VoIPPushController.swift').read_text()
+ble=(root/'AirSIM/VoBLECentralController.swift').read_text()
+(source/'Transports.swift').write_text('import Foundation\n'+
+    models[models.index('enum SMSDirection:'):models.index('struct SMSStatus:')]+
+    push[push.index('enum RemoteSMSPushError:'):push.index('@MainActor\nfinal class VoIPPushController')]+
+    ble[ble.index('struct VoBLEAndroidSMS:'):ble.index('enum VoBLECentralError:')])
+app=(root/'AirSIMTests/E2ESMSAppTests.swift').read_text()
+(tests/'TransportTests.swift').write_text('import XCTest\n@testable import SMSCore\nfinal class TransportTests: XCTestCase {\n'+
+    app[app.index('    func testPushDecryptsVector()'):app.index('    func testRegistrationNeverEncodesE2EKey()')]+'}\n')
 PY
 swift test --package-path "$OUT"

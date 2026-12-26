@@ -71,9 +71,9 @@
 		<string>_airsim-vowlan._tcp</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>用于连接 Android AirSIM Agent，并通过蓝牙传输通话控制和加密语音。</string>
+	<string>用于在配对时发现附近的安卓手机，以及通过蓝牙传输通话控制和加密语音。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于在三星热点内发现并安全配对 AirSIM 电话桥。</string>
+	<string>用于通过同一 Wi-Fi 或安卓热点发现并配对 AirSIM 设备，传输通话和短信。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于 AirSIM 的局域网、蓝牙和云端语音通话。手动开启录音后，双方的通话音频会保存在此 iPhone 上。</string>
 	<key>NSSupportsLiveActivities</key>

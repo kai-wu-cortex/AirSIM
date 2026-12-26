@@ -320,6 +320,14 @@ enum ModuleConnectivityPolicy {
     }
 }
 
+extension AndroidSIMSlot {
+    func smsLine(agentID: String) -> SMSReplyLine {
+        SMSReplyLine(agentID: agentID, accountID: id, number: SMSLineSnapshot.numberKey(displayNumber),
+                     subID: subID.flatMap { (0..<Int(Int32.max)).contains($0) ? $0 : nil },
+                     slot: E2ESMSPush.simSlot(displaySlotTitle))
+    }
+}
+
 /// 移动端 App 的主状态中心：前台轮询模块代理并驱动五个主要页面。
 @MainActor
 final class AppModel: ObservableObject {
@@ -398,7 +406,7 @@ final class AppModel: ObservableObject {
     })
     private var localDirectoryRefresh: Task<Void, Never>?
     private var localDirectoryRefreshPending = false
-    @Published private(set) var pairedDeviceRecords = PairedAndroidDeviceStore.records()
+    @Published private(set) var pairedDeviceRecords: [PairedAndroidDeviceRecord]
     let incomingNotifier = IncomingCallNotifier.shared
     let incomingSMSNotifier = IncomingSMSNotifier()
     let liveActivity: LiveActivityController
@@ -1304,13 +1312,23 @@ final class AppModel: ObservableObject {
         androidAgentPresentations(discoveredAgents: vowlan.discoveredAgents)
     }
 
+    /// Resolve against the paired identity, before a display alias can suggest another brand.
+    func deviceBrand(for device: AndroidAgentPresentation) -> DeviceBrand {
+        let local = localDevices.metadata(for: device.id)
+        let cloud = cloudAgentDirectory?.agents.first { $0.id == device.id }
+            ?? cloudAgentStatus?.agents.first { $0.id == device.id }
+        let reported = pairedDeviceRecords.first { $0.id == device.id }?.deviceName ?? device.deviceName
+        return DeviceBrand.resolve(manufacturer: local?.manufacturer ?? cloud?.manufacturer,
+                                   model: local?.model ?? cloud?.model, reportedName: reported)
+    }
+
     func androidAgentPresentations(discoveredAgents: [VoWLANDiscoveredAgent]) -> [AndroidAgentPresentation] {
         let cloudStatus = cloudStatusForPresentation
         let cloudStatusIsFresh = cloudStatus != nil
         var values: [String: AndroidAgentPresentation] = [:]
 
         for agent in cloudStatus?.agents ?? [] {
-            guard PairedAndroidDeviceStore.permits(agent.id) else { continue }
+            guard PairedAndroidDeviceStore.permits(agent.id, defaults: self.pairedDeviceDefaults) else { continue }
             let name = agent.deviceName?.isEmpty == false
                 ? agent.deviceName!
                 : [agent.manufacturer, agent.model].compactMap { $0 }.joined(separator: " ")
@@ -1333,10 +1351,10 @@ final class AppModel: ObservableObject {
             let recorded = recordedDevices[local.id]
             // Bonjour/manual candidates locate a peer; they do not prove pairing
             // or authenticate TXT metadata, even when they claim a known Agent ID.
-            guard PairedAndroidDeviceStore.permits(local.id), previous != nil || recorded != nil else { continue }
+            guard PairedAndroidDeviceStore.permits(local.id, defaults: self.pairedDeviceDefaults), previous != nil || recorded != nil else { continue }
             values[local.id] = AndroidAgentPresentation(
                 id: local.id,
-                deviceName: previous?.deviceName ?? recorded?.deviceName ?? "Android 手机",
+                deviceName: previous?.deviceName ?? recorded?.displayName ?? "Android 手机",
                 phoneNumber: previous?.phoneNumber,
                 agentKind: previous?.agentKind ?? recorded?.agentKind,
                 cloudOnline: previous?.cloudOnline ?? false,
@@ -1350,7 +1368,7 @@ final class AppModel: ObservableObject {
         for bundle in vobleHub.sessions.values {
             let central = bundle.central
             guard central.state == .ready, let bluetoothID = central.authenticatedIdentity,
-                  PairedAndroidDeviceStore.permits(bluetoothID) else { continue }
+                  PairedAndroidDeviceStore.permits(bluetoothID, defaults: self.pairedDeviceDefaults) else { continue }
             let previous = values[bluetoothID]
             let information = central.deviceInformation
             values[bluetoothID] = AndroidAgentPresentation(
@@ -1371,7 +1389,7 @@ final class AppModel: ObservableObject {
         }
 
         for id in localDevices.agentIDs {
-            guard let health = localDevices.presentationMetadata(for: id), PairedAndroidDeviceStore.permits(id) else { continue }
+            guard let health = localDevices.presentationMetadata(for: id), PairedAndroidDeviceStore.permits(id, defaults: self.pairedDeviceDefaults) else { continue }
             let previous = values[id]
             values[id] = .init(id: id, deviceName: health.deviceName ?? previous?.deviceName ?? "Android 手机",
                 phoneNumber: Self.agentPhoneNumber(health.phoneNumber, slots: health.simSlots),
@@ -1381,7 +1399,7 @@ final class AppModel: ObservableObject {
         }
 
         if values.isEmpty, let cloudStatus, cloudStatusIsFresh, cloudStatus.cloudOnline,
-           cloudStatus.activeAgentID.map({ PairedAndroidDeviceStore.permits($0) }) != false {
+           cloudStatus.activeAgentID.map({ PairedAndroidDeviceStore.permits($0, defaults: self.pairedDeviceDefaults) }) != false {
             let fallbackID = cloudStatus.activeAgentID ?? "cloud-agent"
             values[fallbackID] = AndroidAgentPresentation(
                 id: fallbackID,
@@ -1436,7 +1454,7 @@ final class AppModel: ObservableObject {
                 bluetoothOnline: item.bluetoothOnline,
                 isCurrent: item.id == currentID
             )
-        }, records: pairedDeviceRecords.filter { PairedAndroidDeviceStore.permits($0.id) }).sorted {
+        }, records: pairedDeviceRecords.filter { PairedAndroidDeviceStore.permits($0.id, defaults: self.pairedDeviceDefaults) }).sorted {
             if $0.isCurrent != $1.isCurrent { return $0.isCurrent }
             let leftOnline = $0.vowlanOnline || $0.bluetoothOnline || $0.cloudOnline
             let rightOnline = $1.vowlanOnline || $1.bluetoothOnline || $1.cloudOnline
@@ -1550,7 +1568,7 @@ final class AppModel: ObservableObject {
 
     func recentCallSIMPresentation(for call: CallRecord) -> RecentCallSIMPresentation {
         guard let agentID = call.sourceAgentID, !agentID.isEmpty,
-              PairedAndroidDeviceStore.permits(agentID) else {
+              PairedAndroidDeviceStore.permits(agentID, defaults: self.pairedDeviceDefaults) else {
             return .init(call: call, deviceID: nil, deviceName: nil, slots: nil)
         }
         let bluetooth = vobleHub.bundle(for: agentID)?.central.deviceInformation
@@ -1563,7 +1581,7 @@ final class AppModel: ObservableObject {
         default: slots = wlan ?? bluetooth?.simSlots ?? cloud?.simSlots
         }
         let cached = lastWidgetSnapshot?.devices.first { $0.id == agentID }
-        let name = pairedDeviceRecords.first(where: { $0.id == agentID })?.deviceName
+        let name = pairedDeviceRecords.first(where: { $0.id == agentID })?.displayName
             ?? localDevices.metadata(for: agentID)?.deviceName ?? bluetooth?.deviceName
             ?? cloud?.deviceName ?? cached?.name
         return .init(call: call, deviceID: agentID, deviceName: name,
@@ -1607,33 +1625,50 @@ final class AppModel: ObservableObject {
 
     func selectedSMSSlotID(for agentID: String, recipient: String? = nil) -> String? {
         let slots = smsSIMSlots(for: agentID)
-        let lastLine = recipient.flatMap { recipient in
-            messages.filter { $0.sourceAgentID == agentID && $0.sender == recipient && $0.simSlot?.isEmpty == false }
-                .max { $0.timestamp < $1.timestamp }?.simSlot
+        let suggested = recipient.flatMap { recipient in
+            messages.filter { $0.sourceAgentID == agentID && $0.sender == recipient }
+                .max { $0.timestamp < $1.timestamp }
+        }.flatMap { message in
+            SMSReplyLine.suggested(for: message, candidates: slots.map { $0.smsLine(agentID: agentID) })?.accountID
         }
-        let suggested = slots.first { slot in
-            guard let lastLine else { return false }
-            return E2ESMSPush.simSlot(lastLine) != nil && slot.displaySlotTitle == lastLine
-        }?.id
         return SMSSIMPreference.selectedID(agentID: agentID, slots: slots, recipient: recipient, suggestedID: suggested)
     }
 
-    func smsSIMSlots(for agentID: String) -> [AndroidSIMSlot] {
-        if ConnectionModePreference.selected() == .cloud,
-           let slots = (cloudAgentDirectory ?? cloudAgentStatus)?.agents
-                .first(where: { $0.agentID == agentID })?.simSlots {
-            SMSSIMPreference.remember(agentID: agentID, slots: slots)
-            return slots
+    func smsDeviceName(for agentID: String) -> String? {
+        pairedDeviceRecords.first { $0.id == agentID }?.displayName
+            ?? pairedAndroidAgents.first { $0.id == agentID }?.deviceName
+    }
+
+    /// Replies must use an account from the same transport that will submit
+    /// the SMS. Never restore a cached line after an empty live roster.
+    private func smsTransportSlots(for agentID: String) -> [AndroidSIMSlot]? {
+        guard PairedAndroidDeviceStore.permits(agentID, defaults: pairedDeviceDefaults) else { return [] }
+        if smsLocalAPI(for: agentID) != nil {
+            return voWLANSIMSlotsForDisplay(agentID: agentID)
+                ?? localDevices.metadata(for: agentID)?.simSlots ?? []
         }
-        let live = simSlotOverrides[agentID]
-            ?? vobleHub.retainedBundle(for: agentID)?.central.deviceInformation?.simSlots
-            ?? localDevices.metadata(for: agentID)?.simSlots
-            ?? (vobleHub.selected.central.authenticatedIdentity == agentID
-                ? vobleHub.selected.central.deviceInformation?.simSlots : nil)
-        if let live {
+        let central = vobleHub.retainedBundle(for: agentID)?.central ?? voble
+        if central.state == .ready, central.authenticatedIdentity == agentID {
+            return central.deviceInformation?.simSlots ?? []
+        }
+        guard CloudModePreference.isEnabled() else { return nil }
+        return (cloudAgentDirectory ?? cloudAgentStatus)?.agents
+            .first { $0.agentID == agentID }?.simSlots
+    }
+
+    private func smsLocalAPI(for agentID: String) -> AirSIMAPI? {
+        if let api = localDevices.api(for: agentID) { return api }
+        guard let api = verifiedVoWLANAPI(), resolvedSourceAgentID(for: api) == agentID else { return nil }
+        return api
+    }
+
+    func smsSIMSlots(for agentID: String) -> [AndroidSIMSlot] {
+        if let live = smsTransportSlots(for: agentID) {
             SMSSIMPreference.remember(agentID: agentID, slots: live)
             return live
         }
+        // Allow drafting with offline labels. Revalidate against the transport
+        // roster before submitting a reply, including after a device switch.
         return SMSSIMPreference.rememberedSlots(agentID: agentID)
     }
 
@@ -1645,17 +1680,31 @@ final class AppModel: ObservableObject {
 
     /// History retains identity/name only; numbers and online state come from the live session.
     var pairedDeviceHistory: [AndroidAgentPresentation] {
-        var values = Dictionary(uniqueKeysWithValues: pairedDeviceRecords.map {
-            ($0.id, AndroidAgentPresentation(id: $0.id, deviceName: $0.deviceName, phoneNumber: nil,
+        var values = Dictionary(pairedDeviceRecords.map {
+            ($0.id, AndroidAgentPresentation(id: $0.id, deviceName: $0.displayName, phoneNumber: nil,
                 agentKind: $0.agentKind, cloudOnline: false, vowlanOnline: false, isCurrent: false))
-        })
+        }, uniquingKeysWith: { first, _ in first })
         let registeredCloudIDs = Set((cloudAgentDirectory ?? cloudAgentStatus)?.agents.map(\.id) ?? [])
         for agent in pairedAndroidAgents where values[agent.id] != nil || registeredCloudIDs.contains(agent.id)
                 || agent.cloudOnline || agent.bluetoothOnline || agent.vowlanOnline {
             values[agent.id] = agent
         }
-        return values.values.filter { PairedAndroidDeviceStore.permits($0.id) }
+        return values.values.filter { PairedAndroidDeviceStore.permits($0.id, defaults: self.pairedDeviceDefaults) }
             .sorted { $0.deviceName.localizedCaseInsensitiveCompare($1.deviceName) == .orderedAscending }
+    }
+
+    func customDeviceName(for agentID: String) -> String {
+        pairedDeviceRecords.first(where: { $0.id == agentID })?.customName ?? ""
+    }
+
+    /// Stores a display-only alias. Pairing credentials, Agent ID and the
+    /// reported model name remain untouched, so a refresh cannot route to a
+    /// different phone or merge two devices with the same model.
+    func setCustomDeviceName(_ name: String, for agentID: String) {
+        guard pairedDeviceRecords.contains(where: { $0.id == agentID }) else { return }
+        PairedAndroidDeviceStore.setCustomName(name, for: agentID, defaults: pairedDeviceDefaults)
+        pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
+        objectWillChange.send()
     }
 
     private func rememberVerifiedDevices() {
@@ -1664,9 +1713,14 @@ final class AppModel: ObservableObject {
                 || agent.cloudOnline || agent.bluetoothOnline
                 || (agent.vowlanOnline && vowlan.availability.isOnlineForDisplay
                     && vowlan.discoveredAgents.contains { $0.id == agent.id && $0.endpoint == vowlan.availability.endpoint }) {
-            PairedAndroidDeviceStore.remember(.init(id: agent.id, deviceName: agent.deviceName, agentKind: agent.agentKind))
+            // `pairedAndroidAgents` uses the display alias. Persist the raw
+            // device name so a refresh can never replace the hardware name
+            // with a user-facing label.
+            let rawName = pairedDeviceRecords.first(where: { $0.id == agent.id })?.deviceName
+                ?? agent.deviceName
+            PairedAndroidDeviceStore.remember(.init(id: agent.id, deviceName: rawName, agentKind: agent.agentKind), defaults: self.pairedDeviceDefaults)
         }
-        let records = PairedAndroidDeviceStore.records()
+        let records = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
         if records != pairedDeviceRecords { pairedDeviceRecords = records }
     }
 
@@ -1676,7 +1730,7 @@ final class AppModel: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: "请先结束当前通话，再删除配对设备"])
         }
         // Block before awaiting unpair, so delayed discovery/status callbacks cannot restore it.
-        PairedAndroidDeviceStore.forget(agentID)
+        PairedAndroidDeviceStore.forget(agentID, defaults: pairedDeviceDefaults)
         SMSSIMPreference.forget(agentID: agentID)
         voWLANSIMTelemetry.removeValue(forKey: agentID)
         if CloudAgentTargetStore.last() == agentID {
@@ -1685,11 +1739,11 @@ final class AppModel: ObservableObject {
         // A stale Agent target is enough for cloud dialing. Clear the last-known
         // target when the user removes the final paired device, otherwise a
         // removed phone can still produce a cloud call page.
-        if PairedAndroidDeviceStore.records().isEmpty {
+        if PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults).isEmpty {
             AndroidAgentBindingPreference.set(nil)
             CloudAgentTargetStore.forget()
         }
-        pairedDeviceRecords = PairedAndroidDeviceStore.records()
+        pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
         vowlan.forget(agentID)
         try await localDevices.forget(agentID: agentID)
         try await vobleHub.forget(agentID: agentID)
@@ -1740,7 +1794,7 @@ final class AppModel: ObservableObject {
     }
 
     func bindAndroidAgent(_ agentID: String) {
-        guard PairedAndroidDeviceStore.permits(agentID) else { return }
+        guard PairedAndroidDeviceStore.permits(agentID, defaults: self.pairedDeviceDefaults) else { return }
         AndroidAgentBindingPreference.set(agentID)
         CloudAgentTargetStore.remember(agentID)
         // Keep the selected row visible even if reconnecting moves it across
@@ -1779,13 +1833,15 @@ final class AppModel: ObservableObject {
         let credential = try VoWLANCredential(encodedSecret: encoded, clockOffset: clockOffset)
         let proven = registrationConfirmed || endpoint != nil
         let previous = VoWLANPairingRecordStore.records().first { $0.agentID == agentID }
-        let recorded = PairedAndroidDeviceStore.records().first { $0.id == agentID }
+        let recorded = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults).first { $0.id == agentID }
         // Only an explicit pairing operation, never Bonjour, can undo "Forget".
-        PairedAndroidDeviceStore.allowPairing(agentID)
+        PairedAndroidDeviceStore.allowPairing(agentID, defaults: pairedDeviceDefaults)
         if let endpoint { VoWLANPairingRecordStore.allowEndpoint(agentID: agentID, endpoint: endpoint) }
         localDevices.stagePairing(agentID: agentID, credential: credential, e2e: e2e)
         if proven {
             let hint = deviceNameHint.flatMap { $0.isEmpty ? nil : $0 }
+            // Keep the reported hardware name in the pairing record. A custom
+            // label is applied only when presenting the row.
             let oldName = recorded?.deviceName ?? previous?.deviceName
             let name = oldName.flatMap { $0.hasPrefix("Android 手机") || $0.isEmpty ? nil : $0 } ?? hint ?? oldName
                 ?? "Android 手机 · \(agentID.suffix(6))"
@@ -1804,8 +1860,8 @@ final class AppModel: ObservableObject {
             // later TLS/health failure should discard an authenticated identity.
             try await localDevices.persistPairing(agentID: agentID, credential: credential,
                 endpoint: endpoint, deviceName: name)
-            PairedAndroidDeviceStore.remember(.init(id: agentID, deviceName: name, agentKind: recorded?.agentKind))
-            pairedDeviceRecords = PairedAndroidDeviceStore.records()
+            PairedAndroidDeviceStore.remember(.init(id: agentID, deviceName: name, agentKind: recorded?.agentKind), defaults: self.pairedDeviceDefaults)
+            pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
             guard pairedDeviceRecords.contains(where: { $0.id == agentID }) else {
                 throw VoWLANControllerError.notPaired
             }
@@ -1846,7 +1902,7 @@ final class AppModel: ObservableObject {
               guard !Task.isCancelled else { return }
               for candidate in candidates { self.rememberVerifiedLocalDevice(candidate) }
             }
-            self.pairedDeviceRecords = PairedAndroidDeviceStore.records()
+            self.pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
         }
         localDirectoryRefresh = task
         await task.value
@@ -1854,13 +1910,13 @@ final class AppModel: ObservableObject {
     }
 
     func rememberVerifiedLocalDevice(_ candidate: VoWLANDiscoveredAgent) {
-        guard PairedAndroidDeviceStore.permits(candidate.id),
+        guard PairedAndroidDeviceStore.permits(candidate.id, defaults: self.pairedDeviceDefaults),
               let identity = localDevices.metadata(for: candidate.id) else { return }
-        let recorded = PairedAndroidDeviceStore.records().first { $0.id == candidate.id }
+        let recorded = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults).first { $0.id == candidate.id }
         let name = identity.deviceName.flatMap { $0.isEmpty ? nil : $0 }
         PairedAndroidDeviceStore.remember(.init(id: candidate.id,
             deviceName: name ?? recorded?.deviceName ?? "Android 手机",
-            agentKind: identity.agentKind ?? recorded?.agentKind))
+            agentKind: identity.agentKind ?? recorded?.agentKind), defaults: self.pairedDeviceDefaults)
     }
 
     private func permitsVoWLANEndpoint(_ endpoint: VoWLANEndpoint?) -> Bool {
@@ -2113,6 +2169,7 @@ final class AppModel: ObservableObject {
         self.audio = audioController ?? AudioSessionController()
         self.historyStore = historyStore ?? LocalHistoryStore()
         self.pairedDeviceDefaults = pairedDeviceDefaults
+        self.pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: pairedDeviceDefaults)
         self.callKit = callKitController ?? .shared
         self.liveActivity = liveActivityController ?? LiveActivityController()
         (UIApplication.shared.delegate as? AirSIMNotificationDelegate)?
@@ -2334,8 +2391,8 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 if let information {
                     PairedAndroidDeviceStore.remember(.init(id: information.agentID,
-                        deviceName: information.deviceName, agentKind: information.agentKind))
-                    self.pairedDeviceRecords = PairedAndroidDeviceStore.records()
+                        deviceName: information.deviceName, agentKind: information.agentKind), defaults: self.pairedDeviceDefaults)
+                    self.pairedDeviceRecords = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults)
                 }
                 self.objectWillChange.send()
                 self.refreshVoBLELiveActivity()
@@ -3416,7 +3473,8 @@ final class AppModel: ObservableObject {
             // Widget history is not evidence of the current SIM roster. Do not
             // resurrect a number here when the app has no authenticated data.
             signals: Dictionary(uniqueKeysWithValues: agents.map { ($0.id, simSignals(for: $0.id, allowCached: false)) }),
-            showNumbers: LiveActivitySIMNumberPreference.isEnabled
+            showNumbers: LiveActivitySIMNumberPreference.isEnabled,
+            brandID: { self.deviceBrand(for: $0).rawValue }
         )
     }
 
@@ -4042,23 +4100,23 @@ final class AppModel: ObservableObject {
 
     private var smsFeedbackDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
 
-    func smsSubmissionFeedback(for recipient: String, at date: Date = Date()) -> SMSSubmissionFeedback? {
-        guard let id = smsFeedbackDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
+    func smsSubmissionFeedback(for recipient: String, agentID: String? = nil, at date: Date = Date()) -> SMSSubmissionFeedback? {
+        guard let id = agentID ?? smsFeedbackDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
               feedback.isVisible(for: Self.validatedNumber(recipient), at: date) else { return nil }
         return feedback
     }
 
-    func sendSMS(to phone: String, content: String) async -> Bool {
-        let boundAtStart = boundAgentID
+    func sendSMS(to phone: String, content: String, replyLine: SMSReplyLine? = nil) async -> Bool {
+        let boundAtStart = replyLine?.agentID ?? boundAgentID
         let target = Self.validatedNumber(phone)
         let body = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty, !body.isEmpty, body.count <= 2_000 else { return false }
         var smsRoute = "none"
         var smsSlotLabel = "-"
-        let selectedFeedbackDeviceID = smsFeedbackDeviceID
+        let selectedFeedbackDeviceID = replyLine?.agentID ?? smsFeedbackDeviceID
         var feedbackDeviceID = selectedFeedbackDeviceID
         let submissionStartedAt = Date()
-        if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
+        if let feedback = smsSubmissionFeedback(for: target, agentID: selectedFeedbackDeviceID), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
             errorMessage = feedback.message
             return false
         }
@@ -4067,17 +4125,31 @@ final class AppModel: ObservableObject {
             // immutable PCM route and of the legacy default browser's status.
             let localAPI: AirSIMAPI?
             if let boundAtStart {
-                localAPI = localDevices.api(for: boundAtStart) ?? verifiedVoWLANAPI()
+                localAPI = smsLocalAPI(for: boundAtStart)
             } else {
                 localAPI = verifiedVoWLANAPI()
             }
             // A signed VoWLAN health check is the reachability authority. The global
             // polling flags can briefly lag during route switches and must not disable SMS.
             let localReachable = localAPI != nil
-            let smsAgentID = boundAtStart ?? currentAndroidAgent?.id
-            let smsSlot = smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
-            let voBLEReady = voble.state == .ready
-                && (boundAtStart == nil || voble.authenticatedIdentity == boundAtStart)
+            let central = boundAtStart.flatMap { vobleHub.retainedBundle(for: $0)?.central } ?? voble
+            let voBLEReady = central.state == .ready
+                && (boundAtStart == nil || central.authenticatedIdentity == boundAtStart)
+            let smsAgentID = boundAtStart ?? localAPI.flatMap { resolvedSourceAgentID(for: $0) }
+                ?? (voBLEReady ? central.authenticatedIdentity : nil) ?? currentAndroidAgent?.id
+            let smsSlot = replyLine?.accountID ?? smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
+            let sendingSlot: AndroidSIMSlot?
+            if let replyLine {
+                let matches = (smsTransportSlots(for: replyLine.agentID) ?? []).filter { $0.id == replyLine.accountID }
+                guard !replyLine.accountID.isEmpty, matches.count == 1, let slot = matches.first,
+                      slot.smsLine(agentID: replyLine.agentID) == replyLine else {
+                    errorMessage = L10n.t("发送卡已变化，请重新选择")
+                    return false
+                }
+                sendingSlot = slot
+            } else {
+                sendingSlot = smsAgentID.flatMap { id in smsSIMSlots(for: id).first { $0.id == smsSlot } }
+            }
             if localReachable {
                 smsRoute = "vowlan"
             } else if voBLEReady {
@@ -4104,7 +4176,8 @@ final class AppModel: ObservableObject {
                 feedbackDeviceID = boundAtStart ?? resolvedSourceAgentID(for: localAPI!) ?? smsAgentID
                 result = try await localAPI!.sendSMS(to: target, message: body, simAccount: smsSlot)
             } else if voBLEReady {
-                let response = try await voble.sendSMS(
+                feedbackDeviceID = central.authenticatedIdentity
+                let response = try await central.sendSMS(
                     to: target, message: body, simAccount: smsSlot)
                 guard response.success else {
                     throw VoBLECentralError.bluetooth(
@@ -4122,7 +4195,7 @@ final class AppModel: ObservableObject {
                                             requireOnline: false)
                     CloudAgentTargetStore.remember(route.agentID)
                 }
-                if smsSlot != nil, route.agentID != smsAgentID {
+                if (smsSlot != nil || boundAtStart != nil), route.agentID != smsAgentID {
                     throw CloudCommandError.failed("短信发送设备已变化，请重新选择发送卡")
                 }
                 feedbackDeviceID = route.agentID
@@ -4153,10 +4226,7 @@ final class AppModel: ObservableObject {
                 if let smsAgentID, let smsSlot {
                     SMSSIMPreference.select(smsSlot, agentID: smsAgentID, recipient: target)
                 }
-                let slotLabel = smsAgentID.flatMap { id in smsSIMSlots(for: id).first { $0.id == smsSlot }.map { slot in
-                    slot.displaySlotTitle
-                } }
-                saveSentMessage(recipient: target, content: body, agentID: smsAgentID, simSlot: slotLabel)
+                saveSentMessage(recipient: target, content: body, agentID: feedbackDeviceID ?? smsAgentID, slot: sendingSlot)
             }
             if localReachable { await refreshMessages(silently: true) }
             return result.sent
@@ -4180,14 +4250,14 @@ final class AppModel: ObservableObject {
                 )
             }
             // Keep raw device errors in diagnostics, not the user-facing alert.
-            if selectedFeedbackDeviceID == smsFeedbackDeviceID { errorMessage = feedback.message }
+            if replyLine != nil || selectedFeedbackDeviceID == smsFeedbackDeviceID { errorMessage = feedback.message }
             return false
         }
     }
 
     func sendWatchSMSReply(recipient: String, body: String, agentID: String, slotID: String) async -> WatchSMSReplyOutcome {
         guard !callLifecycleSnapshot.state.representsCall else { return .failed("通话结束后再发送短信") }
-        guard PairedAndroidDeviceStore.records().contains(where: { $0.id == agentID }),
+        guard PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults).contains(where: { $0.id == agentID }),
               let api = localDevices.api(for: agentID) else { return .failed("该安卓设备未通过 VoWLAN 连接") }
         guard let slot = localDevices.metadata(for: agentID)?.simSlots?.first(where: { $0.id == slotID }) else {
             return .failed("发送卡已变化，请重新选择")
@@ -4195,8 +4265,7 @@ final class AppModel: ObservableObject {
         do {
             let result = try await api.sendSMS(to: recipient, message: body, simAccount: slot.id)
             guard result.sent else { return .failed("安卓报告短信未发送") }
-            let label = slot.displaySlotTitle
-            saveSentMessage(recipient: recipient, content: body, agentID: agentID, simSlot: label)
+            saveSentMessage(recipient: recipient, content: body, agentID: agentID, slot: slot)
             return .sent
         } catch {
             // The write may have reached Android before transport failed.
@@ -4217,7 +4286,10 @@ final class AppModel: ObservableObject {
             direction: .incoming,
             sourceAgentID: agentID,
             simSlot: sms.simSlot.isEmpty ? nil : sms.simSlot,
-            receivedAtMS: sms.receivedAtMS
+            receivedAtMS: sms.receivedAtMS,
+            simSubID: sms.simSubID,
+            simNumber: sms.simNumber,
+            simCarrier: sms.simCarrier
         )
         let saved = PairedAndroidDeviceStore.withSMSIdentitySnapshot(
             localAgentIDs: localDevices.agentIDs, defaults: pairedDeviceDefaults
@@ -4312,11 +4384,11 @@ final class AppModel: ObservableObject {
         deleteMessages(ids: Set(messages.map(\.id)))
     }
 
-    func correctedSMSSender(for previous: SMSMessage) -> String? {
+    func correctedSMSConversation(for previous: SMSMessage) -> SMSConversationKey? {
         guard let current = historyStore.messageForNotification(id: previous.id),
-              SMSCarrierDelivery.isPreview(previous.sender, of: current.sender),
-              messages.contains(where: { $0.id == current.id && $0.sender == current.sender }) else { return nil }
-        return current.sender
+              previous.sender == current.sender || SMSCarrierDelivery.isPreview(previous.sender, of: current.sender),
+              let row = messages.first(where: { $0.id == current.id && $0.sender == current.sender }) else { return nil }
+        return row.conversationKey
     }
 
     func deleteMessages(ids: Set<String>) {
@@ -4375,7 +4447,7 @@ final class AppModel: ObservableObject {
     }
 
     /// 模块不会在收件箱接口回传已发送短信，因此发送成功后立即写入手机本地历史。
-    private func saveSentMessage(recipient: String, content: String, agentID: String?, simSlot: String?) {
+    private func saveSentMessage(recipient: String, content: String, agentID: String?, slot: AndroidSIMSlot?) {
         let updatedMessages = SMSHistoryPolicy.appendingSentMessage(
             recipient: recipient,
             content: content,
@@ -4383,7 +4455,10 @@ final class AppModel: ObservableObject {
             to: [],
             limit: maxMessageCount,
             sourceAgentID: agentID,
-            simSlot: simSlot
+            simSlot: E2ESMSPush.simSlot(slot?.displaySlotTitle),
+            simSubID: slot?.subID,
+            simNumber: slot?.displayNumber,
+            simCarrier: slot?.carrierName
         )
         if !historyStore.saveMessages(updatedMessages) {
             errorMessage = "短信已发送，但保存到本机失败，请稍后刷新确认"
@@ -6105,12 +6180,15 @@ extension AppModel {
         publishWidgetSnapshot()
     }
 
-    func markMissedCallsSeen(_ records: [CallRecord]? = nil) {
-        let targets = records ?? callHistory
-        guard targets.contains(where: { unseenMissedCallIDs.contains($0.id) }),
-              historyStore.markMissedCallsSeen(targets) else { return }
-        refreshHistoryAttention()
+    /// nil indicates a failed write. Keep the unread badge and selection intact in that case.
+    @discardableResult
+    func markMissedCallsSeen(_ records: [CallRecord]? = nil) -> Int? {
+        let targets = (records ?? callHistory).filter { unseenMissedCallIDs.contains($0.id) }
+        guard !targets.isEmpty else { return 0 }
+        guard historyStore.markMissedCallsSeen(targets) else { return nil }
+        unseenMissedCallIDs = historyStore.unseenMissedCallIDs(in: callHistory)
         publishWidgetSnapshot()
+        return targets.count
     }
 
     /// Widgets observe the app's verified state; they never open their own

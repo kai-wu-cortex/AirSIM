@@ -26,9 +26,8 @@ struct CallRecordingLibraryView: View {
     var body: some View {
         library
             .environment(\.editMode, $editMode)
-            .safeAreaInset(edge: .bottom) {
-                if editMode.isEditing { batchActions }
-            }
+            .toolbar(editMode.isEditing ? .hidden : .automatic, for: .tabBar)
+            .toolbar(editMode.isEditing ? .visible : .automatic, for: .bottomBar)
             .navigationTitle(editMode.isEditing
                 ? local("已选 \(selectedIDs.count) 段", "\(selectedIDs.count) Selected")
                 : local("通话录音", "Call Recordings"))
@@ -106,6 +105,7 @@ struct CallRecordingLibraryView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .phoneListScrollEdges()
         .scrollContentBackground(.hidden)
         .background(PhoneBackdrop())
     }
@@ -118,7 +118,20 @@ struct CallRecordingLibraryView: View {
                 Button(all ? local("取消全选", "Deselect All") : local("全选", "Select All")) {
                     selectedIDs = all ? [] : Set(store.recordings.map(\.id))
                 }
+                .disabled(operation != nil || store.recordings.isEmpty)
                 .accessibilityIdentifier("recordings.selectAll")
+            }
+            ToolbarItemGroup(placement: .bottomBar) {
+                exportButton(selectedIDs).labelStyle(.iconOnly)
+                shareButton(selectedIDs).labelStyle(.iconOnly)
+            }
+            if #available(iOS 26, *) {
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+            } else {
+                ToolbarItem(placement: .bottomBar) { Spacer() }
+            }
+            ToolbarItem(placement: .bottomBar) {
+                deleteButton(selectedIDs).labelStyle(.iconOnly)
             }
         }
         ToolbarItem(placement: .topBarTrailing) {
@@ -135,27 +148,19 @@ struct CallRecordingLibraryView: View {
         }
     }
 
-    private var batchActions: some View {
-        HStack {
-            transferButtons(selectedIDs)
-            deleteButton(selectedIDs)
-        }
-        .labelStyle(RecordingActionLabelStyle())
-        .disabled(selectedIDs.isEmpty)
-        .padding(.horizontal)
-        .padding(.vertical, 6)
-        .background(.bar)
-    }
-
-    @ViewBuilder
-    private func transferButtons(_ ids: Set<UUID>) -> some View {
+    private func exportButton(_ ids: Set<UUID>) -> some View {
         Button { prepare(ids, for: .files) } label: {
             Label(local("导出到文件", "Save to Files"), systemImage: "folder")
         }
+        .disabled(ids.isEmpty || operation != nil)
         .accessibilityIdentifier("recordings.export")
+    }
+
+    private func shareButton(_ ids: Set<UUID>) -> some View {
         Button { prepare(ids, for: .share) } label: {
             Label(local("分享", "Share"), systemImage: "square.and.arrow.up")
         }
+        .disabled(ids.isEmpty || operation != nil)
         .accessibilityIdentifier("recordings.share")
     }
 
@@ -163,6 +168,7 @@ struct CallRecordingLibraryView: View {
         Button(role: .destructive) { pendingDeletion = ids } label: {
             Label(local("删除", "Delete"), systemImage: "trash")
         }
+        .disabled(ids.isEmpty || operation != nil)
         .accessibilityIdentifier("recordings.delete")
     }
 
@@ -201,7 +207,8 @@ struct CallRecordingLibraryView: View {
                     .accessibilityLabel((playing ? local("暂停", "Pause") : local("播放", "Play")) + " " + name)
                     .accessibilityValue(item.startedAt.formatted(date: .abbreviated, time: .shortened) + " " + elapsed(item.duration))
                     Menu {
-                        transferButtons([item.id])
+                        exportButton([item.id])
+                        shareButton([item.id])
                         Divider()
                         deleteButton([item.id])
                     } label: {
@@ -304,17 +311,6 @@ struct CallRecordingLibraryView: View {
         // CallKit or background standby may have acquired the shared session.
         selection?.player.stop()
         selection = nil
-    }
-}
-
-private struct RecordingActionLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        VStack(spacing: 3) {
-            configuration.icon.font(.title3)
-            configuration.title.font(.caption)
-        }
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .contentShape(Rectangle())
     }
 }
 

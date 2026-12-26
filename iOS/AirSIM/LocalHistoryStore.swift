@@ -275,10 +275,13 @@ final class LocalHistoryStore {
 
     private static func deletionKeys(_ message: SMSMessage) -> Set<String> {
         // Hash legacy fingerprints: an SMS id can itself contain the number and complete body.
-        let legacy = message.scopedIdentity("\(message.sender)\u{0}\(Int64(message.timestamp.timeIntervalSince1970.rounded(.down)))\u{0}\(message.content)\u{0}\(message.direction?.rawValue ?? "incoming")")
-        return Set([message.id, legacy].map {
-            SHA256.hash(data: Data($0.utf8)).map { String(format: "%02x", $0) }.joined()
-        })
+        return [deliveryKey(message.id), deliveryKey(message.legacyKey)]
+    }
+
+    /// Older reads/deletions may predate a verified number, subscription or SIM slot.
+    private static func hasLegacyMarker(_ message: SMSMessage, in markers: Set<String>) -> Bool {
+        guard !markers.isEmpty else { return false }
+        return message.legacyAliases.contains { markers.contains(deliveryKey($0)) }
     }
 
     private static func attentionCallKey(_ call: CallRecord) -> String {
@@ -319,7 +322,7 @@ final class LocalHistoryStore {
         }
         return Set(copies.visible(SMSHistoryPolicy.deduplicated(records)).filter {
             !$0.isOutgoing && Self.visibilityKeys($0).isDisjoint(with: readKeys)
-                && Self.deletionKeys($0).isDisjoint(with: state.legacyReadMessages)
+                && !Self.hasLegacyMarker($0, in: state.legacyReadMessages)
         }.map(\.id))
     }
 
@@ -363,7 +366,7 @@ final class LocalHistoryStore {
 
     private static func isVisible(_ message: SMSMessage, in state: MessageState) -> Bool {
         visibilityKeys(message).isDisjoint(with: state.deletedKeys)
-            && deletionKeys(message).isDisjoint(with: state.legacyDeletedKeys ?? [])
+            && !hasLegacyMarker(message, in: state.legacyDeletedKeys ?? [])
     }
 
     private func readMessageState() -> MessageState? {

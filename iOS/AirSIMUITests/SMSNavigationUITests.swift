@@ -1,6 +1,132 @@
 import XCTest
 
 final class SMSNavigationUITests: XCTestCase {
+    /// Inspect the current device without switching phones or capturing numbers.
+    @MainActor func testLiveDeviceBrandOnPhone() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIRSIM_LIVE_BRAND"] == "1")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.activate()
+        func tapTab(_ title: String) throws {
+            let tab = app.buttons[title]
+            try XCTSkipUnless(tab.waitForExistence(timeout: 5) && tab.isHittable)
+            tab.tap()
+        }
+        func capture(_ name: String, _ frame: CGRect) throws {
+            let shot = XCUIScreen.main.screenshot().image
+            let rect = frame.applying(.init(scaleX: shot.scale, y: shot.scale))
+            let bitmap = try XCTUnwrap(shot.cgImage?.cropping(to: rect))
+            let item = XCTAttachment(image: UIImage(cgImage: bitmap))
+            item.name = name
+            item.lifetime = .keepAlways
+            add(item)
+        }
+        try tapTab("设置")
+        let device = app.buttons["settings.primaryDevice"]
+        if device.waitForExistence(timeout: 3), device.isHittable {
+            try capture("01-settings-brand", CGRect(x: device.frame.minX, y: device.frame.midY - 28,
+                                                     width: 72, height: 56))
+        }
+        try tapTab("拨号")
+        try capture("02-dial-brand", CGRect(x: 0, y: 60, width: 68, height: app.frame.height * 0.40))
+        try capture("03-island", CGRect(x: app.frame.midX - 95, y: 8, width: 190, height: 48))
+        try capture("04-backdrop", CGRect(x: 0, y: app.frame.maxY * 0.55, width: 10, height: app.frame.height * 0.30))
+        // Only the compact island is relevant once AirSIM leaves the foreground.
+        let island = CGRect(x: app.frame.midX - 100, y: 8, width: 200, height: 48)
+        XCUIDevice.shared.press(.home)
+        defer { app.activate() }
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        try capture("05-home-island", island)
+    }
+
+    /// Explicitly opt in on a paired phone. No simulator fixtures, no history writes.
+    @MainActor func testLiveInboxToolbarsOnPhone() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIRSIM_LIVE_TOOLBARS"] == "1")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.activate()
+        func snapshot(_ name: String) {
+            let screen = XCUIScreen.main.screenshot().image
+            guard let bitmap = screen.cgImage else { return }
+            let size = CGFloat(bitmap.width)
+            let height = CGFloat(bitmap.height)
+            for (position, y, h) in [("top", 52.0, 72.0), ("bottom", screen.size.height - 115, 110.0)] {
+                let rect = CGRect(x: 0, y: y * screen.scale, width: size, height: h * screen.scale)
+                guard rect.maxY <= height, let bar = bitmap.cropping(to: rect) else { continue }
+                let shot = XCTAttachment(image: UIImage(cgImage: bar))
+                shot.name = "\(name)-\(position)"
+                shot.lifetime = .keepAlways
+                add(shot)
+            }
+        }
+        func tap(_ id: String) throws {
+            let button = app.buttons[id]
+            guard button.waitForExistence(timeout: 4), button.isHittable else {
+                snapshot("missing-\(id)")
+                throw XCTSkip("Unavailable control: \(id)")
+            }
+            button.tap()
+        }
+        try tap("最近")
+        snapshot("01-recent")
+        try tap("短信")
+        snapshot("02-messages")
+        try tap("最近")
+        snapshot("03-back")
+        try tap("recents.select")
+        snapshot("04-calls-empty")
+        let row = app.buttons.matching(identifier: "recents.selectionRow").firstMatch
+        if row.exists, row.isHittable {
+            row.tap()
+            snapshot("05-calls-selected")
+        }
+        try tap("recents.cancelSelection")
+        try tap("短信")
+        try tap("sms-list-actions")
+        try tap("选择会话")
+        snapshot("06-sms-empty")
+        try tap("sms.cancelSelection")
+        try tap("设置")
+        let first = app.buttons["settings.link.calls"]
+        let last = app.buttons["settings.link.preferences"]
+        if first.waitForExistence(timeout: 4), last.exists, first.isHittable, last.isHittable {
+            let frame = first.frame.union(last.frame)
+            let shot = XCUIScreen.main.screenshot().image
+            let pixels = frame.applying(.init(scaleX: shot.scale, y: shot.scale))
+            if let crop = shot.cgImage?.cropping(to: pixels) {
+                let item = XCTAttachment(image: UIImage(cgImage: crop))
+                item.name = "08-settings-rows"
+                item.lifetime = .keepAlways
+                add(item)
+            }
+        }
+        try tap("最近")
+        snapshot("07-done")
+    }
+
+    @MainActor func testDualSIMInboxOpensOnlyOneReceivingLine() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_DUAL_SMS"] = "1"
+        app.launch()
+        defer { app.terminate() }
+        let first = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "line-1-only")).firstMatch
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "line-2-only")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(second.exists)
+        XCTAssertTrue(second.label.contains("工作手机"))
+        XCTAssertTrue(first.label.contains("SIM 1") && first.label.contains("2025550101"))
+        XCTAssertTrue(second.label.contains("SIM 2") && second.label.contains("2025550102"))
+        second.tap()
+        let secondBody = app.textViews.matching(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@",
+                                                           "line-2-only", "line-2-only")).firstMatch
+        XCTAssertTrue(secondBody.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textViews.matching(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@",
+                                                         "line-1-only", "line-1-only")).firstMatch.exists)
+    }
+
     @MainActor private func openPreferences(in app: XCUIApplication) {
         let row = app.buttons["settings.link.preferences"]
         let form = app.collectionViews.firstMatch
@@ -95,6 +221,156 @@ final class SMSNavigationUITests: XCTestCase {
         app.terminate()
     }
 
+    @MainActor private func openSelectableRecents() -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_RECENTS"] = "1"
+        app.launchEnvironment["AIRSIM_UI_RECENTS_LONG_REGION"] = "1"
+        app.launch()
+        XCTAssertTrue(app.buttons["最近"].waitForExistence(timeout: 10))
+        app.buttons["最近"].tap()
+        XCTAssertTrue(app.buttons["recents.select"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    @MainActor func testRecentsCheckmarkSelectsReadGroupsWithoutOpeningDetails() {
+        let app = openSelectableRecents()
+        defer { app.terminate() }
+        let envelope = app.buttons["recents.markAllSeen"]
+        XCTAssertEqual(envelope.label, "将全部未接来电标为已读")
+        envelope.tap()
+        assertReadFeedback("已将 1 通未接来电标为已读", in: app)
+        XCTAssertEqual(envelope.label, "没有未读的未接来电")
+        envelope.tap()
+        assertReadFeedback("没有未读的未接来电", in: app)
+        app.buttons["recents.select"].tap()
+        let rows = app.buttons.matching(identifier: "recents.selectionRow")
+        let first = rows.element(boundBy: 0)
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertEqual(rows.count, 2)
+        let delete = app.buttons["recents.deleteSelection"]
+        XCTAssertFalse(delete.isEnabled)
+        first.tap()
+        XCTAssertTrue(first.isSelected)
+        XCTAssertEqual(app.staticTexts["recents.selectionCount"].label, "已选 2 条")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Recent selection"; shot.lifetime = .keepAlways; add(shot)
+        XCTAssertFalse(app.navigationBars["通话详情"].exists)
+        first.tap()
+        XCTAssertFalse(first.isSelected)
+        XCTAssertFalse(delete.isEnabled)
+        app.buttons["recents.selectAll"].tap()
+        XCTAssertEqual(app.staticTexts["recents.selectionCount"].label, "已选 3 条")
+        XCTAssertTrue(rows.element(boundBy: 1).isSelected)
+        app.buttons["recents.selectAll"].tap()
+        XCTAssertFalse(delete.isEnabled)
+        app.buttons["recents.cancelSelection"].tap()
+        XCTAssertTrue(app.buttons["recents.select"].waitForExistence(timeout: 4))
+        XCTAssertFalse(first.exists)
+    }
+
+    @MainActor func testReadSelectedMissedCallsKeepsHistoryAndTabState() {
+        let app = openSelectableRecents()
+        defer { app.terminate() }
+        for id in ["recents.recordings", "recents.markAllSeen", "recents.select"] {
+            assertRoundAction(app.buttons[id])
+        }
+        app.segmentedControls.buttons["未接来电"].tap()
+        app.buttons["recents.select"].tap()
+        let row = app.buttons.matching(identifier: "recents.selectionRow").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 4))
+        row.tap()
+        app.buttons["recents.markSelectionSeen"].tap()
+        XCTAssertTrue(app.buttons["recents.select"].waitForExistence(timeout: 4))
+        XCTAssertEqual(app.buttons["recents.markAllSeen"].label, "没有未读的未接来电")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 次通话")).firstMatch.exists)
+        app.buttons["短信"].tap()
+        for id in ["sms-list-actions", "sms-compose"] { assertRoundAction(app.buttons[id]) }
+        app.buttons["最近"].tap()
+        XCTAssertTrue(app.buttons["recents.markAllSeen"].waitForExistence(timeout: 4))
+        XCTAssertEqual(app.buttons["recents.markAllSeen"].label, "没有未读的未接来电")
+        XCTAssertTrue(app.segmentedControls.buttons["未接来电"].isSelected)
+    }
+
+    @MainActor func testInboxToolbarSwitchAndNativeSelectionActions() {
+        let app = openSelectableRecents()
+        defer { app.terminate() }
+        for _ in 0..<2 {
+            app.buttons["短信"].tap()
+            assertRoundAction(app.buttons["sms-compose"])
+            assertRoundAction(app.buttons["sms-list-actions"])
+            XCTAssertFalse(app.buttons["recents.markAllSeen"].isHittable)
+            app.buttons["最近"].tap()
+            for id in ["recents.recordings", "recents.markAllSeen", "recents.select"] {
+                assertRoundAction(app.buttons[id])
+            }
+            let mail = app.buttons["recents.markAllSeen"].frame
+            let select = app.buttons["recents.select"].frame
+            XCTAssertEqual(mail.midY, select.midY, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(select.minX - mail.maxX, 8)
+            XCTAssertFalse(app.buttons["sms-compose"].isHittable)
+        }
+
+        app.buttons["recents.select"].tap()
+        assertBottomActions(in: app, read: "recents.markSelectionSeen", delete: "recents.deleteSelection")
+        app.buttons["recents.cancelSelection"].tap()
+        app.buttons["短信"].tap()
+        app.buttons["sms-list-actions"].tap()
+        app.buttons["选择会话"].tap()
+        assertBottomActions(in: app, read: "sms.markSelectionRead", delete: "sms.deleteSelection")
+        app.buttons["sms.cancelSelection"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["sms.deleteSelection"].exists)
+    }
+
+    @MainActor private func assertBottomActions(in app: XCUIApplication, read: String, delete: String) {
+        let readButton = app.buttons[read]
+        let trash = app.buttons[delete]
+        XCTAssertTrue(readButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(trash.waitForExistence(timeout: 4))
+        XCTAssertFalse(trash.isEnabled)
+        XCTAssertLessThan(readButton.frame.maxX, app.frame.midX)
+        XCTAssertGreaterThan(trash.frame.minX, app.frame.midX)
+        XCTAssertEqual(readButton.frame.midY, trash.frame.midY, accuracy: 3)
+        XCTAssertGreaterThan(trash.frame.midY, app.frame.height * 0.75)
+        XCTAssertLessThan(trash.frame.width, app.frame.width * 0.25)
+    }
+
+    @MainActor private func assertReadFeedback(_ text: String, in app: XCUIApplication) {
+        let feedback = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@ AND label == %@", "recents.readFeedback", text))
+        XCTAssertTrue(feedback.firstMatch.waitForExistence(timeout: 2))
+    }
+
+    @MainActor private func assertRoundAction(_ button: XCUIElement) {
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        XCTAssertTrue(button.isHittable)
+        XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+        XCTAssertEqual(button.frame.width, button.frame.height, accuracy: 1)
+    }
+
+    @MainActor func testRecentsSelectionOnlyDeletesVisibleMissedCalls() {
+        let app = openSelectableRecents()
+        defer { app.terminate() }
+        app.buttons["recents.select"].tap()
+        app.buttons["recents.selectAll"].tap()
+        app.segmentedControls.buttons["未接来电"].tap()
+        let delete = app.buttons["recents.deleteSelection"]
+        XCTAssertFalse(delete.isEnabled)
+        app.buttons.matching(identifier: "recents.selectionRow").firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["已选 1 条"].exists)
+        XCTAssertTrue(app.buttons["recents.markSelectionSeen"].isEnabled)
+        delete.tap()
+        let confirm = app.buttons["删除 1 条记录"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 4))
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["暂无未接来电"].waitForExistence(timeout: 4))
+        app.segmentedControls.buttons["全部"].tap()
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 次通话")).count, 2)
+    }
+
     @MainActor func testAllAndMissedRecentFilter() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -153,7 +429,7 @@ final class SMSNavigationUITests: XCTestCase {
         XCTAssertEqual(markRead.label, "将全部未接来电标为已读")
         let recentShot = XCTAttachment(screenshot: app.screenshot()); recentShot.name = "180-explicit-mark-read"; recentShot.lifetime = .keepAlways; add(recentShot)
         markRead.tap()
-        XCTAssertFalse(markRead.isEnabled)
+        XCTAssertEqual(markRead.label, "没有未读的未接来电")
         app.segmentedControls.buttons["未接来电"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 次通话")).firstMatch.waitForExistence(timeout: 5))
     }
@@ -566,11 +842,56 @@ final class SMSNavigationUITests: XCTestCase {
 }
 
 final class SettingsJourneyUITests: XCTestCase {
-    @MainActor private func launchSettings() -> XCUIApplication {
+    @MainActor func testSettingsIconRowsKeepAlignedTapTargets() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        let rows = ["calls", "widgets", "preferences"].map { app.buttons["settings.link.\($0)"] }
+        for row in rows {
+            XCTAssertTrue(row.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+            XCTAssertEqual(row.frame.minX, rows[0].frame.minX, accuracy: 1)
+            XCTAssertEqual(row.frame.maxX, rows[0].frame.maxX, accuracy: 1)
+        }
+        for (above, below) in zip(rows, rows.dropFirst()) {
+            XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY + 1)
+        }
+    }
+
+    @MainActor func testNamedDeviceOpensFromHomeAndDeviceList() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_DUAL_SMS"] = "1"
+        app.launchEnvironment["AIRSIM_UI_SMS_SIM"] = "1"
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 10))
+        let inbox = XCTAttachment(screenshot: app.screenshot())
+        inbox.name = "SMS inbox"; inbox.lifetime = .keepAlways; add(inbox)
+        app.buttons["设置"].tap()
+        let device = app.buttons["settings.primaryDevice"]
+        XCTAssertTrue(device.waitForExistence(timeout: 5))
+        XCTAssertTrue(device.label.contains("工作手机"))
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Paired device"; shot.lifetime = .keepAlways; add(shot)
+        device.tap()
+        XCTAssertTrue(app.textFields["settings.deviceName"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        open("connections", in: app)
+        let listDevice = app.buttons["settings.device.sms-sim-fixture"]
+        XCTAssertTrue(listDevice.waitForExistence(timeout: 5))
+        XCTAssertTrue(listDevice.label.contains("工作手机"))
+        listDevice.tap()
+        XCTAssertTrue(app.textFields["settings.deviceName"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor private func launchSettings(emptyPairingScan: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        if emptyPairingScan { app.launchEnvironment["AIRSIM_UI_EMPTY_PAIRING"] = "1" }
         app.launch()
         XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 15))
         app.buttons["设置"].tap()
@@ -631,6 +952,33 @@ final class SettingsJourneyUITests: XCTestCase {
         let back = app.buttons["BackButton"]
         if back.exists { back.tap() }
         else { app.navigationBars.firstMatch.buttons.firstMatch.tap() }
+    }
+
+    @MainActor func testEmptyDiscoveryOffersManualPairingAndNeverSubmits() {
+        let app = launchSettings(emptyPairingScan: true)
+        defer { app.terminate() }
+        open("connections", in: app)
+        open("add", in: app)
+        open("pairAuto", in: app)
+        XCTAssertTrue(app.navigationBars["自动发现配对"].waitForExistence(timeout: 5))
+        let fallback = app.buttons["pairingManualFallback"]
+        let form = app.collectionViews.firstMatch
+        for _ in 0..<3 {
+            if fallback.waitForExistence(timeout: 4) && fallback.isHittable { break }
+            form.swipeUp()
+        }
+        XCTAssertTrue(fallback.isHittable)
+        fallback.tap()
+        XCTAssertTrue(app.navigationBars["手动地址配对"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textFields["manualPairingHost"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textFields["manualPairingPort"].exists)
+        let submit = app.buttons["连接并加密配对"]
+        if !submit.exists { form.swipeUp() }
+        XCTAssertTrue(submit.exists)
+        XCTAssertFalse(submit.isEnabled)
+        XCTAssertFalse(fallback.exists)
+        back(app)
+        XCTAssertTrue(app.navigationBars["添加设备"].waitForExistence(timeout: 3))
     }
 
     @MainActor func testCategoriesAndManualPairingPreserveNavigation() {
