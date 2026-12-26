@@ -89,6 +89,7 @@ public final class CoreTests {
 				String.join("\0", "/system/bin/app_process", "/system/bin",
 						"com.airsim.bridge.PhoneAudioBridge", "--listen-host", "127.0.0.1",
 						"--listen-port", "7581", "")));
+		assertStalePCMOwnerIsFoundBySocketAndUid();
 		String bridgeCommand = String.join("\0", "/system/bin/app_process", "/system/bin",
 				"com.airsim.bridge.PhoneAudioBridge", "--listen-host", "127.0.0.1",
 				"--listen-port", "7580", "");
@@ -1689,6 +1690,39 @@ public final class CoreTests {
 		return invokeIsStaleAudioBridgeForPackage(candidatePid, ownerPid, commandLine,
 				"CLASSPATH=/data/app/~~x/com.airsim.phonecontrol.standalone-y/base.apk\0",
 				"com.airsim.phonecontrol.standalone");
+	}
+
+	// After a Shizuku restart the old daemon user service (19143) still holds the owner socket,
+	// so the new supervisor (24680) must find it there. Values are from a HONOR BVL-AN00.
+	private static void assertStalePCMOwnerIsFoundBySocketAndUid() throws Exception {
+		String owner = "airsim-pcm-owner-com.airsim.phonecontrol.standalone";
+		String procNetUnix = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+				+ "0000000000000000: 00000003 00000000 00000000 0001 03 4661999 @" + owner + "\n"
+				+ "0000000000000000: 00000002 00000000 00010000 0001 01 4661908 @" + owner + "\n"
+				+ "0000000000000000: 00000002 00000000 00010000 0001 01 1234 @other-socket\n";
+		Class<?> policy;
+		try {
+			policy = Class.forName("com.airsim.phonecontrol.PhoneAudioBridgeProcessPolicy");
+			java.lang.reflect.Method inode = policy.getDeclaredMethod(
+					"listeningSocketInode", String.class, String.class);
+			java.lang.reflect.Method uid = policy.getDeclaredMethod("statusUid", String.class);
+			java.lang.reflect.Method stale = policy.getDeclaredMethod("isStaleOwner",
+					int.class, int.class, int.class, int.class, Iterable.class, long.class);
+			assertEquals(4_661_908L, inode.invoke(null, procNetUnix, owner));
+			assertEquals(-1L, inode.invoke(null, procNetUnix, "airsim-pcm-owner-com.example"));
+			assertEquals(2000, uid.invoke(null, "Name:\tapp_process\nUid:\t2000\t2000\t2000\t2000\n"));
+			java.util.List<String> fds = java.util.List.of("/dev/null", "socket:[4661908]", "pipe:[77]");
+			assertTrue((boolean) stale.invoke(null, 19_143, 24_680, 2000, 2000, fds, 4_661_908L));
+			assertTrue(!(boolean) stale.invoke(null, 24_680, 24_680, 2000, 2000, fds, 4_661_908L));
+			// A Root supervisor never stops a Shizuku one, and Shizuku never stops Root.
+			assertTrue(!(boolean) stale.invoke(null, 19_143, 24_680, 2000, 0, fds, 4_661_908L));
+			assertTrue(!(boolean) stale.invoke(null, 19_143, 24_680, 0, 2000, fds, 4_661_908L));
+			assertTrue(!(boolean) stale.invoke(null, 19_143, 24_680, 2000, 2000,
+					java.util.List.of("socket:[4661999]"), 4_661_908L));
+			assertTrue(!(boolean) stale.invoke(null, 19_143, 24_680, 2000, 2000, fds, -1L));
+		} catch (ReflectiveOperationException error) {
+			throw new AssertionError("stale PCM owner policy is missing", error);
+		}
 	}
 
 	private static boolean invokeIsStaleAudioBridgeForPackage(

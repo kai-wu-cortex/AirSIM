@@ -313,9 +313,7 @@ public final class ShizukuBridgeUserService extends Binder {
             }
             // A supervisor must own the bridge before it can retire any PCM
             // process. Root and Shizuku must never kill each other's live child.
-            if (bridgeOwnership == null) {
-                bridgeOwnership = new android.net.LocalServerSocket("airsim-pcm-owner-" + packageName);
-            }
+            if (bridgeOwnership == null) bridgeOwnership = acquireBridgeOwnership();
         }
         // Recovery belongs to the exclusive PCM owner. A second supervisor must
         // never restore a journal belonging to the first supervisor's live call.
@@ -357,6 +355,73 @@ public final class ShizukuBridgeUserService extends Binder {
             Log.i(TAG, "PCM bridge process started");
             return statusLocked();
         }
+    }
+
+    private android.net.LocalServerSocket acquireBridgeOwnership() throws IOException {
+        String name = "airsim-pcm-owner-" + packageName;
+        try { return new android.net.LocalServerSocket(name); }
+        catch (IOException busy) {
+            // A Shizuku restart can leave the previous daemon user service running with this
+            // lock: Shizuku 13.6.0 drops the server binder that its exit-on-death link needs.
+            List<Integer> owners = findStaleOwnerPids(name);
+            if (owners.isEmpty()) throw busy;
+            for (int pid : owners) {
+                Log.w(TAG, "stopping stale PCM owner pid=" + pid);
+                Process.killProcess(pid);
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            for (;;) {
+                try { return new android.net.LocalServerSocket(name); }
+                catch (IOException stillBusy) {
+                    if (System.nanoTime() >= deadline) throw stillBusy;
+                }
+                try { Thread.sleep(50); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted while stopping stale PCM owner", interrupted);
+                }
+            }
+        }
+    }
+
+    private List<Integer> findStaleOwnerPids(String socketName) {
+        List<Integer> result = new ArrayList<>();
+        long inode;
+        try {
+            inode = PhoneAudioBridgeProcessPolicy.listeningSocketInode(new String(
+                    Files.readAllBytes(new File("/proc/net/unix").toPath()), StandardCharsets.UTF_8),
+                    socketName);
+        } catch (IOException | SecurityException unreadable) {
+            return result;
+        }
+        File[] entries = new File("/proc").listFiles();
+        if (inode < 0 || entries == null) return result;
+        int ownerPid = Process.myPid();
+        int ownerUid = Process.myUid();
+        for (File entry : entries) {
+            int candidatePid;
+            try { candidatePid = Integer.parseInt(entry.getName()); }
+            catch (NumberFormatException ignored) { continue; }
+            try {
+                int candidateUid = PhoneAudioBridgeProcessPolicy.statusUid(new String(
+                        Files.readAllBytes(new File(entry, "status").toPath()), StandardCharsets.UTF_8));
+                if (candidateUid != ownerUid) continue;
+                File[] fds = new File(entry, "fd").listFiles();
+                if (fds == null) continue;
+                List<String> fdTargets = new ArrayList<>();
+                for (File fd : fds) {
+                    try { fdTargets.add(Files.readSymbolicLink(fd.toPath()).toString()); }
+                    catch (IOException ignored) { }
+                }
+                if (PhoneAudioBridgeProcessPolicy.isStaleOwner(
+                        candidatePid, ownerPid, candidateUid, ownerUid, fdTargets, inode)) {
+                    result.add(candidatePid);
+                }
+            } catch (IOException | SecurityException ignored) {
+                // Processes of other UIDs and exited processes are not readable.
+            }
+        }
+        return result;
     }
 
     private void stopStaleAudioBridges() throws IOException {

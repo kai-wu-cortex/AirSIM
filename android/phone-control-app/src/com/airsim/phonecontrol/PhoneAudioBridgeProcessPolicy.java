@@ -43,4 +43,48 @@ final class PhoneAudioBridgeProcessPolicy {
         }
         return false;
     }
+
+    /**
+     * Returns the inode of the listening abstract socket {@code @name} in /proc/net/unix text,
+     * or -1. Line format: Num RefCount Protocol Flags Type St Inode Path; Flags 00010000 is
+     * __SO_ACCEPTCON, set only on a listening socket.
+     */
+    static long listeningSocketInode(String procNetUnix, String name) {
+        if (procNetUnix == null || name == null || name.isEmpty()) return -1;
+        for (String line : procNetUnix.split("\n")) {
+            String[] fields = line.trim().split("\\s+");
+            if (fields.length != 8 || !fields[7].equals("@" + name)) continue;
+            if (!"00010000".equals(fields[3])) continue;
+            try { return Long.parseLong(fields[6]); }
+            catch (NumberFormatException ignored) { return -1; }
+        }
+        return -1;
+    }
+
+    /** Real UID from /proc/<pid>/status text ("Uid:\treal\teffective\t..."), or -1. */
+    static int statusUid(String status) {
+        if (status == null) return -1;
+        for (String line : status.split("\n")) {
+            if (!line.startsWith("Uid:")) continue;
+            String[] fields = line.substring("Uid:".length()).trim().split("\\s+");
+            try { return Integer.parseInt(fields[0]); }
+            catch (NumberFormatException ignored) { return -1; }
+        }
+        return -1;
+    }
+
+    /**
+     * A supervisor may stop another process only if it holds the PCM owner socket and runs as
+     * the same uid. Root and Shizuku never stop each other's supervisor.
+     */
+    static boolean isStaleOwner(int candidatePid, int ownerPid, int candidateUid, int ownerUid,
+            Iterable<String> fdTargets, long ownerSocketInode) {
+        if (candidatePid <= 0 || candidatePid == ownerPid || candidateUid != ownerUid) return false;
+        if (ownerSocketInode < 0 || fdTargets == null) return false;
+        String target = "socket:[" + ownerSocketInode + "]";
+        for (String fd : fdTargets) {
+            if (target.equals(fd)) return true;
+        }
+        return false;
+    }
 }
