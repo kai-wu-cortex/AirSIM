@@ -4,15 +4,16 @@ import java.io.IOException;
 
 /** One remote-call mute cycle; the backend runs with Shizuku shell/root identity. */
 final class LocalOutputMuteController {
-    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
+    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, MINIMUM_WITH_MIC_MUTE, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
     static String normalizeSelection(String value) {
-        return "preserve".equals(value) || "minimum".equals(value) ? value : "auto";
+        return "preserve".equals(value) || "minimum".equals(value) || "minimum_mic_mute".equals(value) ? value : "auto";
     }
 
     static Strategy configuredStrategy(String selection, String manufacturer, String model) {
         String choice = normalizeSelection(selection);
         if ("preserve".equals(choice)) return Strategy.PRESERVE_VOLUME;
         if ("minimum".equals(choice)) return Strategy.MINIMUM_NONZERO_VOLUME;
+        if ("minimum_mic_mute".equals(choice)) return Strategy.MINIMUM_WITH_MIC_MUTE;
         String maker = manufacturer == null ? "" : manufacturer.trim();
         if ("google".equalsIgnoreCase(maker) && "pixel 6".equalsIgnoreCase(model))
             return Strategy.PRESERVE_VOLUME;
@@ -28,6 +29,7 @@ final class LocalOutputMuteController {
         if ("isolate_local".equals(policy)) return Strategy.ISOLATE_LOCAL;
         if ("preserve_volume".equals(policy)) return Strategy.PRESERVE_VOLUME;
         if ("minimum_nonzero_volume".equals(policy)) return Strategy.MINIMUM_NONZERO_VOLUME;
+        if ("minimum_with_mic_mute".equals(policy)) return Strategy.MINIMUM_WITH_MIC_MUTE;
         throw new IOException("unsupported audio volume policy");
     }
     static Strategy strategyForManufacturer(String manufacturer) {
@@ -74,10 +76,16 @@ final class LocalOutputMuteController {
     }
     boolean isVerifiedMuted() { return verifiedMuted; }
     boolean isVerifiedMinimum() { return verifiedMinimum; }
-    boolean usesMinimumVolume() { return strategy == Strategy.MINIMUM_VOLUME || strategy == Strategy.MINIMUM_NONZERO_VOLUME; }
+    boolean usesMinimumVolume() {
+        return strategy == Strategy.MINIMUM_VOLUME
+                || strategy == Strategy.MINIMUM_NONZERO_VOLUME
+                || strategy == Strategy.MINIMUM_WITH_MIC_MUTE;
+    }
     /** Exposes the exact OS boundary this controller owns (tests and diagnostics). */
     Backend backend() { return backend; }
-    private boolean requiresUnmutedCapture() { return strategy == Strategy.MINIMUM_NONZERO_VOLUME; }
+    private boolean requiresUnmutedCapture() {
+        return strategy == Strategy.MINIMUM_NONZERO_VOLUME || strategy == Strategy.MINIMUM_WITH_MIC_MUTE;
+    }
     static String policyName(Strategy strategy) {
         return switch (strategy) {
             case OUTPUT_ONLY -> "output_only";
@@ -86,6 +94,7 @@ final class LocalOutputMuteController {
             case MUTE -> "mute";
             case MINIMUM_VOLUME -> "minimum_volume";
             case MINIMUM_NONZERO_VOLUME -> "minimum_nonzero_volume";
+            case MINIMUM_WITH_MIC_MUTE -> "minimum_with_mic_mute";
         };
     }
     String policyName() { return policyName(strategy); }

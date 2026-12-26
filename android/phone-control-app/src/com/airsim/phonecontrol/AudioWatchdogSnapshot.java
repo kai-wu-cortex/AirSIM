@@ -18,7 +18,8 @@ record AudioWatchdogSnapshot(boolean muted, int volume, int mode, boolean speake
             int volume = Integer.parseInt(fields.get("volume"));
             int mode = Integer.parseInt(fields.get("mode"));
             if (volume < 0) throw new IllegalArgumentException();
-            boolean captureSafe = "minimum_nonzero_volume".equals(fields.get("output_policy"));
+            boolean captureSafe = "minimum_nonzero_volume".equals(fields.get("output_policy"))
+                    || "minimum_with_mic_mute".equals(fields.get("output_policy"));
             boolean minimumPolicy = captureSafe || "minimum_volume".equals(fields.get("output_policy"));
             boolean micRequired = "isolate_local".equals(fields.get("output_policy"));
             boolean isolate = micRequired || "output_only".equals(fields.get("output_policy"));

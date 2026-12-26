@@ -48,6 +48,8 @@ public final class ShizukuBridgeUserService extends Binder {
     private volatile LocalOutputMuteController outputMute;
     private volatile boolean outputFallback;
     private volatile LocalAudioIsolationController localIsolation;
+    private boolean micMuteActive;
+    private boolean previousMicMuted;
     private LocalAudioIsolationController.Store isolationStore;
     private final IsolationLease isolationLease = new IsolationLease();
     private java.util.function.LongSupplier isolationClock = () -> System.nanoTime() / 1_000_000L;
@@ -456,7 +458,16 @@ public final class ShizukuBridgeUserService extends Binder {
             outputStrategy = "voble".equals(transport) ? "voble" : "vowlan";
             boolean outputOnly = desired == LocalOutputMuteController.Strategy.OUTPUT_ONLY;
             boolean full = desired == LocalOutputMuteController.Strategy.ISOLATE_LOCAL;
+            boolean withMicMute = desired == LocalOutputMuteController.Strategy.MINIMUM_WITH_MIC_MUTE;
             if (!muted || !outputOnly) outputFallback = false;
+            if (micMuteActive && (!muted || !withMicMute)) {
+                AudioManager audio = shellAudioManager();
+                audioOperations.run(() -> {
+                    if (audio.isMicrophoneMute() != previousMicMuted) audio.setMicrophoneMute(previousMicMuted);
+                    return null;
+                });
+                micMuteActive = false;
+            }
             if (localIsolation != null && (!muted || (!outputOnly && !full) || localIsolation.controlsMic() != full)) {
                 isolationLease.revoke();
                 localIsolation.setIsolated(false);
@@ -511,6 +522,18 @@ public final class ShizukuBridgeUserService extends Binder {
             // A transport change does not own a new volume snapshot: all modes
             // obey this separate, user-selected output/capture policy.
             String result = outputMute.setMuted(true);
+            if (withMicMute) {
+                AudioManager audio = shellAudioManager();
+                if (!micMuteActive) {
+                    previousMicMuted = audioOperations.run(audio::isMicrophoneMute);
+                    micMuteActive = true;
+                }
+                audioOperations.run(() -> {
+                    if (!audio.isMicrophoneMute()) audio.setMicrophoneMute(true);
+                    return null;
+                });
+                result = result + " mic_muted=true";
+            }
             return outputFallback ? result + " output_fallback=true" : result;
         }
     }
