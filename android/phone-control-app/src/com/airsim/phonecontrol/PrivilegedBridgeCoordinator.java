@@ -70,7 +70,8 @@ final class PrivilegedBridgeCoordinator {
     }
 
     synchronized void setOutputPolicy(String policy) throws Exception {
-        if (!"output_only".equals(policy) && !"isolate_local".equals(policy) && !"preserve_volume".equals(policy) && !"minimum_nonzero_volume".equals(policy))
+        if (!"output_only".equals(policy) && !"isolate_local".equals(policy) && !"preserve_volume".equals(policy)
+                && !"minimum_nonzero_volume".equals(policy) && !"minimum_with_mic_mute".equals(policy))
             throw new java.io.IOException("unsupported audio volume policy");
         outputPolicy = policy;
         if (transport != null && hasMuteIntent)
