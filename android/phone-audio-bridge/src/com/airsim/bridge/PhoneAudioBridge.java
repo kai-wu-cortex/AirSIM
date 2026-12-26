@@ -640,15 +640,19 @@ public final class PhoneAudioBridge {
     }
 
     private static AudioTrack createPlayback(AudioAttributes attributes, PCMPlaybackProfile profile) {
-        return new AudioTrack.Builder()
+        AudioTrack.Builder builder = new AudioTrack.Builder()
                 .setAudioAttributes(attributes)
                 .setAudioFormat(new AudioFormat.Builder().setEncoding(ENCODING)
                         .setSampleRate(profile.rate())
                         .setChannelMask(profile.channels() == 2 ? AudioFormat.CHANNEL_OUT_STEREO : CHANNEL_OUT)
                         .build())
                 .setBufferSizeInBytes(profile.bufferBytes())
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
+                .setTransferMode(AudioTrack.MODE_STREAM);
+        if (Build.VERSION.SDK_INT >= 31) {
+            android.content.Context shell = VirtualHandsfree.resolvedShellContext();
+            if (shell != null) builder.setContext(shell);
+        }
+        return builder.build();
     }
 
     private static void playUplink(
