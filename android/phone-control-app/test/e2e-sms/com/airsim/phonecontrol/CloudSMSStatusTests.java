@@ -81,6 +81,15 @@ public final class CloudSMSStatusTests {
         cases++;
     }
 
+    private void retryResponse(int code, String body, CloudSMSStatus.Result expected) throws Exception {
+        flush(0, id -> new Response(code, body, 0), "one");
+        expect(expected, 1);
+        equal(false, status.summary().description().contains("fixture"));
+        equal(List.of(), settled);
+        equal(List.of(), rejected);
+        cases++;
+    }
+
     private void malformed() throws Exception {
         flush(0, id -> new Response(202, "not-json", 0), "one");
         expect(RETRYING, 1);
@@ -162,6 +171,11 @@ public final class CloudSMSStatusTests {
             new CloudSMSStatusTests().accepted(response, UNCONFIRMED);
         }
         new CloudSMSStatusTests().ambiguousFailure();
+        new CloudSMSStatusTests().retryResponse(502,
+                "{\n  \"trace\": \"fixture\",\n  \"error\": \"APNs delivery failed\"\n}", PUSH_FAILED);
+        new CloudSMSStatusTests().retryResponse(502, "<html>APNs delivery failed</html>", RETRYING);
+        new CloudSMSStatusTests().retryResponse(502, "{\"message\":\"APNs delivery failed\"}", RETRYING);
+        new CloudSMSStatusTests().retryResponse(503, FAILURE.body(), RETRYING);
         new CloudSMSStatusTests().malformed();
         new CloudSMSStatusTests().rejection();
         new CloudSMSStatusTests().eviction();

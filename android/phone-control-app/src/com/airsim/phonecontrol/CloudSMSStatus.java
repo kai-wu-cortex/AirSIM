@@ -3,6 +3,7 @@ package com.airsim.phonecontrol;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** One SMS transport lifetime. Only the serial uploader writes, the UI reads an immutable summary. */
@@ -84,12 +85,20 @@ final class CloudSMSStatus {
     }
 
     Result retrying(Throwable error) {
-        Result failure = error instanceof RelayHTTPException http && http.statusCode() == 502
-                && "{\"error\":\"APNs delivery failed\"}".equals(http.detailBody().trim())
-                ? Result.PUSH_FAILED : Result.RETRYING;
+        Result failure = isPushFailure(error) ? Result.PUSH_FAILED : Result.RETRYING;
         failures.put(attempting, failure);
         publish(failure);
         return failure;
+    }
+
+    private static boolean isPushFailure(Throwable error) {
+        if (!(error instanceof RelayHTTPException http) || http.statusCode() != 502) return false;
+        try {
+            return "APNs delivery failed".equals(new JSONObject(http.detailBody()).opt("error"));
+        } catch (JSONException ignored) {
+            // A gateway can return HTML or a blank body. Leave the retry decision to the uploader.
+            return false;
+        }
     }
 
     private void publish(Result latest) {
