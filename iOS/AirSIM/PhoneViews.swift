@@ -1409,7 +1409,7 @@ struct RecentsView: View {
 
 struct SMSConversationListState {
     var searchText = ""
-    var showingComposer = false
+    var composer: SMSComposeDraft?
     var showingClearConfirmation = false
     var editMode: EditMode = .inactive
     var selectedConversations: Set<SMSConversationKey> = []
@@ -1453,7 +1453,7 @@ struct SMSConversationListToolbar: ToolbarContent {
                 .accessibilityIdentifier("sms.cancelSelection")
             } else {
                 InboxTrailingActions(motion: $toolbarMotion, hasUnread: !model.unseenMissedCallIDs.isEmpty) {
-                    state.showingComposer = true
+                    state.composer = SMSComposeDraft()
                 }
             }
         }
@@ -1580,7 +1580,6 @@ private struct SMSInboxSearchField: UIViewRepresentable {
 struct MessagesView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var contacts: ContactStore
-    @Binding var pendingRecipient: String?
     @Binding var state: SMSConversationListState
     let openConversation: (SMSConversationKey) -> Void
 
@@ -1673,14 +1672,6 @@ struct MessagesView: View {
             .task { await contacts.loadIfAuthorized() }
             .task {
                 await model.loadMessagesFromAgent(silently: true)
-            }
-            .onChange(of: pendingRecipient) { recipient in
-                if recipient != nil { state.showingComposer = true }
-            }
-            .sheet(isPresented: $state.showingComposer, onDismiss: { pendingRecipient = nil }) {
-                MessageComposer(initialRecipient: pendingRecipient ?? "")
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
             .confirmationDialog(L10n.t("清空全部短信"), isPresented: $state.showingClearConfirmation, titleVisibility: .visible) {
                 Button(L10n.t("删除"), role: .destructive) {
@@ -1815,31 +1806,98 @@ struct MessagesView: View {
     }
 }
 
-private struct SMSAccountPicker: View {
-    @EnvironmentObject private var model: AppModel
-    let recipient: String
-    var body: some View {
-        if let agentID = model.currentAndroidAgent?.id ?? AndroidAgentBindingPreference.selected() {
-            let slots = model.smsSIMSlots(for: agentID)
-            if !slots.isEmpty {
-                CompactSIMPicker(slots: slots,
-                    selectedID: model.selectedSMSSlotID(for: agentID, recipient: recipient),
-                    select: { slot in model.selectSMSSlot(slot.id, for: agentID, recipient: recipient) }) {
-                    HStack(spacing: 4) {
-                        Text(slots.first(where: { $0.id == model.selectedSMSSlotID(for: agentID, recipient: recipient) })?.label ?? "发送卡")
-                            .lineLimit(1)
-                        if slots.count > 1 { Image(systemName: "chevron.down").font(.caption2.weight(.semibold)) }
-                    }
-                    .font(.caption)
-                }
-                .disabled(slots.count < 2)
-                .accessibilityLabel("发送线路，\(slots.first(where: { $0.id == model.selectedSMSSlotID(for: agentID, recipient: recipient) })?.label ?? "安卓默认短信卡")")
-                .accessibilityIdentifier("sms.simSelector")
-            } else {
-                Label("安卓默认短信卡", systemImage: "simcard").font(.caption).foregroundStyle(.secondary)
-            }
+@MainActor
+final class SMSComposeDraft: ObservableObject, Identifiable {
+    @Published var recipient: String
+    @Published var text = ""
+    @Published private(set) var line: SMSReplyLine?
+    @Published private(set) var sending = false
+    // Older devices can send via Android's default without advertising accounts.
+    @Published private var defaultDevice: String?
+
+    init(recipient: String = "") { self.recipient = recipient }
+
+    func choose(_ slot: AndroidSIMSlot, agentID: String, using model: AppModel) {
+        line = slot.smsLine(agentID: agentID)
+        defaultDevice = nil
+        model.selectSMSSlot(slot.id, for: agentID, recipient: recipient)
+    }
+
+    func captureLine(using model: AppModel) {
+        guard line == nil, defaultDevice == nil, !text.isEmpty,
+              let id = model.smsDeviceID else { return }
+        let selected = model.selectedSMSSlotID(for: id, recipient: recipient)
+        if let slot = model.smsSIMSlots(for: id).first(where: { $0.id == selected }) {
+            line = slot.smsLine(agentID: id)
+        } else {
+            defaultDevice = id
         }
     }
+
+    func needsSelection(using model: AppModel) -> Bool {
+        if let line {
+            guard model.smsDeviceID == line.agentID else { return true }
+            return line.matchingSlot(in: model.smsSIMSlots(for: line.agentID)) == nil
+        }
+        if let defaultDevice {
+            return defaultDevice != model.smsDeviceID || !model.smsSIMSlots(for: defaultDevice).isEmpty
+        }
+        return false
+    }
+
+    func send(using model: AppModel) async -> Bool {
+        guard !sending else { return false }
+        captureLine(using: model)
+        guard !needsSelection(using: model) else { return false }
+        let target = recipient
+        let body = text
+        sending = true
+        defer { sending = false }
+        // Reuse the reply path's live transport validation without changing
+        // how replies to a non-current device are routed.
+        let sent = await model.sendSMS(to: target, content: body, replyLine: line)
+        return sent && recipient == target && text == body
+    }
+}
+
+private struct SMSAccountPicker: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var draft: SMSComposeDraft
+
+    var body: some View {
+        let invalid = draft.needsSelection(using: model)
+        let slots = model.smsDeviceID.map { model.smsSIMSlots(for: $0) } ?? []
+        if let agentID = model.smsDeviceID, !slots.isEmpty {
+            let selected = invalid ? nil : (draft.line?.accountID ?? model.selectedSMSSlotID(for: agentID, recipient: draft.recipient))
+            let title = slots.first(where: { $0.id == selected })?.label ?? "请选择发送卡"
+            CompactSIMPicker(slots: slots, selectedID: selected, select: { slot in
+                draft.choose(slot, agentID: agentID, using: model)
+            }) {
+                HStack(spacing: 4) {
+                    Text(title).lineLimit(1)
+                    if slots.count > 1 || invalid { Image(systemName: "chevron.down").font(.caption2.weight(.semibold)) }
+                }
+                .font(.caption)
+            }
+            .disabled(slots.count < 2 && !invalid)
+            .accessibilityLabel("发送线路，\(title)")
+            .accessibilityIdentifier("sms.simSelector")
+        } else if invalid {
+            Text("发送卡已变化，请重新选择").font(.caption)
+        } else if model.smsDeviceID != nil {
+            Label("安卓默认短信卡", systemImage: "simcard").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// RootView keeps only the current conversation across navigation and size changes.
+final class SMSReplyDraft: ObservableObject, Identifiable {
+    @Published var conversation: SMSConversationKey
+    @Published var chosenLine: SMSReplyLine?
+    @Published var text = ""
+    @Published var sending = false
+
+    init(conversation: SMSConversationKey) { self.conversation = conversation }
 }
 
 struct MessageThreadView: View {
@@ -1851,8 +1909,8 @@ struct MessageThreadView: View {
     @State private var showingConversationInfo = false
     @State private var isVisible = false
     // Keep the draft when a later modem delivery corrects a MIUI preview.
-    @State var conversation: SMSConversationKey
-    @State private var chosenLine: SMSReplyLine?
+    @ObservedObject var draft: SMSReplyDraft
+    private var conversation: SMSConversationKey { draft.conversation }
     private var sender: String { conversation.sender }
     var usesSystemBack = true
     var returnMotion: SMSReturnMotion? = nil
@@ -1861,8 +1919,6 @@ struct MessageThreadView: View {
     private static let avatarSize: CGFloat = 60
     @State private var bottomOverlayHeight: CGFloat = 64
     @StateObject private var scrollEdges = SMSScrollEdgeSource()
-    @State private var reply = ""
-    @State private var sendingReply = false
     @State private var feedbackClock = Date()
     @State private var pendingDeletion: Set<String> = []
     @State private var showingDeleteConfirmation = false
@@ -1885,7 +1941,7 @@ struct MessageThreadView: View {
 
 
     private var trimmedReply: String {
-        reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var replyAgentID: String? {
@@ -1899,7 +1955,7 @@ struct MessageThreadView: View {
     private var replyLine: SMSReplyLine? {
         guard let agentID = replyAgentID else { return nil }
         let lines = replySlots.map { $0.smsLine(agentID: agentID) }
-        if let chosenLine {
+        if let chosenLine = draft.chosenLine {
             return lines.contains(chosenLine) ? chosenLine : nil
         }
         guard let latest = messages.last else { return nil }
@@ -1921,13 +1977,13 @@ struct MessageThreadView: View {
             } else {
                 let selected = replyLine
                 CompactSIMPicker(slots: slots, selectedID: selected?.accountID, select: { slot in
-                    chosenLine = slot.smsLine(agentID: agentID)
+                    draft.chosenLine = slot.smsLine(agentID: agentID)
                 }) {
                     Label(slots.first(where: { $0.id == selected?.accountID })?.displayName ?? "请选择发送卡",
                           systemImage: "simcard")
                 }
                 .accessibilityIdentifier("sms.simSelector")
-                .disabled(sendingReply)
+                .disabled(draft.sending)
             }
         } else {
             Text("请先选择发送设备").foregroundStyle(.secondary)
@@ -1961,7 +2017,7 @@ struct MessageThreadView: View {
                     Label("发送线路与联系人", systemImage: "simcard")
                 }
                 Button {
-                    if let text = UIPasteboard.general.string { reply += text }
+                    if let text = UIPasteboard.general.string { draft.text += text }
                     composerFocused = true
                 } label: {
                     Label("粘贴", systemImage: "doc.on.clipboard")
@@ -1978,7 +2034,7 @@ struct MessageThreadView: View {
             .accessibilityIdentifier("sms.actions")
 
             HStack(alignment: .bottom, spacing: 0) {
-                TextField(L10n.t("信息 · 短信"), text: $reply, axis: .vertical)
+                TextField(L10n.t("信息 · 短信"), text: $draft.text, axis: .vertical)
                     .accessibilityIdentifier("sms.reply")
                     .focused($composerFocused)
                     .textFieldStyle(.plain)
@@ -1989,7 +2045,7 @@ struct MessageThreadView: View {
                 if !trimmedReply.isEmpty {
                     Button(action: sendReply) {
                         Group {
-                            if sendingReply { ProgressView().tint(.white) }
+                            if draft.sending { ProgressView().tint(.white) }
                             else { Image(systemName: "arrow.up") }
                         }
                             .font(.system(size: 17, weight: .bold))
@@ -2000,8 +2056,8 @@ struct MessageThreadView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.t(sendingReply ? "正在发送" : "发送"))
-                    .disabled(sendingReply || (replyFeedback?.remainingSeconds(at: feedbackClock) ?? 0) > 0)
+                    .accessibilityLabel(L10n.t(draft.sending ? "正在发送" : "发送"))
+                    .disabled(draft.sending || (replyFeedback?.remainingSeconds(at: feedbackClock) ?? 0) > 0)
                     .opacity((replyFeedback?.remainingSeconds(at: feedbackClock) ?? 0) > 0 ? 0.4 : 1)
                 } else {
                     // SMS has no audio-message transport. This opens the system
@@ -2091,23 +2147,23 @@ struct MessageThreadView: View {
 
     private func sendReply() {
         let body = trimmedReply
-        guard !body.isEmpty, !sendingReply,
+        guard !body.isEmpty, !draft.sending,
               (replyFeedback?.remainingSeconds(at: Date()) ?? 0) == 0 else { return }
         guard let line = replyLine else {
             showingConversationInfo = true
             return
         }
-        let draft = reply
+        let submitted = draft.text
         let recipient = sender
-        sendingReply = true
+        draft.sending = true
         Task {
             let sent = await model.sendSMS(to: recipient, content: body, replyLine: line)
             if sent {
-                if reply == draft { reply = "" }
-                conversation = line.conversation(with: recipient)
-                chosenLine = nil
+                if draft.text == submitted { draft.text = "" }
+                draft.conversation = line.conversation(with: recipient)
+                draft.chosenLine = nil
             }
-            sendingReply = false
+            draft.sending = false
         }
     }
 
@@ -2122,8 +2178,8 @@ struct MessageThreadView: View {
         .onChange(of: messages) { [previous = messages.last] rows in
             selection.reconcile(with: rows)
             if rows.isEmpty, let previous, let corrected = model.correctedSMSConversation(for: previous) {
-                conversation = corrected
-                chosenLine = nil
+                draft.conversation = corrected
+                draft.chosenLine = nil
             } else {
                 acknowledgeVisibleMessages()
             }
@@ -2387,16 +2443,14 @@ private final class SMSMessageShareItem: NSObject, UIActivityItemSource {
     }
 }
 
-private struct MessageComposer: View {
+struct MessageComposer: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var model: AppModel
-    @State private var recipient: String
-    @State private var content = ""
-    @State private var sending = false
+    @ObservedObject var draft: SMSComposeDraft
     @State private var feedbackClock = Date()
     @State private var showingContacts = false
 
-    init(initialRecipient: String) { _recipient = State(initialValue: initialRecipient) }
+    private var recipient: String { draft.recipient }
 
     private var matchedContact: ContactStore.Contact? {
         model.contacts.contact(for: recipient)
@@ -2419,8 +2473,8 @@ private struct MessageComposer: View {
 
     private var canSend: Bool {
         !recipient.trimmingCharacters(in: .whitespaces).isEmpty
-            && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !sending
+            && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !draft.sending && !draft.needsSelection(using: model)
             && (feedback?.remainingSeconds(at: feedbackClock) ?? 0) == 0
     }
 
@@ -2430,7 +2484,7 @@ private struct MessageComposer: View {
                 recipientBar
                 HStack(spacing: 8) {
                     Text("发件线路：").font(.subheadline).foregroundStyle(.secondary)
-                    SMSAccountPicker(recipient: recipient).disabled(sending)
+                    SMSAccountPicker(draft: draft).disabled(draft.sending)
                     Spacer()
                 }
                 .padding(.horizontal, 16).padding(.vertical, 8)
@@ -2461,10 +2515,11 @@ private struct MessageComposer: View {
                 }
             }
             .modifier(SMSProtectionClock(deadline: feedback?.retryAfter, date: $feedbackClock))
+            .onChange(of: draft.text) { _ in draft.captureLine(using: model) }
             .task { await model.contacts.loadIfAuthorized(force: true) }
             .sheet(isPresented: $showingContacts) {
                 MessageContactPicker { phone in
-                    recipient = phone
+                    draft.recipient = phone
                     showingContacts = false
                 }
                 .environmentObject(model)
@@ -2486,7 +2541,8 @@ private struct MessageComposer: View {
             Text(L10n.t("收件人："))
                 .foregroundStyle(.secondary)
 
-            TextField(L10n.t("输入号码或姓名"), text: $recipient)
+            TextField(L10n.t("输入号码或姓名"), text: $draft.recipient)
+                .accessibilityIdentifier("sms.recipient")
                 .textFieldStyle(.plain)
                 .keyboardType(.phonePad)
                 .textContentType(.telephoneNumber)
@@ -2514,7 +2570,7 @@ private struct MessageComposer: View {
             HStack(spacing: 8) {
                 ForEach(suggestions) { contact in
                     Button {
-                        recipient = contact.phones.first ?? recipient
+                        draft.recipient = contact.phones.first ?? recipient
                     } label: {
                         HStack(spacing: 7) {
                             InitialAvatar(name: contact.name, photoData: contact.photoData, size: 28)
@@ -2545,7 +2601,8 @@ private struct MessageComposer: View {
     private var messageInputBar: some View {
         VStack(spacing: 5) {
             HStack(alignment: .bottom, spacing: 9) {
-                TextField(L10n.t("短信内容"), text: $content, axis: .vertical)
+                TextField(L10n.t("短信内容"), text: $draft.text, axis: .vertical)
+                    .accessibilityIdentifier("sms.body")
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)
                     .padding(.horizontal, 13)
@@ -2581,13 +2638,8 @@ private struct MessageComposer: View {
 
     private func sendNow() {
         guard canSend else { return }
-        let submittedRecipient = recipient
-        let submittedContent = content
-        sending = true
         Task {
-            if await model.sendSMS(to: submittedRecipient, content: submittedContent),
-               recipient == submittedRecipient, content == submittedContent { dismiss() }
-            sending = false
+            if await draft.send(using: model) { dismiss() }
         }
     }
 }

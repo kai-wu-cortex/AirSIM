@@ -328,6 +328,15 @@ extension AndroidSIMSlot {
     }
 }
 
+extension SMSReplyLine {
+    func matchingSlot(in slots: [AndroidSIMSlot]) -> AndroidSIMSlot? {
+        let matches = slots.filter { $0.id == accountID }
+        guard !accountID.isEmpty, matches.count == 1, let slot = matches.first,
+              slot.smsLine(agentID: agentID) == self else { return nil }
+        return slot
+    }
+}
+
 /// 移动端 App 的主状态中心：前台轮询模块代理并驱动五个主要页面。
 @MainActor
 final class AppModel: ObservableObject {
@@ -4098,10 +4107,10 @@ final class AppModel: ObservableObject {
 #endif
     }
 
-    private var smsFeedbackDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
+    var smsDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
 
     func smsSubmissionFeedback(for recipient: String, agentID: String? = nil, at date: Date = Date()) -> SMSSubmissionFeedback? {
-        guard let id = agentID ?? smsFeedbackDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
+        guard let id = agentID ?? smsDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
               feedback.isVisible(for: Self.validatedNumber(recipient), at: date) else { return nil }
         return feedback
     }
@@ -4113,7 +4122,7 @@ final class AppModel: ObservableObject {
         guard !target.isEmpty, !body.isEmpty, body.count <= 2_000 else { return false }
         var smsRoute = "none"
         var smsSlotLabel = "-"
-        let selectedFeedbackDeviceID = replyLine?.agentID ?? smsFeedbackDeviceID
+        let selectedFeedbackDeviceID = replyLine?.agentID ?? smsDeviceID
         var feedbackDeviceID = selectedFeedbackDeviceID
         let submissionStartedAt = Date()
         if let feedback = smsSubmissionFeedback(for: target, agentID: selectedFeedbackDeviceID), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
@@ -4140,9 +4149,7 @@ final class AppModel: ObservableObject {
             let smsSlot = replyLine?.accountID ?? smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
             let sendingSlot: AndroidSIMSlot?
             if let replyLine {
-                let matches = (smsTransportSlots(for: replyLine.agentID) ?? []).filter { $0.id == replyLine.accountID }
-                guard !replyLine.accountID.isEmpty, matches.count == 1, let slot = matches.first,
-                      slot.smsLine(agentID: replyLine.agentID) == replyLine else {
+                guard let slot = replyLine.matchingSlot(in: smsTransportSlots(for: replyLine.agentID) ?? []) else {
                     errorMessage = L10n.t("发送卡已变化，请重新选择")
                     return false
                 }
@@ -4250,7 +4257,7 @@ final class AppModel: ObservableObject {
                 )
             }
             // Keep raw device errors in diagnostics, not the user-facing alert.
-            if replyLine != nil || selectedFeedbackDeviceID == smsFeedbackDeviceID { errorMessage = feedback.message }
+            if replyLine != nil || selectedFeedbackDeviceID == smsDeviceID { errorMessage = feedback.message }
             return false
         }
     }

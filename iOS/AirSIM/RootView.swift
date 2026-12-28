@@ -195,9 +195,8 @@ struct RootView: View {
     @State private var showingRecentsDetail = false
     @State private var callbackSIMRequest: CallbackSIMDialRequest?
     @State private var dialRequestInFlight = false
-    @State private var pendingSMSRecipient: String?
     @State private var messageListState = SMSConversationListState()
-    @State private var selectedConversation: SMSConversationKey?
+    @State private var replyDraft: SMSReplyDraft?
     @State private var showingConversation = false
     @State private var smsReturnMotion = SMSReturnMotion()
     @State private var callBrowsing = CallBrowsingState()
@@ -228,6 +227,11 @@ struct RootView: View {
                         .zIndex(1)
                 }
                 phoneTabs
+                    .sheet(item: $messageListState.composer) { draft in
+                        MessageComposer(draft: draft)
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                    }
             }
             .tint(settings.theme.accent)
             .environment(\.inAppCallOverlayVisible, callOverlayVisible)
@@ -410,9 +414,9 @@ struct RootView: View {
             NavigationSplitView {
                 messagesList.navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
             } detail: {
-                if let key = selectedConversation, showingConversation {
-                    MessageThreadView(conversation: key, usesSystemBack: false, onBack: { showingConversation = false })
-                        .id(key)
+                if let draft = replyDraft, showingConversation {
+                    MessageThreadView(draft: draft, usesSystemBack: false, onBack: { showingConversation = false })
+                        .id(draft.id)
                 } else {
                     ContentUnavailableView("选择一段对话", systemImage: "message",
                         description: Text("从左侧选择短信，或新建一条短信。"))
@@ -424,10 +428,10 @@ struct RootView: View {
                 messagesList
                     .background(SMSListReturnTransition(motion: smsReturnMotion))
                     .navigationDestination(isPresented: $showingConversation) {
-                        if let key = selectedConversation {
-                            MessageThreadView(conversation: key, returnMotion: smsReturnMotion,
+                        if let draft = replyDraft {
+                            MessageThreadView(draft: draft, returnMotion: smsReturnMotion,
                                               onBack: { showingConversation = false })
-                                .id(key)
+                                .id(draft.id)
                                 .toolbar(.hidden, for: .tabBar)
                         }
                     }
@@ -436,7 +440,7 @@ struct RootView: View {
     }
 
     private var messagesList: some View {
-        MessagesView(pendingRecipient: $pendingSMSRecipient, state: $messageListState,
+        MessagesView(state: $messageListState,
                      openConversation: showSMSConversation)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -578,7 +582,7 @@ struct RootView: View {
     private func composeMessage(_ number: String) {
         minimizeCall()
         showingConversation = false
-        pendingSMSRecipient = number
+        messageListState.composer = SMSComposeDraft(recipient: number)
         selectedTab = .messages
     }
 
@@ -609,7 +613,9 @@ struct RootView: View {
 
     private func showSMSConversation(_ key: SMSConversationKey) {
         if selectedTab != .messages { selectedTab = .messages }
-        selectedConversation = key
+        if replyDraft?.conversation != key {
+            replyDraft = SMSReplyDraft(conversation: key)
+        }
         showingConversation = true
     }
 
