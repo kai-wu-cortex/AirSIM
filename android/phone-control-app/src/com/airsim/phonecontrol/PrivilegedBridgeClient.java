@@ -171,6 +171,12 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken(PrivilegedBridgeProtocol.DESCRIPTOR);
+            if (code == PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE) {
+                // Keep the Shizuku server's lifetime independent of this app process.
+                IBinder server = rikka.shizuku.Shizuku.getBinder();
+                if (server == null) throw new RemoteException("Shizuku server unavailable");
+                data.writeStrongBinder(server);
+            }
             if (hasBoolean) data.writeInt(value ? 1 : 0);
             if (!binder.transact(code, data, reply, 0)) throw new RemoteException("privileged transaction rejected");
             reply.readException();

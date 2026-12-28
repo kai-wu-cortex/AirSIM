@@ -60,6 +60,8 @@
 		A1E2E000000000000000000B /* AirSIMNotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B1E2E000000000000000000A /* AirSIMNotificationService.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000008 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* RootView.swift */; };
 		A10000000000000000000009 /* PhoneViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* PhoneViews.swift */; };
+		A1C0F0000000000000000001 /* CallRecording.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C0F0000000000000000001 /* CallRecording.swift */; };
+		A1C0F0000000000000000002 /* CallRecordingLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */; };
 		A1000000000000000000000A /* AirSIMSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000A /* AirSIMSetupView.swift */; };
 		A1000000000000000000000E /* CallKitController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* CallKitController.swift */; };
 		A1000000000000000000000F /* WiredHTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* WiredHTTPTransport.swift */; };
@@ -75,6 +77,12 @@
 		A10000000000000000000016 /* AirSIMLiveActivityExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* AirSIMLiveActivityExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000017 /* LocalHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* LocalHistoryStore.swift */; };
 		A10000000000000000000018 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* AppIcon.icon */; };
+		AF8B00000000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000001 /* Assets.xcassets */; };
+		AF8B00000000000000000002 /* DeviceBrandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000002 /* DeviceBrandTests.swift */; };
+		AF8B00000000000000000003 /* DeviceBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000003 /* DeviceBrand.swift */; };
+		AF8B00000000000000000004 /* DeviceBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000003 /* DeviceBrand.swift */; };
+		AF8B00000000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000001 /* Assets.xcassets */; };
+		AF8C00000000000000000002 /* NearbyPairingBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */; };
 		A1000000000000000000001A /* VoIPPushController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001B /* VoIPPushController.swift */; };
 		A1000000000000000000001B /* WatchCallCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* WatchCallCoordinator.swift */; };
 		A1000000000000000000001C /* WatchCallPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* WatchCallPayload.swift */; };
@@ -91,6 +99,7 @@
 		A1000000000000000000002A /* AgentVerboseTraceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002A /* AgentVerboseTraceView.swift */; };
 		A1000000000000000000002C /* SamsungPairingCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002C /* SamsungPairingCrypto.swift */; };
 		A1000000000000000000002D /* SamsungPairingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002D /* SamsungPairingClient.swift */; };
+		AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8C00000000000000000001 /* NearbyPairingBrowser.swift */; };
 		A1000000000000000000002E /* SamsungPairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002E /* SamsungPairingView.swift */; };
 		A1000000000000000000002F /* VoWLANAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002F /* VoWLANAuth.swift */; };
 		A10000000000000000000030 /* VoWLANController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000030 /* VoWLANController.swift */; };
@@ -226,6 +235,8 @@
 		B1E2E000000000000000000A /* AirSIMNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirSIMNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000008 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		B10000000000000000000009 /* PhoneViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneViews.swift; sourceTree = "<group>"; };
+		B1C0F0000000000000000001 /* CallRecording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRecording.swift; sourceTree = "<group>"; };
+		B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRecordingLibraryView.swift; sourceTree = "<group>"; };
 		B1000000000000000000000A /* AirSIMSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMSetupView.swift; sourceTree = "<group>"; };
 		B1000000000000000000000B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B1000000000000000000000C /* AirSIM.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AirSIM.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -241,6 +252,10 @@
 		B10000000000000000000017 /* AirSIMLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirSIMLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000018 /* LocalHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHistoryStore.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		BF8B00000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BF8B00000000000000000002 /* DeviceBrandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceBrandTests.swift; sourceTree = "<group>"; };
+		BF8B00000000000000000003 /* DeviceBrand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceBrand.swift; sourceTree = "<group>"; };
+		BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyPairingBrowserTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000001B /* VoIPPushController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoIPPushController.swift; sourceTree = "<group>"; };
 		B1000000000000000000001C /* AirSIM.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AirSIM.entitlements; sourceTree = "<group>"; };
 		B1000000000000000000001D /* WatchCallCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchCallCoordinator.swift; sourceTree = "<group>"; };
@@ -258,6 +273,7 @@
 		B1000000000000000000002A /* AgentVerboseTraceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentVerboseTraceView.swift; sourceTree = "<group>"; };
 		B1000000000000000000002C /* SamsungPairingCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingCrypto.swift; sourceTree = "<group>"; };
 		B1000000000000000000002D /* SamsungPairingClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingClient.swift; sourceTree = "<group>"; };
+		BF8C00000000000000000001 /* NearbyPairingBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyPairingBrowser.swift; sourceTree = "<group>"; };
 		B1000000000000000000002E /* SamsungPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingView.swift; sourceTree = "<group>"; };
 		B1000000000000000000002F /* VoWLANAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANAuth.swift; sourceTree = "<group>"; };
 		B10000000000000000000030 /* VoWLANController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANController.swift; sourceTree = "<group>"; };
@@ -373,6 +389,7 @@
 				B1000000000000000000002A /* AgentVerboseTraceView.swift */,
 				B1000000000000000000002C /* SamsungPairingCrypto.swift */,
 				B1000000000000000000002D /* SamsungPairingClient.swift */,
+				BF8C00000000000000000001 /* NearbyPairingBrowser.swift */,
 				B1E2E0000000000000000001 /* E2ESMS.swift */,
 				B1E2E0000000000000000003 /* E2EKeyStore.swift */,
 				B1E2E0000000000000000004 /* E2ESMSPush.swift */,
@@ -398,12 +415,15 @@
 				B1000000000000000000001D /* WatchCallCoordinator.swift */,
 				B10000000000000000000008 /* RootView.swift */,
 				B10000000000000000000009 /* PhoneViews.swift */,
+				B1C0F0000000000000000001 /* CallRecording.swift */,
+				B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */,
                 B5C0A1000000000000000001 /* SMSConversationPresentation.swift */,
                 B7C0A1000000000000000001 /* PhoneNavigationPolicy.swift */,
                 B5C0A1000000000000000002 /* SMSConversationTimelineView.swift */,
 				B1000000000000000000000A /* AirSIMSetupView.swift */,
 				B10000000000000000000018 /* LocalHistoryStore.swift */,
 				B10000000000000000000019 /* AppIcon.icon */,
+				BF8B00000000000000000001 /* Assets.xcassets */,
 				B1000000000000000000000B /* Info.plist */,
 				B1000000000000000000001C /* AirSIM.entitlements */,
 			);
@@ -431,6 +451,7 @@
                 BCF320000000000000000001 /* CallerNumber.swift */,
                 BC4010000000000000000001 /* VoIPPushDelivery.swift */,
 				B10000000000000000000013 /* AirSIMLiveActivityShared.swift */,
+				BF8B00000000000000000003 /* DeviceBrand.swift */,
 				B1000000000000000000001E /* WatchCallPayload.swift */,
 			);
 			path = Shared;
@@ -450,6 +471,8 @@
 			isa = PBXGroup;
 			children = (
 				B30000000000000000000001 /* AirSIMTests.swift */,
+				BF8B00000000000000000002 /* DeviceBrandTests.swift */,
+				BF8C00000000000000000002 /* NearbyPairingBrowserTests.swift */,
                 BE1000000000000000000003,
                 BE1100000000000000000002,
                 B5C0A1000000000000000003 /* SMSConversationPresentationTests.swift */,
@@ -621,6 +644,7 @@
 			buildActionMask = 2147483647;
 			files = (A5A120260001000000000001, A5A120260001000000000005,
 				A10000000000000000000018 /* AppIcon.icon in Resources */,
+				AF8B00000000000000000001 /* Assets.xcassets in Resources */,
  AA3020000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -629,6 +653,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (A5A120260001000000000002,
+				AF8B00000000000000000005 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -667,6 +692,7 @@
 				A10000000000000000000010 /* BackgroundStandbyController.swift in Sources */,
 				A10000000000000000000044 /* CrashDiagnosticsStore.swift in Sources */,
 				A10000000000000000000011 /* AirSIMLiveActivityShared.swift in Sources */,
+				AF8B00000000000000000003 /* DeviceBrand.swift in Sources */,
 				A10000000000000000000012 /* LiveActivityController.swift in Sources */,
 				A10000000000000000000004 /* AppSettings.swift in Sources */,
                 A1A990000000000000000001,
@@ -683,6 +709,8 @@
 				AD000000000000000000000B,
 				A10000000000000000000008 /* RootView.swift in Sources */,
 				A10000000000000000000009 /* PhoneViews.swift in Sources */,
+				A1C0F0000000000000000001 /* CallRecording.swift in Sources */,
+				A1C0F0000000000000000002 /* CallRecordingLibraryView.swift in Sources */,
                 A5C0A1000000000000000001 /* SMSConversationPresentation.swift in Sources */,
                 A7C0A1000000000000000001 /* PhoneNavigationPolicy.swift in Sources */,
                 A5C0A1000000000000000002 /* SMSConversationTimelineView.swift in Sources */,
@@ -700,6 +728,7 @@
 				A1000000000000000000002A /* AgentVerboseTraceView.swift in Sources */,
 				A1000000000000000000002C /* SamsungPairingCrypto.swift in Sources */,
 				A1000000000000000000002D /* SamsungPairingClient.swift in Sources */,
+				AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */,
 				A1E2E0000000000000000001 /* E2ESMS.swift in Sources */,
 				A1E2E0000000000000000003 /* E2EKeyStore.swift in Sources */,
 				A1E2E0000000000000000004 /* E2ESMSPush.swift in Sources */,
@@ -737,6 +766,7 @@
                 A71100000000000000000001 /* AirSIMWidgetSnapshot.swift in Sources */,
 				A10000000000000000000013 /* AirSIMLiveActivityWidget.swift in Sources */,
 				A10000000000000000000014 /* AirSIMLiveActivityShared.swift in Sources */,
+				AF8B00000000000000000004 /* DeviceBrand.swift in Sources */,
 				A10000000000000000000015 /* WiredHTTPTransport.swift in Sources */,
 				A10000000000000000000043 /* NetworkRoutePreferences.swift in Sources */,
 			);
@@ -748,6 +778,8 @@
 			files = (
  AA3020000000000000000002,
 				A30000000000000000000001 /* AirSIMTests.swift in Sources */,
+				AF8B00000000000000000002 /* DeviceBrandTests.swift in Sources */,
+				AF8C00000000000000000002 /* NearbyPairingBrowserTests.swift in Sources */,
                 AE1000000000000000000003,
                 AE1100000000000000000002,
                 A5C0A1000000000000000003 /* SMSConversationPresentationTests.swift in Sources */,
@@ -801,8 +833,8 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
-		F2E2E0000000000000000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = AirSIMNotificationService/AirSIMNotificationService.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 218; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = AirSIMNotificationService/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.3; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", ); MARKETING_VERSION = 0.9.11; PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.notificationservice; PRODUCT_NAME = AirSIMNotificationService; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
-		F2E2E0000000000000000002 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = AirSIMNotificationService/AirSIMNotificationService.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 218; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = AirSIMNotificationService/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.3; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", ); MARKETING_VERSION = 0.9.11; PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.notificationservice; PRODUCT_NAME = AirSIMNotificationService; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
+		F2E2E0000000000000000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = AirSIMNotificationService/AirSIMNotificationService.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 220; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = AirSIMNotificationService/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.3; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", ); MARKETING_VERSION = 0.9.12; PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.notificationservice; PRODUCT_NAME = AirSIMNotificationService; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
+		F2E2E0000000000000000002 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = AirSIMNotificationService/AirSIMNotificationService.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 220; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = AirSIMNotificationService/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.3; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", ); MARKETING_VERSION = 0.9.12; PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.notificationservice; PRODUCT_NAME = AirSIMNotificationService; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
         FE2000000000000000000002 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
             GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.uitests;
             PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; IPHONEOS_DEPLOYMENT_TARGET = 16.3;
@@ -852,7 +884,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(AIRSIM_PUSH_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				AIRSIM_APNS_ENVIRONMENT = sandbox;
 				AIRSIM_PUSH_ENTITLEMENTS = "AirSIM/AirSIM.entitlements";
@@ -860,7 +892,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "AirSIM/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.3;
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim;
 				PRODUCT_NAME = AirSIM;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -878,7 +910,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(AIRSIM_PUSH_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				AIRSIM_APNS_ENVIRONMENT = production;
 				AIRSIM_PUSH_ENTITLEMENTS = "AirSIM/AirSIM.entitlements";
@@ -886,7 +918,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "AirSIM/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.3;
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim;
 				PRODUCT_NAME = AirSIM;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -903,7 +935,7 @@
                 CODE_SIGN_ENTITLEMENTS = AirSIMLiveActivityExtension/AirSIMWidgets.entitlements;
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AirSIMLiveActivityExtension/Info.plist;
@@ -913,7 +945,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.liveactivity;
 				PRODUCT_NAME = AirSIMLiveActivityExtension;
 				SKIP_INSTALL = YES;
@@ -930,7 +962,7 @@
                 CODE_SIGN_ENTITLEMENTS = AirSIMLiveActivityExtension/AirSIMWidgets.entitlements;
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = AirSIMLiveActivityExtension/Info.plist;
@@ -940,7 +972,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.liveactivity;
 				PRODUCT_NAME = AirSIMLiveActivityExtension;
 				SKIP_INSTALL = YES;
@@ -990,7 +1022,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "AirSIMWatchApp/AirSIMWatchApp.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -999,7 +1031,7 @@
 				INFOPLIST_KEY_CFBundleIconName = AppIcon;
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.example.airsim;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.watchkitapp;
 				PRODUCT_NAME = AirSIMWatchApp;
 				SDKROOT = watchos;
@@ -1019,7 +1051,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "AirSIMWatchApp/AirSIMWatchApp.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 218;
+				CURRENT_PROJECT_VERSION = 220;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "AirSIMWatchApp/Info.plist";
@@ -1027,7 +1059,7 @@
 				INFOPLIST_KEY_CFBundleIconName = AppIcon;
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.example.airsim;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.airsim.watchkitapp;
 				PRODUCT_NAME = AirSIMWatchApp;
 				SDKROOT = watchos;

@@ -187,12 +187,16 @@ struct RootView: View {
     @EnvironmentObject private var appUpdates: AppUpdateController
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var appUpdatePresentation: AppUpdatePresentation?
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
+    @State private var toolbarMotion: InboxToolbarMotion?
+    @State private var showingRecentsDetail = false
     @State private var callbackSIMRequest: CallbackSIMDialRequest?
     @State private var dialRequestInFlight = false
     @State private var messageListState = SMSConversationListState()
-    @State private var replyDraft: SMSDraft?
+    @State private var replyDraft: SMSReplyDraft?
     @State private var showingConversation = false
     @State private var smsReturnMotion = SMSReturnMotion()
     @State private var callBrowsing = CallBrowsingState()
@@ -317,21 +321,21 @@ struct RootView: View {
         .onChange(of: model.errorMessage) { _ in presentAppUpdateIfIdle() }
         .onAppear {
             if let info = OtherAndroidCallPresentationRequest.consume() { _ = model.openOtherDeviceCallNotification(info) }
-            if let sender = IncomingSMSPresentationRequest.consume() {
-                openSMSConversation(sender)
+            if let pending = IncomingSMSPresentationRequest.consumeTarget() {
+                openSMSConversation(pending.sender, messageID: pending.messageID)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimRemoteSMSReceived)) { _ in
             model.reloadMessagesFromLocalStore()
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenSMSConversation)) { notification in
-            let sender = IncomingSMSPresentationRequest.consume()
-                ?? notification.userInfo?["sender"] as? String
+            let pending = IncomingSMSPresentationRequest.consumeTarget()
+            let sender = pending?.sender ?? notification.userInfo?["sender"] as? String
             guard let sender else {
                 openMessagesDuringCall()
                 return
             }
-            openSMSConversation(sender)
+            openSMSConversation(sender, messageID: pending?.messageID ?? notification.userInfo?["messageID"] as? String)
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenIncomingCall)) { _ in
             callBrowsing.restore()
@@ -362,7 +366,8 @@ struct RootView: View {
                 }.environment(\.symbolVariants, .none) }
 
 
-            RecentsView(onCall: dialRecentCall, onMessage: composeMessage)
+            RecentsView(onCall: dialRecentCall, onMessage: composeMessage, showingDetail: $showingRecentsDetail,
+                        toolbarMotion: $toolbarMotion)
                 .tag(PhoneTab.recents)
                 .tabItem { Label { Text(L10n.t(PhoneTab.recents.tabTitle)) } icon: {
                     Image(uiImage: PhoneTab.recents.tabImage)
@@ -394,6 +399,13 @@ struct RootView: View {
         }
         .phoneTabBarAlwaysExpanded()
         .phoneTabSelectionFeedback(selectedTabRawValue)
+        .task(id: toolbarMotion?.id) {
+            // Search and system overlays can suspend the toolbar's frame clock.
+            // Never leave the previous tab's symbols or hit testing in place.
+            guard let request = toolbarMotion else { return }
+            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+            if toolbarMotion?.id == request.id { toolbarMotion = nil }
+        }
     }
 
     @ViewBuilder
@@ -428,9 +440,12 @@ struct RootView: View {
     }
 
     private var messagesList: some View {
-        MessagesView(state: $messageListState, openConversation: showSMSConversation)
+        MessagesView(state: $messageListState,
+                     openConversation: showSMSConversation)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { SMSConversationListToolbar(state: $messageListState) }
+            .toolbar {
+                SMSConversationListToolbar(state: $messageListState, toolbarMotion: $toolbarMotion)
+            }
     }
 
     private var errorBinding: Binding<Bool> {
@@ -470,6 +485,14 @@ struct RootView: View {
             get: { PhoneTab(rawValue: selectedTabRawValue) ?? .dial },
             set: { newTab in
                 guard newTab.rawValue != selectedTabRawValue else { return }
+                if #available(iOS 26, *), !reduceMotion, !reduceTransparency, contrast == .standard,
+                   scenePhase == .active,
+                   !showingRecentsDetail, !showingConversation, !messageListState.editMode.isEditing,
+                   !callOverlayVisible {
+                    toolbarMotion = InboxToolbarMotion(from: selectedTab, to: newTab)
+                } else {
+                    toolbarMotion = nil
+                }
                 selectedTabRawValue = newTab.rawValue
             }
         )
@@ -477,7 +500,11 @@ struct RootView: View {
 
     private var selectedTab: PhoneTab {
         get { PhoneTab(rawValue: selectedTabRawValue) ?? .dial }
-        nonmutating set { selectedTabRawValue = newValue.rawValue }
+        nonmutating set {
+            // Deep links, notifications and in-call actions have their own transitions.
+            toolbarMotion = nil
+            selectedTabRawValue = newValue.rawValue
+        }
     }
 
     private func dialRecentCall(_ call: CallRecord) {
@@ -555,14 +582,20 @@ struct RootView: View {
     private func composeMessage(_ number: String) {
         minimizeCall()
         showingConversation = false
-        messageListState.composer = SMSDraft(recipient: number)
+        messageListState.composer = SMSComposeDraft(recipient: number)
         selectedTab = .messages
     }
 
-    private func openSMSConversation(_ sender: String) {
+    private func openSMSConversation(_ sender: String, messageID: String?) {
         minimizeCall()
         model.reloadMessagesFromLocalStore()
-        showSMSConversation(sender)
+        if let key = SMSConversationKey.notification(sender: sender, messageID: messageID, in: model.messages) {
+            showSMSConversation(key)
+        } else {
+            showingConversation = false
+            selectedTab = .messages
+            messageListState.searchText = sender
+        }
     }
 
     private func minimizeCall() {
@@ -578,11 +611,10 @@ struct RootView: View {
         selectedTab = .messages
     }
 
-    private func showSMSConversation(_ sender: String) {
+    private func showSMSConversation(_ key: SMSConversationKey) {
         if selectedTab != .messages { selectedTab = .messages }
-        let deviceChanged = model.smsDeviceID.map { $0 != replyDraft?.line?.agentID } ?? false
-        if replyDraft?.recipient != sender || deviceChanged {
-            replyDraft = SMSDraft(recipient: sender)
+        if replyDraft?.conversation != key {
+            replyDraft = SMSReplyDraft(conversation: key)
         }
         showingConversation = true
     }
@@ -746,28 +778,13 @@ private struct SMSListReturnTransition: UIViewControllerRepresentable {
     }
 }
 
-/// 浅色模式使用系统电话式纯白底；深色模式才绘制深蓝黑底部环境光。
+/// Keep the system grouped background in light mode and pure black in dark mode.
 struct PhoneBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            if colorScheme == .dark {
-                Color(red: 0.008, green: 0.016, blue: 0.035)
-                LinearGradient(
-                    colors: [
-                        Color.clear,
-                        Color(red: 0.018, green: 0.075, blue: 0.16).opacity(0.72),
-                        Color(red: 0.025, green: 0.20, blue: 0.48).opacity(0.62),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            } else {
-                Color(uiColor: .systemGroupedBackground)
-            }
-        }
-        .ignoresSafeArea()
+        (colorScheme == .dark ? Color.black : Color(uiColor: .systemGroupedBackground))
+            .ignoresSafeArea()
     }
 }
 
@@ -808,49 +825,6 @@ struct PhoneGlassSurface: ViewModifier {
     }
 }
 
-/// 自定义工具栏材质仅用于隐藏了系统共享背景的 ToolbarItem，确保始终只有一层玻璃。
-private struct PhoneToolbarGlassMorph: ViewModifier {
-    let id: String
-    @Namespace private var glassNamespace
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 14) {
-                content
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Capsule())
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .glassEffectID(id, in: glassNamespace)
-                    .glassEffectTransition(.materialize)
-            }
-            .transition(.opacity.combined(with: .scale(scale: 0.82)))
-        } else {
-            content
-        }
-    }
-}
-
-/// iOS 26 隐藏导航栏自动生成的共享按钮背景，再使用上面的单层可变形玻璃；
-/// 旧系统继续交给 ToolbarItem 使用平台默认样式。
-@ToolbarContentBuilder
-func phoneMorphingToolbarItem<Content: View>(
-    placement: ToolbarItemPlacement,
-    id: String,
-    @ViewBuilder content: () -> Content
-) -> some ToolbarContent {
-    if #available(iOS 26.0, *) {
-        ToolbarItem(placement: placement) {
-            content().phoneToolbarGlassMorph(id: id)
-        }
-        .sharedBackgroundVisibility(.hidden)
-    } else {
-        ToolbarItem(placement: placement, content: content)
-    }
-}
-
 extension View {
     func phoneCard() -> some View { modifier(PhoneCard()) }
 
@@ -873,10 +847,6 @@ extension View {
         } else {
             self
         }
-    }
-
-    func phoneToolbarGlassMorph(id: String) -> some View {
-        modifier(PhoneToolbarGlassMorph(id: id))
     }
 
     @ViewBuilder

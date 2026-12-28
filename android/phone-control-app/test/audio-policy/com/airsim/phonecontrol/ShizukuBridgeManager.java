@@ -7,6 +7,8 @@ final class ShizukuBridgeManager {
     final Platform platform = new Platform();
     LocalOutputMuteController output = new LocalOutputMuteController(platform);
     boolean watchdog;
+    boolean mutedAtPolicyChange;
+    void refreshCallAudioVolumePolicy() { mutedAtPolicyChange = platform.muted; }
     String lastTransport = PrivilegedBridgeProtocol.TRANSPORT_VOWLAN;
     void setLocalOutputMuted(boolean value) {
         setLocalOutputMuted(value, PrivilegedBridgeProtocol.TRANSPORT_VOWLAN);

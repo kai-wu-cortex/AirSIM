@@ -12,15 +12,20 @@ import java.nio.charset.StandardCharsets;
 
 /** Small HTTPS-only Relay client used by the embedded Android Agent. */
 final class StandaloneRelayClient {
-    record Response(int status, String body, long retryAfterMillis) {}
+    record Response(int status, String body, long retryAfterMillis) {
+        JSONObject json() throws Exception {
+            if (status < 200 || status >= 300) throw new RelayHTTPException(status, body, retryAfterMillis);
+            return body.isBlank() ? new JSONObject() : new JSONObject(body);
+        }
+    }
 
     Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis) throws Exception {
         return post(registration, path, payload, timeoutMillis, RelayEgressGate.shared.generation(), null, 0);
     }
 
-    private Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
-                          RelayEgressGate.Generation generation,
-                          RelayCommandRetryState lifetime, long epoch) throws Exception {
+    Response post(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
+                  RelayEgressGate.Generation generation,
+                  RelayCommandRetryState lifetime, long epoch) throws Exception {
         String base = registration.getString("relay_url");
         URI target = URI.create(base + path);
         if (!"https".equalsIgnoreCase(target.getScheme()) || target.getHost() == null
@@ -74,11 +79,7 @@ final class StandaloneRelayClient {
     JSONObject postJSON(JSONObject registration, String path, JSONObject payload, int timeoutMillis,
                         RelayEgressGate.Generation generation,
                         RelayCommandRetryState lifetime, long epoch) throws Exception {
-        Response response = post(registration, path, payload, timeoutMillis, generation, lifetime, epoch);
-        if (response.status < 200 || response.status >= 300) {
-            throw new RelayHTTPException(response.status, response.body, response.retryAfterMillis);
-        }
-        return response.body.isBlank() ? new JSONObject() : new JSONObject(response.body);
+        return post(registration, path, payload, timeoutMillis, generation, lifetime, epoch).json();
     }
 
     private static String read(InputStream input) throws Exception {

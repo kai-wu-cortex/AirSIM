@@ -7,6 +7,7 @@ import java.util.concurrent.*;
 /** Actual gateway methods with real TCP PCM handshakes; no Bluetooth radio or real calls. */
 public final class VoBLEGatewayMuteLifecycleTests {
     public static void main(String[] args) throws Exception {
+        smsReceivingLineFitsFrame();
         earlySetupRejectionIsExplicitAndNeverStartsPCM();
         reconnectReplaysOnlyCurrentRingingIdentity();
         foregroundStartRecoversWithoutRestartingMedia();
@@ -17,6 +18,27 @@ public final class VoBLEGatewayMuteLifecycleTests {
         destroyed.onDisconnected("retired-peer"); // must not submit work to a terminated executor
         destroyed.onAdvertisingFailed(-3);
         System.out.println("VoBLEGatewayMuteLifecycleTests passed: failed PCM rebind and post-destroy handshake");
+    }
+
+    private static void smsReceivingLineFitsFrame() throws Exception {
+        var method = VoBLEGatewayService.class.getDeclaredMethod("smsPayload", org.json.JSONObject.class, int.class);
+        method.setAccessible(true);
+        var event = new org.json.JSONObject().put("content", "短信😀").put("sim_slot", "SIM 2")
+                .put("sim_sub_id", 31).put("sim_number", "+12025550123").put("sim_carrier", "示例电信");
+        byte[] full = (byte[]) method.invoke(null, event, 4096);
+        var decoded = new org.json.JSONObject(new String(full, java.nio.charset.StandardCharsets.UTF_8));
+        check(decoded.similar(event) && decoded.has("sim_carrier"), "BLE includes receiving line when available");
+        byte[] smaller = (byte[]) method.invoke(null, event, full.length-1);
+        decoded = new org.json.JSONObject(new String(smaller, java.nio.charset.StandardCharsets.UTF_8));
+        check(smaller.length < full.length && !decoded.has("sim_carrier")
+                && decoded.getString("sim_number").equals("+12025550123") && decoded.getInt("sim_sub_id") == 31
+                && decoded.getString("content").equals("短信😀"), "preserve SMS and identifiers at frame boundary");
+        try {
+            method.invoke(null, event, 2);
+            throw new AssertionError("overflow must not silently truncate a message");
+        } catch (java.lang.reflect.InvocationTargetException failure) {
+            check(failure.getCause() instanceof IllegalArgumentException, "reject oversized SMS frame");
+        }
     }
 
     private static void earlySetupRejectionIsExplicitAndNeverStartsPCM() throws Exception {

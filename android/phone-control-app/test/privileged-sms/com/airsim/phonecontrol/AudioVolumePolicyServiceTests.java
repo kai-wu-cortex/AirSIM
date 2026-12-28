@@ -35,6 +35,8 @@ public final class AudioVolumePolicyServiceTests {
         catch (java.lang.reflect.InvocationTargetException expected) { }
         try { apply(service, true, "vowlan", "output_only"); throw new AssertionError("non-owner muted call"); }
         catch (java.lang.reflect.InvocationTargetException expected) { }
+        try { apply(service, true, "vowlan", "minimum_with_mic_mute"); throw new AssertionError("non-owner muted microphone"); }
+        catch (java.lang.reflect.InvocationTargetException expected) { }
         check(!audio.microphone && audio.writes == frameworkWrites, "non-owner must not touch audio");
         var ownership = ShizukuBridgeUserService.class.getDeclaredField("bridgeOwnership");
         ownership.setAccessible(true);

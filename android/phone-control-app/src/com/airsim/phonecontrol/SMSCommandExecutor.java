@@ -12,6 +12,7 @@ import android.os.Build;
 import android.provider.Telephony;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
 
 import java.util.ArrayList;
 import java.util.UUID;
@@ -51,12 +52,23 @@ public final class SMSCommandExecutor {
 
     private SMSCommandExecutor() {}
 
+    @SuppressWarnings("deprecation") // isDeviceSmsCapable() requires API 35.
     static boolean supportsSystemSMS(Context context) {
-        // The split messaging feature was introduced in API 33. Older phones
-        // advertise the umbrella telephony feature even when SMS is supported.
-        String feature = Build.VERSION.SDK_INT >= 33
-                ? PackageManager.FEATURE_TELEPHONY_MESSAGING : PackageManager.FEATURE_TELEPHONY;
-        return context.getPackageManager().hasSystemFeature(feature);
+        PackageManager features = context.getPackageManager();
+        if (Build.VERSION.SDK_INT >= 33
+                && features.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING)) {
+            return true;
+        }
+        // Some API 33+ phones omit the messaging feature. Data-only devices can
+        // also advertise telephony, so confirm SMS support before dispatch.
+        if (!features.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return false;
+        try {
+            TelephonyManager phone = context.getSystemService(TelephonyManager.class);
+            return phone != null && (Build.VERSION.SDK_INT >= 35
+                    ? phone.isDeviceSmsCapable() : phone.isSmsCapable());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     static AgentCommandDispatcher.Result execute(Context context, AgentCommand command) {
@@ -73,9 +85,10 @@ public final class SMSCommandExecutor {
         }
 
         try {
-            int defaultSubscription = defaultSmsSubscription(context);
-            int subscriptionID = defaultSubscription;
-            if (!command.simAccount.isEmpty()) {
+            int subscriptionID;
+            if (command.simAccount.isEmpty()) {
+                subscriptionID = defaultSmsSubscription();
+            } else {
                 try {
                     subscriptionID = DefaultCallAccount.smsSubscription(
                             DefaultCallAccount.snapshot(context), command.simAccount);
@@ -84,7 +97,7 @@ public final class SMSCommandExecutor {
                 }
             }
 
-            if (subscriptionID == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            if (!DefaultCallAccount.validSubscription(subscriptionID)) {
                 return AgentCommandDispatcher.Result.failure("请在安卓 SIM 卡设置中选择默认短信 SIM");
             }
             // Arm before every sender path: Shizuku/root may run SmsManager in
@@ -143,7 +156,7 @@ public final class SMSCommandExecutor {
             String defaultSmsPackage = Telephony.Sms.getDefaultSmsPackage(context);
             BridgeLog.info("sms_send_started trace=" + trace + " segments=" + parts.size()
                     + " subscription=" + subscriptionID
-                    + " default_subscription=" + defaultSubscription
+                    + " explicit_sim=" + !command.simAccount.isEmpty()
                     + " default_sms_package=" + (defaultSmsPackage == null ? "none" : defaultSmsPackage));
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override public void onReceive(Context ignored, Intent intent) {
@@ -227,15 +240,16 @@ public final class SMSCommandExecutor {
         catch (NumberFormatException ignored) { return 1; }
     }
 
-    private static int defaultSmsSubscription(Context context) {
+    private static int defaultSmsSubscription() {
         try {
             int subscription = SubscriptionManager.getDefaultSmsSubscriptionId();
-            if (subscription != SubscriptionManager.INVALID_SUBSCRIPTION_ID) return subscription;
+            if (DefaultCallAccount.validSubscription(subscription)) return subscription;
         } catch (RuntimeException ignored) {
             // Fall through to SmsManager for vendors that do not expose the
             // SubscriptionManager default to non-default SMS apps.
         }
-        return SmsManager.getDefaultSmsSubscriptionId();
+        try { return SmsManager.getDefaultSmsSubscriptionId(); }
+        catch (RuntimeException ignored) { return SubscriptionManager.INVALID_SUBSCRIPTION_ID; }
     }
 
     static SmsManager managerForSubscription(Context context, int subscriptionID) {

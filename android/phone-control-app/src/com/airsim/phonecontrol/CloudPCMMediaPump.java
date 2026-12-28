@@ -51,13 +51,14 @@ final class CloudPCMMediaPump implements Closeable {
         if (!receiveOnly) executor.execute(() -> paced(false));
         executor.execute(this::watchdog);
     }
-    void receive(byte[] pcm) {
-        if (receiveOnly || !running.get() || pcm.length == 0 || pcm.length % 320 != 0) return;
+    boolean receive(byte[] pcm) {
+        if (receiveOnly || !running.get() || pcm.length == 0 || pcm.length % 320 != 0) return false;
         if (diagnosticUp != null) diagnosticUp.addAndGet(pcm.length); // Actual network PCM; exclude concealment/repeated playback.
         long now = nowMillis();
         for (int offset = 0; offset < pcm.length; offset += 320) {
             incoming.offer(java.util.Arrays.copyOfRange(pcm, offset, offset + 320), now);
         }
+        return true;
     }
     private void capture() {
         byte[] frame = new byte[320];
@@ -79,6 +80,7 @@ final class CloudPCMMediaPump implements Closeable {
         try {
             while (running.get() && !Thread.currentThread().isInterrupted()) {
                 byte[] frame = (network ? outgoing : incoming).poll(nowMillis());
+                long startedAt = System.nanoTime();
                 if (frame != null && running.get()) {
                     if (network) {
                         sendingSince = System.nanoTime();
@@ -88,8 +90,10 @@ final class CloudPCMMediaPump implements Closeable {
                         try { playback.write(frame); } finally { playingSince = 0; }
                     }
                 }
-                tick = CloudPCMAudioQueue.nextTickNanos(tick, System.nanoTime());
-                LockSupport.parkNanos(Math.max(0, tick - System.nanoTime()));
+                tick = CloudPCMAudioQueue.nextTickNanos(tick, startedAt, System.nanoTime());
+                long wait;
+                while (running.get() && !Thread.currentThread().isInterrupted()
+                        && (wait = tick - System.nanoTime()) > 0) LockSupport.parkNanos(wait);
             }
         } catch (Exception error) { fail(error); }
     }

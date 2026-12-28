@@ -32,6 +32,16 @@ public final class IsolationRecoveryJournalTests {
                 old.writeBoolean(false); old.writeBoolean(false); old.writeInt(6); old.writeInt(9);
             }
             check(original.equals(journal.read()), "legacy snapshot must restore mic");
+            var minimum = LocalAudioIsolationController.Snapshot.minimumWithMic(true, false, 7);
+            journal.save(minimum);
+            check(minimum.equals(new IsolationRecoveryJournal(file, "boot-one").read()),
+                    "minimum policy journal lost original microphone or stream");
+            try { new LocalAudioIsolationController(audio, journal); throw new AssertionError("wrong recovery owner"); }
+            catch (java.io.IOException expected) { checks++; }
+            check(minimum.equals(journal.read()), "mismatched owner discarded microphone snapshot");
+            try { LocalAudioIsolationController.Snapshot.minimumWithMic(false, false, -1);
+                throw new AssertionError("invalid minimum volume accepted");
+            } catch (IllegalArgumentException expected) { checks++; }
             journal.save(new LocalAudioIsolationController.Snapshot(true, true, 3, 4));
             audio.mic = true;
             new LocalAudioIsolationController(audio, journal).setIsolated(false);

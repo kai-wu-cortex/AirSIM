@@ -6,14 +6,130 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Real service lifecycle and bounded OEM executor; no phones, calls, or audio. */
 public final class IsolationRecoveryServiceTests {
+    private static final String ECHO = "minimum_with_mic_mute";
     private static int checks;
     public static void main(String[] args) throws Exception {
         shutdownRetriesAfterTransientFailure();
-        lateWriteIsRestoredBeforeExit();
+        lateWriteIsRestoredBeforeExit("isolate_local");
+        lateWriteIsRestoredBeforeExit(ECHO);
         ownerLeaseAndLateHeartbeat();
         restartUsesOriginalSnapshot();
         coordinatorOnlyRenewsOwnedExperiment();
+        echoPolicyReadsBackMicAndVolume();
+        echoPolicyFailureAndRestore();
+        echoPolicyNeedsAnOwner();
+        echoPolicySurvivesProcessLoss();
+        echoPolicySwitchesRestoreBeforeReapplying();
         System.out.println("IsolationRecoveryServiceTests passed: " + checks + " checks");
+    }
+
+    private static void echoPolicyReadsBackMicAndVolume() throws Exception {
+        Fixture f = new Fixture();
+        String applied = f.apply(true, "vowlan", ECHO);
+        check(applied.contains("mic_muted=true") && f.audio.microphone && f.audio.volume == 1
+                && !f.audio.muted && f.store.read() != null, "verified mic and audible capture with recovery");
+        var first = f.snapshot();
+        check(first.requiresMic() && first.microphoneMuted() && first.targetSatisfied()
+                && !first.isolatesLocal() && first.minimumVolumePolicy(), "wrong echo snapshot");
+        check(android.media.AudioSystem.earpiece == 7 && android.media.AudioSystem.speaker == 9,
+                "echo mode must not use the native zero-volume route");
+        f.audio.microphone = false;
+        check(!f.snapshot().targetSatisfied() && f.snapshot().diagnostic().contains("mic_muted=false"),
+                "ignored microphone drift");
+        f.apply(true, "voble", ECHO);
+        f.audio.volume = 4;
+        check(f.audio.microphone && !f.snapshot().targetSatisfied(), "volume drift or mic repair");
+        f.apply(true, "cloud", ECHO);
+        check(f.snapshot().targetSatisfied(), "route change did not reassert minimum and mic");
+        f.apply(true, "cloud", "preserve_volume");
+        check(!f.audio.microphone && f.audio.volume == 5 && f.store.read() == null,
+                "policy switch lost original mic or volume");
+        f.audio.microphone = true;
+        f.audio.muted = true;
+        f.apply(true, "voble", ECHO);
+        check(!f.audio.muted && f.audio.microphone, "voice stream mute and mic mute are independent");
+        f.apply(false, "voble", ECHO);
+        check(f.audio.microphone && f.audio.muted && f.audio.volume == 5, "pre-existing mute lost");
+        f.service.shutdown();
+    }
+
+    private static void echoPolicyFailureAndRestore() throws Exception {
+        Fixture f = new Fixture();
+        f.audio.ignoreMute = true;
+        try { f.apply(true, "vowlan", ECHO); throw new AssertionError("silent OEM refusal reported success"); }
+        catch (java.io.IOException expected) { checks++; }
+        check(!f.audio.microphone && f.audio.volume == 5 && f.store.read() == null,
+                "failed activation must roll back all changes");
+        f.audio.ignoreMute = false;
+        f.audio.rejectWrites = true;
+        try { f.apply(true, "vowlan", ECHO); throw new AssertionError("volume failure hidden"); }
+        catch (IllegalStateException expected) { checks++; }
+        check(!f.audio.microphone && f.store.read() == null, "volume failure left the mic muted");
+        f.audio.rejectWrites = false;
+        f.apply(true, "vowlan", ECHO);
+        f.audio.ignoreUnmute = true;
+        try { f.apply(false, "vowlan", ECHO); throw new AssertionError("silent unmute refusal accepted"); }
+        catch (java.io.IOException expected) { checks++; }
+        check(f.audio.volume == 5 && f.audio.microphone && f.store.read() != null, "retry snapshot lost");
+        f.audio.ignoreUnmute = false;
+        f.retryTick();
+        check(!f.audio.microphone && f.store.read() == null, "failed hangup restore not retried");
+        f.service.shutdown();
+    }
+
+    private static void echoPolicyNeedsAnOwner() throws Exception {
+        Fixture f = new Fixture();
+        f.audio.mode = 0;
+        try { f.apply(true, "vowlan", ECHO); throw new AssertionError("idle mic muted"); }
+        catch (java.io.IOException expected) { checks++; }
+        check(!f.audio.microphone && f.audio.writes == 0, "idle call changed OS audio");
+        f.audio.mode = 2;
+        f.apply(true, "cloud", ECHO);
+        f.now.addAndGet(IsolationLease.DURATION_MILLIS - 1);
+        invoke(f.service, "renewIsolationLease");
+        f.now.incrementAndGet();
+        f.tick();
+        check(f.audio.microphone && f.audio.volume == 1, "live owner lease was not renewed");
+        f.now.addAndGet(IsolationLease.DURATION_MILLIS);
+        f.snapshot();
+        invoke(f.service, "renewIsolationLease");
+        f.tick();
+        check(!f.audio.microphone && f.audio.volume == 5 && f.store.read() == null,
+                "late read or renewal retained an orphaned mic mute");
+        f.service.shutdown();
+    }
+
+    private static void echoPolicySurvivesProcessLoss() throws Exception {
+        var store = new LocalAudioIsolationController.MemoryStore();
+        Fixture before = new Fixture(store);
+        before.audio.volume = 8;
+        before.apply(true, "vowlan", ECHO);
+        before.loseProcess();
+        Fixture after = new Fixture(store, before.audio);
+        invoke(after.service, "recoverInterruptedIsolation");
+        check(!after.audio.microphone && after.audio.volume == 8 && store.read() == null,
+                "restart did not restore original volume and microphone");
+        after.apply(true, "vowlan", ECHO);
+        after.service.shutdown();
+        check(after.done().getCount() == 0 && after.audio.volume == 8 && !after.audio.microphone,
+                "shutdown left echo suppression active");
+    }
+
+    private static void echoPolicySwitchesRestoreBeforeReapplying() throws Exception {
+        Fixture f = new Fixture();
+        f.apply(true, "vowlan", ECHO);
+        f.apply(true, "vowlan", "isolate_local");
+        check(f.audio.volume == 5 && f.audio.microphone && !f.store.read().minimumWithMic()
+                && android.media.AudioSystem.earpiece == 0 && android.media.AudioSystem.speaker == 0,
+                "switching to physical isolation must release the minimum-volume policy");
+        f.apply(true, "vowlan", ECHO);
+        check(f.audio.volume == 1 && f.audio.microphone && f.store.read().minimumWithMic()
+                && android.media.AudioSystem.earpiece == 7 && android.media.AudioSystem.speaker == 9,
+                "switching back must release the physical sinks first");
+        f.apply(false, "vowlan", ECHO);
+        check(!f.audio.microphone && f.audio.volume == 5 && f.store.read() == null,
+                "the second policy must not keep the first policy's microphone mute");
+        f.service.shutdown();
     }
 
     private static void shutdownRetriesAfterTransientFailure() throws Exception {
@@ -34,10 +150,10 @@ public final class IsolationRecoveryServiceTests {
         f.service.shutdown(); // Idempotent after verified cleanup.
     }
 
-    private static void lateWriteIsRestoredBeforeExit() throws Exception {
+    private static void lateWriteIsRestoredBeforeExit(String policy) throws Exception {
         Fixture f = new Fixture();
         f.audio.blockMute = true;
-        try { f.apply(true); throw new AssertionError("blocked OEM write should time out"); }
+        try { f.apply(true, "vowlan", policy); throw new AssertionError("blocked OEM write should time out"); }
         catch (TimeoutException expected) { checks++; }
         f.service.shutdown();
         check(f.done().getCount() == 1, "do not close the worker with an in-flight mute");
@@ -45,8 +161,8 @@ public final class IsolationRecoveryServiceTests {
         check(f.audio.muteFinished.await(2, TimeUnit.SECONDS), "late OEM write finished");
         long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (f.done().getCount() != 0 && System.nanoTime() < limit) { f.retryTick(); Thread.sleep(10); }
-        check(f.done().getCount() == 0 && !f.audio.microphone && f.store.read() == null,
-                "late mute is undone before cleanup is considered complete");
+        check(f.done().getCount() == 0 && !f.audio.microphone && f.audio.volume == 5 && f.store.read() == null,
+                policy + " late mute is undone before cleanup is considered complete");
     }
 
     private static void ownerLeaseAndLateHeartbeat() throws Exception {
@@ -69,9 +185,7 @@ public final class IsolationRecoveryServiceTests {
         var store = new LocalAudioIsolationController.MemoryStore();
         Fixture before = new Fixture(store); before.apply(true);
         // Simulate process loss, so shutdown/onDestroy cannot restore anything.
-        ((BoundedAudioOperation) field(before.service, "audioOperations")).close();
-        ((ScheduledExecutorService) field(before.service, "audioRecovery")).shutdownNow();
-        ((android.net.LocalServerSocket) field(before.service, "bridgeOwnership")).close();
+        before.loseProcess();
         Fixture after = new Fixture(store, before.audio);
         invoke(after.service, "recoverInterruptedIsolation");
         check(!after.audio.microphone && android.media.AudioSystem.earpiece == 7
@@ -97,6 +211,10 @@ public final class IsolationRecoveryServiceTests {
         check(renewals[0] == 1, "active experimental owner renews");
         coordinator.setLocalOutputMuted(false); coordinator.audioSnapshot();
         check(renewals[0] == 1, "hangup immediately stops client renewals");
+        coordinator.setOutputPolicy(ECHO); coordinator.setLocalOutputMuted(true); coordinator.audioSnapshot();
+        check(renewals[0] == 2, "new mic policy needs a live lease");
+        coordinator.setOutputPolicy("minimum_nonzero_volume"); coordinator.audioSnapshot();
+        check(renewals[0] == 2, "ordinary minimum must not renew mic policy");
     }
 
     private static final class Fixture {
@@ -117,20 +235,32 @@ public final class IsolationRecoveryServiceTests {
             set(service, "isolationClock", (java.util.function.LongSupplier) now::get);
         }
         void apply(boolean active) throws Exception {
+            apply(active, "vowlan", "isolate_local");
+        }
+        String apply(boolean active, String transport, String policy) throws Exception {
             var method = ShizukuBridgeUserService.class.getDeclaredMethod("setLocalOutputMuted", boolean.class, String.class, String.class);
             method.setAccessible(true);
-            try { method.invoke(service, active, "vowlan", "isolate_local"); }
+            try { return (String) method.invoke(service, active, transport, policy); }
             catch (InvocationTargetException e) { throw (Exception) e.getCause(); }
+        }
+        AudioWatchdogSnapshot snapshot() throws Exception {
+            return AudioWatchdogSnapshot.parse((String) invoke(service, "audioSnapshot"));
+        }
+        void loseProcess() throws Exception {
+            ((BoundedAudioOperation) field(service, "audioOperations")).close();
+            ((ScheduledExecutorService) field(service, "audioRecovery")).shutdownNow();
+            ((android.net.LocalServerSocket) field(service, "bridgeOwnership")).close();
         }
         void tick() throws Exception { invoke(service, "recoverAudioTick"); }
         void retryTick() throws Exception { now.addAndGet(10_000); tick(); }
         CountDownLatch done() throws Exception { return (CountDownLatch) field(service, "shutdownComplete"); }
     }
     private static final class FlakyAudio extends android.media.AudioManager {
-        volatile boolean rejectUnmute, blockMute;
+        volatile boolean rejectUnmute, blockMute, ignoreMute, ignoreUnmute;
         volatile int unmuteAttempts;
         final CountDownLatch release = new CountDownLatch(1), muteFinished = new CountDownLatch(1);
         @Override public void setMicrophoneMute(boolean value) {
+            if (value ? ignoreMute : ignoreUnmute) return;
             if (!value) unmuteAttempts++;
             if (!value && rejectUnmute) throw new IllegalStateException("transient OEM unmute failure");
             if (value && blockMute) {

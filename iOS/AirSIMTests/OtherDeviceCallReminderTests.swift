@@ -207,12 +207,23 @@ final class OtherDeviceCallReminderTests: XCTestCase {
     }
 
 
+    // Use the same controller for the active route and the synthetic report.
+    // Keep unrelated simulator provider resets and ActivityKit IPC out of the
+    // two-second PushKit completion deadline.
+    private func pushDuringCallFixture() -> (AppModel, CallKitController) {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            deviceBackend: { _, _ in ReminderBackend() }, callKitController: controller,
+            liveActivityController: LiveActivityController(store: MemoryActivityStore([])))
+        return (model, controller)
+    }
+
     func testRealCloudPushCannotBecomePrimaryWhenOwnedWatchHasNoPhoneUUID() async throws {
         let old = ConnectionModePreference.selected(); ConnectionModePreference.set(.automatic)
         defer { ConnectionModePreference.set(old) }
-        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), deviceBackend: { _, _ in ReminderBackend() })
+        let (model, controller) = pushDuringCallFixture()
         let a = try await model.deviceCallRouter.dial(agentID: "A", number: "fixture", mode: .bluetooth)
-        let controller = CallKitController(); controller.handler = model; controller.setEnabled(true)
+        controller.setEnabled(true)
         var reported = [UUID](), retired = [UUID]()
         let b = IncomingVoIPCall(bluetoothCallID: "cloud-B", uuid: UUID(), generation: 1, number: nil, agentID: "B")
         let completed = expectation(description: "genuine PushKit completion")
@@ -416,10 +427,8 @@ final class OtherDeviceCallReminderTests: XCTestCase {
         XCTAssertNil(model.remoteCall)
     }
     func testGenuinePushWhileLocalCallActiveStillReportsWithoutEndingA() async throws {
-        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()), deviceBackend: { _, _ in ReminderBackend() })
+        let (model, controller) = pushDuringCallFixture()
         let a = try await model.deviceCallRouter.dial(agentID: "A", number: "fixture", mode: .bluetooth)
-        let controller = CallKitController()
-        controller.handler = model
         controller.setEnabled(false)
         let call = IncomingVoIPCall(bluetoothCallID: "cloud-B", uuid: UUID(), generation: 1, number: nil, agentID: "B")
         var reports = [UUID](), retired = [UUID]()
@@ -431,6 +440,7 @@ final class OtherDeviceCallReminderTests: XCTestCase {
         XCTAssertEqual(reports, [call.uuid]); XCTAssertEqual(retired, [call.uuid])
         XCTAssertEqual(model.deviceCalls.active, a.key)
         XCTAssertEqual(model.deviceCallContext.media.owner, a.key)
+        await model.hangup()
     }
     func testDuplicateRingingCreatesOneNotification() async {
         let key = DeviceCallKey(agentID: "B", callID: "shared", generation: 2)

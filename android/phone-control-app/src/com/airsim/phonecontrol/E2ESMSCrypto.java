@@ -48,16 +48,37 @@ final class E2ESMSCrypto {
 
     /** The receiving SIM follows the other fields, and only when known, so the plaintext keeps its bytes without it. */
     static String plaintext(String sender, String content, String timestamp, String simSlot) {
+        return plaintext(sender, content, timestamp, simSlot, -1, null, null);
+    }
+
+    static String plaintext(String sender, String content, String timestamp, String simSlot,
+                            int subID, String number, String carrier) {
+        StringBuilder fields = new StringBuilder();
+        if (simSlot != null && !simSlot.isEmpty()) {
+            fields.append(",\"sim_slot\":");
+            quote(fields, simSlot);
+        }
+        if (subID >= 0 && subID < Integer.MAX_VALUE) fields.append(",\"sim_sub_id\":").append(subID);
+        // Do not let a malformed vendor label crowd the SMS out of the APNs envelope.
+        if (number != null && !number.isBlank() && number.length() <= 64) {
+            fields.append(",\"sim_number\":");
+            quote(fields, number);
+        }
+        if (carrier != null && !carrier.isBlank() && carrier.length() <= 128) {
+            fields.append(",\"sim_carrier\":");
+            quote(fields, carrier);
+        }
+        String line = fields.toString();
         String body = content == null ? "" : content;
-        String whole = json(sender, body, timestamp, false, simSlot);
+        String whole = json(sender, body, timestamp, false, line);
         if (utf8Length(whole) <= PLAINTEXT_LIMIT) return whole;
         int[] points = body.codePoints().toArray();
-        String fitted = json(sender, "…", timestamp, true, simSlot);
+        String fitted = json(sender, "…", timestamp, true, line);
         int low = 0;
         int high = points.length - 1;
         while (low < high) {
             int middle = (low + high + 1) >>> 1;
-            String candidate = json(sender, new String(points, 0, middle) + "…", timestamp, true, simSlot);
+            String candidate = json(sender, new String(points, 0, middle) + "…", timestamp, true, line);
             if (utf8Length(candidate) <= PLAINTEXT_LIMIT) {
                 fitted = candidate;
                 low = middle;
@@ -109,7 +130,7 @@ final class E2ESMSCrypto {
         }
     }
 
-    private static String json(String sender, String content, String timestamp, boolean truncated, String simSlot) {
+    private static String json(String sender, String content, String timestamp, boolean truncated, String line) {
         StringBuilder out = new StringBuilder(content.length() + 112);
         out.append("{\"sender\":");
         quote(out, sender);
@@ -118,11 +139,7 @@ final class E2ESMSCrypto {
         out.append(",\"timestamp\":");
         quote(out, timestamp);
         out.append(",\"truncated\":").append(truncated);
-        if (simSlot != null && !simSlot.isEmpty()) {
-            out.append(",\"sim_slot\":");
-            quote(out, simSlot);
-        }
-        return out.append('}').toString();
+        return out.append(line).append('}').toString();
     }
 
     private static void quote(StringBuilder out, String value) {

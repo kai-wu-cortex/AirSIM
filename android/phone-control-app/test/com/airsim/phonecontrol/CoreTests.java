@@ -89,6 +89,7 @@ public final class CoreTests {
 				String.join("\0", "/system/bin/app_process", "/system/bin",
 						"com.airsim.bridge.PhoneAudioBridge", "--listen-host", "127.0.0.1",
 						"--listen-port", "7581", "")));
+		assertPCMOwnerWaitsForIdle();
 		String bridgeCommand = String.join("\0", "/system/bin/app_process", "/system/bin",
 				"com.airsim.bridge.PhoneAudioBridge", "--listen-host", "127.0.0.1",
 				"--listen-port", "7580", "");
@@ -1689,6 +1690,17 @@ public final class CoreTests {
 		return invokeIsStaleAudioBridgeForPackage(candidatePid, ownerPid, commandLine,
 				"CLASSPATH=/data/app/~~x/com.airsim.phonecontrol.standalone-y/base.apk\0",
 				"com.airsim.phonecontrol.standalone");
+	}
+
+	private static void assertPCMOwnerWaitsForIdle() {
+		var window = new PhoneAudioBridgeProcessPolicy.IdleWindow();
+		assertTrue(!window.canRelease(true, true, 0));
+		assertTrue(!window.canRelease(true, true, 399));
+		assertTrue(!window.canRelease(false, true, 400)); // carrier active or state unavailable
+		assertTrue(!window.canRelease(true, true, 800));
+		assertTrue(!window.canRelease(true, false, 1200)); // PCM still connected
+		assertTrue(!window.canRelease(true, true, 1600));
+		assertTrue(window.canRelease(true, true, 2000));
 	}
 
 	private static boolean invokeIsStaleAudioBridgeForPackage(

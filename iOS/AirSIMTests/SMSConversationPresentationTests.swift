@@ -2,6 +2,81 @@ import XCTest
 @testable import AirSIM
 
 final class SMSConversationPresentationTests: XCTestCase {
+    private func received(_ delivery: String, device: String? = "redmi", slot: String? = "SIM 2",
+                          sub: Int? = 42, number: String? = "+86 138-0000-0002") -> SMSMessage {
+        SMSMessage(sender: "10086", content: "同一内容", code: nil, timestamp: Date(timeIntervalSince1970: 10),
+            deliveryID: delivery, direction: .incoming, sourceAgentID: device, simSlot: slot,
+            simSubID: sub, simNumber: number, simCarrier: "测试运营商")
+    }
+
+    private let first = SMSReplyLine(agentID: "redmi", accountID: "account-A", number: "13800000001",
+                                     subID: 1, slot: "SIM 1")
+    private let second = SMSReplyLine(agentID: "redmi", accountID: "account-B", number: "13800000002",
+                                      subID: 42, slot: "SIM 2")
+
+    func testConversationKeySeparatesPhonesCardsAndUnknownHistory() {
+        let card1 = received("a", slot: "SIM 1", sub: 1, number: first.number)
+        let card2 = received("b")
+        let other = received("b", device: "samsung")
+        let noSIM = received("legacy", slot: nil, sub: nil, number: nil)
+        let rows = [card1, card2, other, noSIM]
+        let groups = Dictionary(grouping: rows, by: \.conversationKey)
+        XCTAssertEqual(groups.count, 4)
+        XCTAssertEqual(groups[card2.conversationKey]?.map(\.id), [card2.id])
+        XCTAssertEqual(rows.filter { $0.conversationKey != card2.conversationKey }, [card1, other, noSIM])
+        XCTAssertNotEqual(received("legacy1", slot: "SIM 1", sub: nil, number: nil).conversationKey,
+                          received("legacy2", sub: nil, number: nil).conversationKey)
+        XCTAssertNotEqual(received("a", sub: 1, number: nil).conversationKey,
+                          received("b", sub: 42, number: nil).conversationKey)
+    }
+
+    func testNumberMovesAcrossSlotsButNewOccupantDoesNotInheritThread() {
+        let incoming = received("a")
+        let moved = received("b", slot: "SIM 1", number: "008613800000002")
+        let replacement = received("c", sub: 43, number: "13900000002")
+        XCTAssertEqual(incoming.conversationKey, moved.conversationKey)
+        XCTAssertEqual(incoming.conversationKey, second.conversation(with: incoming.sender))
+        XCTAssertNotEqual(incoming.conversationKey, replacement.conversationKey)
+        XCTAssertNotEqual(incoming.conversationKey, received("x", number: "****0002").conversationKey)
+        XCTAssertEqual(incoming.conversationKey, received("x", number: "13800000002").conversationKey)
+        XCTAssertEqual(incoming.simSlot, "SIM 2")
+    }
+
+    func testReplyUsesOriginalDeviceAndLineRegardlessOfOrderAndDefault() {
+        let incoming = received("a")
+        let other = SMSReplyLine(agentID: "samsung", accountID: "account-B", number: second.number,
+                                 subID: 42, slot: "SIM 2")
+        XCTAssertEqual(SMSReplyLine.suggested(for: incoming, candidates: [other, first, second]), second)
+        XCTAssertEqual(SMSReplyLine.suggested(for: received("b", number: nil), candidates: [second, first]), second)
+        XCTAssertEqual(SMSReplyLine.suggested(for: received("c", sub: nil), candidates: [first, second]), second)
+        XCTAssertNil(SMSReplyLine.suggested(for: incoming, candidates: [other, first]))
+        let moved = SMSReplyLine(agentID: "redmi", accountID: "new", number: second.number, subID: 42, slot: "SIM 1")
+        XCTAssertEqual(SMSReplyLine.suggested(for: incoming, candidates: [moved]), moved)
+    }
+
+    func testReplyNeverGuessesOnConflictsDuplicatesOrUnknownDevice() {
+        let candidates = [first, second]
+        XCTAssertNil(SMSReplyLine.suggested(for: received("a", device: nil), candidates: candidates))
+        XCTAssertNil(SMSReplyLine.suggested(for: received("b", sub: 1), candidates: candidates))
+        XCTAssertNil(SMSReplyLine.suggested(for: received("c", number: "13900000002"), candidates: candidates))
+        XCTAssertNil(SMSReplyLine.suggested(for: received("d"), candidates: [second, second]))
+        XCTAssertNil(SMSReplyLine.suggested(for: received("e", slot: nil, sub: nil, number: nil), candidates: candidates))
+        XCTAssertNil(SMSReplyLine.suggested(for: received("f", slot: "1", sub: nil, number: nil), candidates: candidates))
+        XCTAssertEqual(SMSReplyLine.suggested(for: received("g", sub: nil, number: nil), candidates: candidates), second)
+    }
+
+    func testNotificationOpensOnlyTheExactConversation() {
+        let firstSMS = received("a", slot: "SIM 1", sub: 1, number: first.number)
+        let secondSMS = received("b")
+        let rows = [firstSMS, secondSMS, received("b", device: "samsung")]
+        XCTAssertEqual(SMSConversationKey.notification(sender: "10086", messageID: secondSMS.id, in: rows),
+                       secondSMS.conversationKey)
+        XCTAssertNil(SMSConversationKey.notification(sender: "10086", messageID: "deleted", in: rows))
+        XCTAssertNil(SMSConversationKey.notification(sender: "10086", messageID: nil, in: rows))
+        XCTAssertEqual(SMSConversationKey.notification(sender: "10086", messageID: nil, in: [firstSMS]),
+                       firstSMS.conversationKey)
+    }
+
     private let english = Locale(identifier: "en_US")
 
     private func calendar(_ zone: String = "UTC") -> Calendar {
@@ -57,6 +132,33 @@ final class SMSConversationPresentationTests: XCTestCase {
         XCTAssertEqual(SMSConversationPresentation.deliveryLabel(outgoing, english: true), "Via SIM 1")
         outgoing.simSlot = nil
         XCTAssertEqual(SMSConversationPresentation.deliveryLabel(outgoing, english: true), "Via Unknown SIM")
+    }
+
+    func testDeliveryLabelIncludesVerifiedSIMAndDeviceMetadata() {
+        var incoming = message("incoming-metadata", at: date(), source: "agent-a")
+        incoming.simSlot = "SIM 1"
+        let metadata = SMSDeliveryMetadata(
+            carrierName: "中国移动", number: "+8613800138000", deviceName: "OnePlus A6000"
+        )
+        XCTAssertEqual(
+            SMSConversationPresentation.deliveryLabel(incoming, english: false,
+                metadata: metadata),
+            "接收于 SIM 1 · 中国移动 · +8613800138000 · OnePlus A6000"
+        )
+        XCTAssertEqual(
+            SMSConversationPresentation.deliveryLabel(incoming, english: true,
+                metadata: metadata),
+            "Received on SIM 1 · 中国移动 · +8613800138000 · OnePlus A6000"
+        )
+    }
+
+    func testDeliveryLabelDoesNotInventMetadataWhenRosterIsUnavailable() {
+        var incoming = message("incoming-unscoped", at: date())
+        incoming.simSlot = "SIM 1"
+        XCTAssertEqual(
+            SMSConversationPresentation.deliveryLabel(incoming, english: false, metadata: nil),
+            "接收于 SIM 1"
+        )
     }
 
     func testEmptyAndSingleMessageTimeline() {

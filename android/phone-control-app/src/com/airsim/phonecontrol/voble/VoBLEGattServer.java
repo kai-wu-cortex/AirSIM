@@ -310,15 +310,24 @@ public final class VoBLEGattServer implements AutoCloseable {
         }
     }
 
-    private boolean enqueueMessage(String deviceId, BluetoothGattCharacteristic characteristic,
-                                   byte[] value, int type, boolean confirm) {
+    int messageCapacity(String deviceId) {
+        int fragmentBytes = messagePacketLength(deviceId) - VoBLEProtocol.MESSAGE_HEADER_LENGTH;
+        return Math.min(VoBLEProtocol.MAX_MESSAGE_LENGTH, fragmentBytes * VoBLEProtocol.MAX_FRAGMENT_COUNT);
+    }
+
+    private int messagePacketLength(String deviceId) {
         // Android's notification attribute is capped at 512 bytes even when the
         // negotiated MTU is larger. 514 failed with "notification should not be
         // longer..."; 512 fits and keeps a 4 KB response to a few fragments instead
         // of hundreds of 20-byte indications that exceed the iPhone command timeout.
-        int packetLength = Math.min(512,
+        return Math.min(512,
                 Math.max(VoBLEProtocol.MESSAGE_HEADER_LENGTH + 4,
                         negotiatedMtus.getOrDefault(deviceId, 23) - 3));
+    }
+
+    private boolean enqueueMessage(String deviceId, BluetoothGattCharacteristic characteristic,
+                                   byte[] value, int type, boolean confirm) {
+        int packetLength = messagePacketLength(deviceId);
         int id = messageIds.updateAndGet(previous -> (previous + 1) & 0xffff);
         List<byte[]> fragments = VoBLEProtocol.encodeMessageFragments(value, packetLength, type, id);
         return enqueue(deviceId, characteristic, fragments, confirm);

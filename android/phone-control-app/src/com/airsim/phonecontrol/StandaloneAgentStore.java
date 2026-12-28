@@ -88,18 +88,25 @@ final class StandaloneAgentStore {
         }
     }
 
-    boolean configured() {
-        JSONObject value = registration();
+    boolean configured() { return configured(registration()); }
+
+    private static boolean configured(JSONObject value) {
         if (value != null && value.optBoolean("local_mode", false)) return true;
         return value != null && !value.optString("device_id", "").isBlank()
                 && !value.optString("device_secret", "").isBlank()
                 && !value.optString("relay_url", "").isBlank();
     }
 
-    boolean cloudEnabled() {
-        if (RelayEgressGate.shared.isBlocked()) return false;
+    boolean cloudEnabled() { return cloudEnabled(registration()); }
+
+    // Resolve eligibility and recipient from the same snapshot during re-pairing.
+    String smsCloudRecipient() {
         JSONObject value = registration();
-        return value != null && !value.optBoolean("local_mode", false)
+        return configured(value) && cloudEnabled(value) ? value.optString("device_id") : "";
+    }
+
+    private static boolean cloudEnabled(JSONObject value) {
+        return !RelayEgressGate.shared.isBlocked() && value != null && !value.optBoolean("local_mode", false)
                 && value.optBoolean("cloud_enabled", true);
     }
 

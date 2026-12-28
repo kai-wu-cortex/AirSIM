@@ -66,28 +66,68 @@ protocol SamsungPairingBrowsing: AnyObject {
 
 extension NWBrowser: SamsungPairingBrowsing {}
 
+#if DEBUG
+private final class EmptyPairingBrowser: SamsungPairingBrowsing {
+    var stateUpdateHandler: (@Sendable (NWBrowser.State) -> Void)?
+    var browseResultsChangedHandler: (@Sendable (Set<NWBrowser.Result>, Set<NWBrowser.Result.Change>) -> Void)?
+    func start(queue: DispatchQueue) {
+        stateUpdateHandler?(.ready)
+        browseResultsChangedHandler?([], [])
+    }
+    func cancel() {}
+}
+#endif
+
 @MainActor
 final class SamsungPairingBrowser: ObservableObject {
     @Published private(set) var services: [SamsungPairingService] = []
-    @Published private(set) var stateText = "正在扫描 VoWLAN 局域网…"
+    @Published private(set) var stateText = ""
+    @Published private(set) var offersManual = false
+    var isScanning: Bool { browser != nil }
 
     private let queue = DispatchQueue(label: "com.airsim.samsung-pair.browser")
     private var browser: SamsungPairingBrowsing?
     private let makeBrowser: (NWParameters) -> SamsungPairingBrowsing
     private var scanID: UUID?
+    private let timeout: Duration
+    private let retryDelay: Duration
+    private var timer: Task<Void, Never>?
+    private var attempt = 0
+    private static let maxAttempts = 3
+    private var english: Bool { L10n.effectiveLanguage == .en }
 
-    init(makeBrowser: @escaping (NWParameters) -> SamsungPairingBrowsing = {
-        NWBrowser(for: .bonjourWithTXTRecord(type: "_airsim-pair._tcp", domain: nil), using: $0)
+    init(timeout: Duration = .seconds(6), retryDelay: Duration = .seconds(1),
+         makeBrowser: @escaping (NWParameters) -> SamsungPairingBrowsing = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["AIRSIM_UI_EMPTY_PAIRING"] == "1" {
+            return EmptyPairingBrowser()
+        }
+        #endif
+        return NWBrowser(for: .bonjourWithTXTRecord(type: "_airsim-pair._tcp", domain: nil), using: $0)
     }) {
+        self.timeout = timeout
+        self.retryDelay = retryDelay
         self.makeBrowser = makeBrowser
+    }
+
+    deinit {
+        timer?.cancel()
+        browser?.cancel()
     }
 
     func start() {
         guard browser == nil else { return }
+        attempt = 0
+        offersManual = false
+        scan()
+    }
+
+    private func scan() {
+        timer?.cancel()
+        attempt += 1
         let scanID = UUID()
         self.scanID = scanID
-        services = []
-        stateText = "正在扫描 VoWLAN 局域网…"
+        stateText = english ? "Scanning the local network…" : "正在扫描 VoWLAN 局域网…"
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
         let active = makeBrowser(parameters)
@@ -95,39 +135,140 @@ final class SamsungPairingBrowser: ObservableObject {
             Task { @MainActor in
                 guard let self, self.scanID == scanID else { return }
                 switch state {
-                case .ready: self.stateText = "正在等待安卓配对广播…"
-                case .waiting: self.stateText = "请确认 iPhone 与安卓处于同一 Wi-Fi 或安卓热点"
+                case .ready:
+                    if self.services.isEmpty { self.stateText = self.waitingText }
+                case .waiting(let error):
+                    self.stateText = self.english ? "Connect both devices to the same Wi-Fi or Android hotspot."
+                        : "请确认 iPhone 与安卓处于同一 Wi-Fi 或安卓热点"
+                    self.trace("waiting", fields: ["reason": Self.errorCode(error)])
                 case .failed(let error):
-                    self.stop()
-                    self.stateText = "局域网扫描失败：\(error.localizedDescription)。请检查本地网络权限后重新扫描。"
-                case .cancelled: self.stop()
+                    self.retry(reason: Self.errorCode(error))
+                case .cancelled:
+                    self.retry(reason: "cancelled")
                 default: break
                 }
             }
         }
         active.browseResultsChangedHandler = { [weak self] results, _ in
             let parsed = results.compactMap(Self.parse)
-                .filter { $0.expiresAt > Date() }
-                .sorted { $0.expiresAt < $1.expiresAt }
             Task { @MainActor in
                 guard let self, self.scanID == scanID else { return }
-                self.services = parsed
-                self.stateText = parsed.isEmpty
-                    ? "正在等待安卓配对广播…"
-                    : "已发现 \(parsed.count) 台待配对设备"
+                self.updateServices(parsed)
+                self.trace("results", fields: ["received": String(results.count), "usable": String(self.services.count)])
             }
         }
         browser = active
+        scheduleTimeout()
+        trace("start")
         active.start(queue: queue)
     }
 
-    func stop() {
+    private var waitingText: String {
+        english ? "Waiting for Android pairing announcements…" : "正在等待安卓配对广播…"
+    }
+
+    private func scheduleTimeout() {
+        timer?.cancel()
+        timer = Task { [weak self, timeout] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard !Task.isCancelled, let self, self.services.isEmpty else { return }
+            self.retry(reason: "timeout")
+        }
+    }
+
+    private func retry(reason: String) {
+        cancelScan()
+        offersManual = true
+        let failed = reason != "timeout"
+        let retry = attempt < Self.maxAttempts
+        let notice = failed ? (english ? "Local network scan failed." : "局域网扫描失败。")
+            : (english ? "No pairing devices found." : "未发现待配对设备。")
+        stateText = notice + (retry ? (english ? " Trying again…" : "正在自动重试…")
+            : (english ? " Check Local Network access and reopen the Android pairing window."
+                       : "请检查本地网络权限，并在安卓重新打开一次性配对窗口。"))
+        trace(failed ? "failed" : "timeout", fields: ["reason": reason, "retry": String(retry)], failure: true)
+        guard retry else { return }
+        timer = Task { [weak self, retryDelay] in
+            do { try await Task.sleep(for: retryDelay) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.scan()
+        }
+    }
+
+    private static func errorCode(_ error: NWError) -> String {
+        switch error {
+        case .dns(let code): return "dns_\(code)"
+        case .posix(let code): return "posix_\(code.rawValue)"
+        case .tls(let code): return "tls_\(code)"
+        default: return "unknown"
+        }
+    }
+
+    private func updateServices(_ candidates: [SamsungPairingService]) {
+        let wasEmpty = services.isEmpty
+        let now = Date()
+        services = Self.activeServices(candidates, now: now)
+        guard let first = services.first else {
+            // Repeated empty or malformed TXT updates must not extend the deadline.
+            if !wasEmpty {
+                stateText = waitingText
+                attempt = 1
+                scheduleTimeout()
+            }
+            return
+        }
+        timer?.cancel()
+        offersManual = false
+        stateText = english ? "Found \(services.count) devices" : "已发现 \(services.count) 台待配对设备"
+        // Bonjour can cache a service beyond its one-time pairing window.
+        let delay = min(first.expiresAt.timeIntervalSince(now), 120)
+        timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.updateServices(self.services)
+        }
+    }
+
+    nonisolated static func activeServices(_ candidates: [SamsungPairingService], now: Date) -> [SamsungPairingService] {
+        // NSD and interface-specific publishers advertise the same one-time session.
+        let groups = Dictionary(grouping: candidates.filter { $0.expiresAt > now }, by: \.sessionID)
+        return groups.values.compactMap { group -> SamsungPairingService? in
+            guard let first = group.first, group.allSatisfy({ $0.serverPublicKey == first.serverPublicKey }) else { return nil }
+            var preferred = group.min {
+                let left = $0.displayName.hasPrefix("AirSIM-Hotspot-")
+                let right = $1.displayName.hasPrefix("AirSIM-Hotspot-")
+                return left != right ? left : $0.displayName < $1.displayName
+            } ?? first
+            // Earlier interface publishers omitted capability bits present in NSD.
+            preferred.supportsE2ESMS = group.contains(where: \.supportsE2ESMS)
+            preferred.supportsPairingClientID = group.contains(where: \.supportsPairingClientID)
+            return preferred
+        }.sorted { ($0.expiresAt, $0.sessionID) < ($1.expiresAt, $1.sessionID) }
+    }
+
+    private func trace(_ phase: String, fields: [String: String] = [:], failure: Bool = false) {
+        var fields = fields
+        fields["attempt"] = String(attempt)
+        Task {
+            await AgentVerboseTraceRecorder.shared.recordEvent(source: "ios", category: "pairing",
+                phase: phase, title: "Bonjour discovery", fields: fields, isFailure: failure)
+        }
+    }
+
+    private func cancelScan() {
         // Invalidate before cancel: Network.framework can deliver callbacks after cancellation.
         scanID = nil
+        timer?.cancel()
+        timer = nil
         browser?.cancel()
         browser = nil
         services = []
-        stateText = "扫描已停止"
+    }
+
+    func stop() {
+        cancelScan()
+        offersManual = false
+        stateText = english ? "Scan stopped" : "扫描已停止"
     }
 
     func restart() {
@@ -142,12 +283,12 @@ final class SamsungPairingBrowser: ObservableObject {
 
     nonisolated static func service(endpoint: NWEndpoint, record: NWTXTRecord) -> SamsungPairingService? {
         guard record["v"] == "1",
-              let sessionID = record["session"],
+              let sessionID = record["session"], !sessionID.isEmpty, sessionID.count <= 128,
               let keyText = record["key"],
               let serverPublicKey = Data(base64URL: keyText),
               serverPublicKey.count == 32,
               let expiresText = record["expires"],
-              let expiresMillis = Double(expiresText) else { return nil }
+              let expiresMillis = Double(expiresText), expiresMillis.isFinite else { return nil }
         return SamsungPairingService(
             endpoint: endpoint,
             sessionID: sessionID,
@@ -286,6 +427,7 @@ enum SamsungPairingClient {
         let clientPublicKey: String
         let sealedRegistration: String
         let wantDirectRoute: Bool
+        var nearby: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case version
@@ -293,6 +435,7 @@ enum SamsungPairingClient {
             case clientPublicKey = "client_public_key"
             case sealedRegistration = "sealed_registration"
             case wantDirectRoute = "want_direct_route"
+            case nearby
         }
     }
 
@@ -363,21 +506,36 @@ enum SamsungPairingClient {
                              registration: AgentPushRegistration, offerE2E: Bool = false,
                              transport: Transport? = nil) async throws -> PairedDeviceResult {
         let transport = transport ?? (address.usesTLS ? tlsNetworkTransport : networkTransport)
-        let data = try await transport(address.endpoint, Data(), "GET", "/pair/v1/info", 8)
+        let (info, publicKey) = try await sessionInfo(address, timeout: 8, transport: transport)
+        let service = SamsungPairingService(endpoint: address.endpoint, sessionID: info.sessionID,
+            serverPublicKey: publicKey, expiresAt: Date(timeIntervalSince1970: info.expiresAt / 1_000),
+            supportsE2ESMS: info.capabilities?.e2eSMS == true,
+            supportsPairingClientID: info.capabilities?.values["pairing_client_id"] == 1)
+        let offset = info.serverTime.map { $0 / 1_000 - Date().timeIntervalSince1970 } ?? 0
+        return try await pairDirect(address, service: service, code: code, registration: registration,
+                                    offerE2E: offerE2E, clockOffset: offset, transport: transport)
+    }
+
+    private static func sessionInfo(_ address: SamsungManualPairingAddress, timeout: TimeInterval,
+                                    transport: Transport) async throws -> (SessionInfo, Data) {
+        let data = try await transport(address.endpoint, Data(), "GET", "/pair/v1/info", timeout)
         let info: SessionInfo
         do { info = try JSONDecoder().decode(SessionInfo.self, from: data) }
         catch { throw SamsungPairingClientError.manualUnsupported }
         guard info.product == "airsim-pair", info.version == 1, !info.sessionID.isEmpty,
               info.sessionID.count <= 128, let publicKey = Data(base64URL: info.serverPublicKey), publicKey.count == 32,
               info.expiresAt.isFinite else { throw SamsungPairingClientError.manualUnsupported }
-        let service = SamsungPairingService(endpoint: address.endpoint, sessionID: info.sessionID,
-            serverPublicKey: publicKey, expiresAt: Date(timeIntervalSince1970: info.expiresAt / 1_000),
-            supportsE2ESMS: info.capabilities?.e2eSMS == true,
-            supportsPairingClientID: info.capabilities?.values["pairing_client_id"] == 1)
+        return (info, publicKey)
+    }
+
+    private static func pairDirect(_ address: SamsungManualPairingAddress, service: SamsungPairingService,
+                                   code: String, registration: AgentPushRegistration, offerE2E: Bool,
+                                   clockOffset: TimeInterval, nearbyKey: Data? = nil,
+                                   transport: Transport) async throws -> PairedDeviceResult {
         let e2eKey = offerE2E && service.supportsE2ESMS ? E2ESMS.newKey() : nil
         let (response, clientKey) = try await claim(service: service, code: code, registration: registration,
-                                                    e2eKey: e2eKey, direct: true, transport: transport)
-        let clockOffset = info.serverTime.map { $0 / 1_000 - Date().timeIntervalSince1970 } ?? 0
+            e2eKey: e2eKey, direct: true, nearbyKey: nearbyKey, transport: transport)
+        if nearbyKey != nil && response.registrationProof == nil { throw SamsungPairingClientError.rejected }
         // A signed registration can succeed while PCM is starting. Never install
         // unverified ports, including a user-supplied external TLS mapping.
         func withoutRoute() throws -> PairedDeviceResult {
@@ -404,7 +562,7 @@ enum SamsungPairingClient {
 
     private static func claim(service: SamsungPairingService, code: String,
                               registration: AgentPushRegistration, e2eKey: SymmetricKey?, direct: Bool,
-                              transport: Transport = networkTransport) async throws -> (Response, String) {
+                              nearbyKey: Data? = nil, transport: Transport = networkTransport) async throws -> (Response, String) {
         guard code.range(of: #"^[0-9]{6}$"#, options: .regularExpression) != nil else {
             throw SamsungPairingClientError.invalidCode
         }
@@ -416,14 +574,15 @@ enum SamsungPairingClient {
             registration: registrationData,
             serverPublicKey: service.serverPublicKey,
             sessionID: service.sessionID,
-            code: code
+            code: code, privateKey: nearbyKey
         )
         let body = try JSONEncoder().encode(Claim(
             sessionID: service.sessionID,
             clientPublicKey: sealed.clientPublicKey.base64URL,
             sealedRegistration: sealed.combined.base64URL,
-            wantDirectRoute: direct
+            wantDirectRoute: direct, nearby: nearbyKey == nil ? nil : true
         ))
+        try Task.checkCancellation()
         let responseData = try await transport(service.endpoint, body, "POST", "/pair/v1/claim", 25)
         let response = try JSONDecoder().decode(Response.self, from: responseData)
         guard response.configured else { throw SamsungPairingClientError.rejected }
@@ -439,11 +598,13 @@ enum SamsungPairingClient {
     }
 
     private static func exchange(endpoint: NWEndpoint, body: Data, method: String = "POST",
-                                  path: String = "/pair/v1/claim", timeout: TimeInterval = 25) async throws -> Data {
+                                  path: String = "/pair/v1/claim", timeout: TimeInterval = 25, wifiOnly: Bool = false) async throws -> Data {
         let cancellation = PairingExchangeCancellation()
         return try await withTaskCancellationHandler {
           try await withCheckedThrowingContinuation { continuation in
-            let connection = NWConnection(to: endpoint, using: .tcp)
+            let parameters = NWParameters.tcp
+            if wifiOnly { parameters.requiredInterfaceType = .wifi }
+            let connection = NWConnection(to: endpoint, using: parameters)
             let state = PairingExchangeState(connection: connection, continuation: continuation)
             guard cancellation.install(state) else { return }
             connection.stateUpdateHandler = { newState in
@@ -581,12 +742,12 @@ enum SamsungPairingClientError: LocalizedError, Equatable {
     case manualUnsupported, directGatewayUnavailable, timedOut, networkNotAllowed
     var errorDescription: String? {
         switch self {
-        case .invalidCode: return "请输入三星屏幕上的 6 位验证码"
-        case .expired: return "三星配对窗口已过期，请重新开始"
-        case .rejected: return "三星拒绝了配对，请核对验证码后重试"
+        case .invalidCode: return "请输入安卓屏幕上的 6 位验证码"
+        case .expired: return "安卓配对窗口已过期，请重新开始"
+        case .rejected: return "安卓拒绝了配对，请核对验证码后重试"
         case .networkNotAllowed: return "安卓拒绝当前网络来源，尚未校验验证码。请更新安卓 App，并确认两端处于同一 Wi-Fi／热点或允许互访的 Tailscale 网络。"
-        case .responseTooLarge: return "三星返回的数据异常"
-        case .connectionClosed: return "与三星的局域网连接已断开"
+        case .responseTooLarge: return "安卓返回的数据异常"
+        case .connectionClosed: return "与安卓的局域网连接已断开"
         case .registrationUnavailable: return "Relay／推送配置未就绪。请先在设置完成云端配置；若只需本地连接，请打开‘本地模式配对’。"
         case .callInProgress: return "安卓手机正在通话，请在挂断后重新配对。"
         case .pairingBusy: return "另一个配对正在进行，请稍后重试"
@@ -608,5 +769,138 @@ private extension Data {
     var base64URL: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+// MARK: - Proximity-assisted VoWLAN pairing
+
+extension SamsungPairingClient {
+    struct NearbyChallenge: Identifiable, Sendable {
+        let digits: String
+        let tag: String
+        fileprivate let address: SamsungManualPairingAddress
+        fileprivate let service: SamsungPairingService
+        fileprivate let client: Curve25519.KeyAgreement.PrivateKey
+        fileprivate let clockOffset: TimeInterval
+        let deadline: ContinuousClock.Instant
+        var id: String { service.sessionID }
+    }
+
+    private struct NearbyReply: Decodable {
+        let server_public_key: String?
+        let status: String?
+    }
+
+    static let nearbyTransport: Transport = { endpoint, body, method, path, timeout in
+        try await exchange(endpoint: endpoint, body: body, method: method, path: path,
+                           timeout: timeout, wifiOnly: true)
+    }
+
+    private static func nearbyRequest(_ endpoint: NWEndpoint, session: String, step: String,
+                                      field: String, value: Data, transport: Transport) async throws -> NearbyReply {
+        try Task.checkCancellation()
+        let body = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "session_id": session, field: value.base64URL
+        ])
+        let response = try await transport(endpoint, body, "POST", "/pair/v1/nearby/" + step, 4)
+        return try JSONDecoder().decode(NearbyReply.self, from: response)
+    }
+
+    // Only contact the selected device's advertised Wi-Fi/hotspot addresses.
+    // No registration, SMS key, or Relay configuration is sent here.
+    static func prepareNearby(device: NearbyPairingDevice,
+                              transport: @escaping Transport = nearbyTransport) async throws -> NearbyChallenge {
+        var matched: (SamsungManualPairingAddress, SessionInfo)?
+        for host in device.hosts.prefix(2) {
+            try Task.checkCancellation()
+            let address = try SamsungManualPairingAddress(host: host, port: String(device.port))
+            guard let (info, _) = try? await sessionInfo(address, timeout: 3, transport: transport),
+                  UUID(uuidString: info.sessionID) != nil,
+                  info.sessionID.prefix(4).uppercased() == device.tag,
+                  info.capabilities?.values["near"] == 1,
+                  info.capabilities?.values["pairing_client_id"] == 1 else { continue }
+            matched = (address, info)
+            break
+        }
+        try Task.checkCancellation()
+        guard let (address, info) = matched else { throw NearbyPairingError.unreachable }
+        let offset = info.serverTime.map { $0 / 1_000 - Date().timeIntervalSince1970 } ?? 0
+        let remaining = min(120, info.expiresAt / 1_000 - offset - Date().timeIntervalSince1970)
+        guard remaining > 0 else { throw SamsungPairingClientError.expired }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(min(remaining, 45)))
+        let client = Curve25519.KeyAgreement.PrivateKey()
+        let raw = client.publicKey.rawRepresentation
+        // Commit before the Android peer generates its fresh comparison key.
+        let reply = try await nearbyRequest(address.endpoint, session: info.sessionID, step: "begin",
+            field: "commitment", value: Data(SHA256.hash(data: raw)), transport: transport)
+        if reply.status == "busy" { throw NearbyPairingError.busy }
+        guard let encoded = reply.server_public_key, let server = Data(base64URL: encoded), server.count == 32
+        else { throw SamsungPairingClientError.rejected }
+        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: server)
+        let shared = try client.sharedSecretFromKeyAgreement(with: peer)
+        let input = Data(("AirSIMNearby/v1:" + info.sessionID).utf8) + server + raw
+        let mac = HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: shared))
+        let value = Data(mac).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        let digits = String(format: "%06u", value % 1_000_000)
+        let service = SamsungPairingService(endpoint: address.endpoint, sessionID: info.sessionID,
+            serverPublicKey: server, expiresAt: Date().addingTimeInterval(remaining),
+            supportsE2ESMS: info.capabilities?.e2eSMS == true, supportsPairingClientID: true)
+        let challenge = NearbyChallenge(digits: digits, tag: device.tag, address: address, service: service,
+            client: client, clockOffset: offset, deadline: deadline)
+        do {
+            _ = try await approvalStatus(challenge, transport: transport)
+            try Task.checkCancellation()
+            return challenge
+        } catch {
+            if Task.isCancelled { cancelNearby(challenge, transport: transport) }
+            throw error
+        }
+    }
+
+    private static func approvalStatus(_ challenge: NearbyChallenge, transport: Transport) async throws -> Bool {
+        guard ContinuousClock.now < challenge.deadline else { throw SamsungPairingClientError.expired }
+        let reply = try await nearbyRequest(challenge.address.endpoint, session: challenge.id,
+            step: "check", field: "client_public_key", value: challenge.client.publicKey.rawRepresentation,
+            transport: transport)
+        switch reply.status {
+        case "approved": return true
+        case "waiting": return false
+        default: throw NearbyPairingError.declined
+        }
+    }
+
+    static func cancelNearby(_ challenge: NearbyChallenge, transport: @escaping Transport = nearbyTransport) {
+        let publicKey = challenge.client.publicKey.rawRepresentation
+        let endpoint = challenge.address.endpoint, session = challenge.id
+        Task {
+            _ = try? await nearbyRequest(endpoint, session: session, step: "cancel",
+                 field: "client_public_key", value: publicKey, transport: transport)
+        }
+    }
+
+    // Called only after the user has confirmed the displayed digits on iPhone.
+    static func pairNearby(_ challenge: NearbyChallenge, registration: AgentPushRegistration,
+                           offerE2E: Bool = false, willSubmit: @MainActor () throws -> Void = {},
+                           transport: Transport = nearbyTransport) async throws -> PairedDeviceResult {
+        while try await !approvalStatus(challenge, transport: transport) {
+            try await Task.sleep(for: .seconds(1))
+        }
+        try Task.checkCancellation()
+        guard ContinuousClock.now < challenge.deadline else { throw SamsungPairingClientError.expired }
+        try await willSubmit()
+        return try await pairDirect(challenge.address, service: challenge.service, code: challenge.digits,
+            registration: registration, offerE2E: offerE2E, clockOffset: challenge.clockOffset,
+            nearbyKey: challenge.client.rawRepresentation, transport: transport)
+    }
+}
+
+enum NearbyPairingError: LocalizedError {
+    case unreachable, declined, busy
+    var errorDescription: String? {
+        switch self {
+        case .unreachable: return "蓝牙已发现设备，但无法连接配对窗口。请确认两台手机在同一 Wi-Fi 或热点下，并保持安卓配对页面打开。"
+        case .declined: return "安卓已拒绝或取消本次请求，请重新选择设备。"
+        case .busy: return "安卓正在处理其他请求，或本次尝试次数已用完。请稍后重试或重新打开配对窗口。"
+        }
     }
 }

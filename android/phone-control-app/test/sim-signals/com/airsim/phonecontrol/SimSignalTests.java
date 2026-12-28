@@ -13,6 +13,10 @@ public final class SimSignalTests {
             Build.VERSION.SDK_INT = sdk;
             JSONArray values = SimSlotJson.slots(context);
             check(values.length() == 2, "two cards preserved");
+            check(values.getJSONObject(0).getBoolean("is_default_sms") && !values.getJSONObject(1).getBoolean("is_default_sms"),
+                    "only the exact system SMS subscription is the default");
+            check(values.getJSONObject(1).getInt("sub_id") == 20 && values.getJSONObject(1).getInt("slot_index") == 1
+                    && values.getJSONObject(1).has("number"), "second SIM has distinct subscription and slot metadata");
             check(values.getJSONObject(0).getJSONObject("signal").getInt("level") == 4, "first SIM signal");
             check(values.getJSONObject(1).getJSONObject("signal").getInt("level") == 1, "second SIM distinct signal");
             check(values.getJSONObject(0).getJSONObject("signal").getLong("observed_at_ms") <= System.currentTimeMillis(), "timestamp");
@@ -60,8 +64,14 @@ public final class SimSignalTests {
         JSONArray restricted = SimSlotJson.slots(context);
         check(restricted.length() == 2 && !restricted.getJSONObject(0).has("signal"), "permission denial retains roster");
         TelephonyManager.denied = -2;
+        SmsManager.denied = true;
+        check(SimSlotJson.slots(context).length() == 2, "unavailable SMS default does not erase SIM roster");
+        SmsManager.denied = false;
+        SmsManager.defaultID = -1;
         DefaultCallAccount.accounts = java.util.List.of(new DefaultCallAccount.Account("unresolved", "SIM", -1, -1));
         check(!SimSlotJson.slots(context).getJSONObject(0).has("signal"), "never substitute default SIM");
+        check(!SimSlotJson.slots(context).getJSONObject(0).getBoolean("is_default_sms"),
+                "missing subscription and missing default cannot match");
         DefaultCallAccount.accounts = java.util.List.of();
         check(SimSlotJson.slots(context).length() == 0, "removed SIM clears roster");
         System.out.println("SimSlotJson signal tests passed: API 29/30/35/36, two subscriptions, zero/unknown, timestamps, permissions, removal");

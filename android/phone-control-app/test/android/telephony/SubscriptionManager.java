@@ -27,6 +27,12 @@ public class SubscriptionManager {
     public void dispatchSubscriptionsChanged() {
         if (registeredListener != null) callbackExecutor.execute(registeredListener::onSubscriptionsChanged);
     }
+    public static final java.util.Map<Integer, Integer> slots = new java.util.HashMap<>();
+    public static boolean slotLookupDenied;
+    public static int getSlotIndex(int id) {
+        if (slotLookupDenied) throw new SecurityException("slot unavailable");
+        return slots.getOrDefault(id, -1);
+    }
     public SubscriptionInfo info;
     public int numberReadCount;
     public java.util.List<SubscriptionInfo> active;

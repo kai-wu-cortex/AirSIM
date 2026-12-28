@@ -33,21 +33,43 @@ public final class PairingServer implements Closeable {
         void onStarted(String code, String address, long expiresAtMillis);
         void onSaved(boolean localMode, boolean smsKeySaved, boolean gatewayListening);
         void onFailed(String message);
+        default void onNearbyAvailable(String sessionID, int port, long expiresAtMillis) {}
+        default void onNearbyConfirmation(String digits, java.util.function.Consumer<Boolean> respond) {
+            respond.accept(false);
+        }
+        default void onNearbyDismissed() {}
+        default void onNearbyFinished() {}
     }
 
     private static final int MAX_HEADERS = 8_192;
     private static final int MAX_BODY = 32_768;
     private final Context context;
     private final Listener listener;
+    private final NearbyPairingApproval nearby;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private volatile ServerSocket socket;
-    private volatile PairingSession session;
+    private volatile boolean closed;
+    private long registrationRetryAt;
     private volatile NsdManager.RegistrationListener registration;
+    // The expiry timer must remain independent of blocking per-interface registrations.
+    private final ScheduledExecutorService discoveryWorker = Executors.newSingleThreadScheduledExecutor();
+    private final PairingDiscoveryPublisher interfaceDiscovery = new PairingDiscoveryPublisher();
 
     public PairingServer(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        nearby = new NearbyPairingApproval(android.os.SystemClock::elapsedRealtime,
+                new NearbyPairingApproval.Prompt() {
+                    public void show(String digits, java.util.function.Consumer<Boolean> respond) {
+                        listener.onNearbyConfirmation(digits, respond);
+                    }
+                    public void dismiss() { listener.onNearbyDismissed(); }
+                });
+    }
+
+    public synchronized void setNearbyEnabled(boolean enabled) {
+        nearby.setEnabled(enabled && !closed);
     }
 
     public void start() {
@@ -57,15 +79,32 @@ public final class PairingServer implements Closeable {
                 ServerSocket server = bindPreferred(context);
                 server.setReuseAddress(true);
                 socket = server;
-                session = created;
-                try { advertise(server.getLocalPort(), created); }
-                catch (RuntimeException error) { BridgeLog.error("pairing_advertisement_failed_manual_available", error); }
-                String address = manualAddresses(server.getLocalPort());
+                if (closed) return;
+                int port = server.getLocalPort();
+                String address;
+                try { address = manualAddresses(port); }
+                catch (IOException | RuntimeException error) {
+                    BridgeLog.info("pairing_address_scan_failed reason=" + error.getClass().getSimpleName());
+                    address = "配对端口 " + port;
+                }
+                if (closed) return;
                 listener.onStarted(created.code(), address, created.expiresAtMillis());
+                listener.onNearbyAvailable(created.id(), port, created.expiresAtMillis());
+                timer.scheduleWithFixedDelay(nearby::expire, 1, 1, TimeUnit.SECONDS);
                 timer.schedule(() -> {
-                    listener.onFailed("配对窗口已过期");
-                    closeQuietly();
-                }, PairingSession.LIFETIME_MILLIS, TimeUnit.MILLISECONDS);
+                    try { if (!closed) listener.onFailed("配对窗口已过期"); }
+                    finally { closeQuietly(); }
+                }, Math.max(0L, created.expiresAtMillis() - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+                discoveryWorker.scheduleWithFixedDelay(() -> {
+                    if (closed || server.isClosed()) return;
+                    try {
+                        retryAdvertisement(port, created);
+                        interfaceDiscovery.sync(context, port, created, RuntimeMode.isStandalone(context));
+                    } catch (RuntimeException error) {
+                        // A thrown periodic task is never scheduled again by ScheduledExecutorService.
+                        BridgeLog.info("pairing_discovery_refresh_failed reason=" + error.getClass().getSimpleName());
+                    }
+                }, 0, 2, TimeUnit.SECONDS);
                 while (!server.isClosed() && System.currentTimeMillis() <= created.expiresAtMillis()) {
                     try (Socket peer = server.accept()) {
                         if (handle(peer, created)) break;
@@ -75,8 +114,8 @@ public final class PairingServer implements Closeable {
                     }
                 }
             } catch (Exception error) {
-                if (socket != null && !socket.isClosed()) {
-                    BridgeLog.info("pairing_server_failed reason=" + safeMessage(error));
+                if (!closed) {
+                    BridgeLog.info("pairing_server_failed reason=" + error.getClass().getSimpleName());
                     listener.onFailed(safeMessage(error));
                 }
             } finally {
@@ -95,7 +134,7 @@ public final class PairingServer implements Closeable {
                     + " remote_family=" + (remote instanceof java.net.Inet6Address ? "ipv6" : "ipv4")
                     + " remote_link_local=" + remote.isLinkLocalAddress()
                     + " local_link_local=" + peer.getLocalAddress().isLinkLocalAddress()
-                    + " interface=" + (localNetwork == null ? "unknown" : localNetwork.getName()));
+                    + " interface=" + (localNetwork == null ? "unknown" : VoWLANListenerPlan.interfaceLabel(localNetwork.getName())));
             respond(peer, 403, "{\"error\":\"private_network_required\"}");
             return false;
         }
@@ -103,10 +142,14 @@ public final class PairingServer implements Closeable {
         byte[] headers = readHeaders(input);
         String headerText = new String(headers, StandardCharsets.US_ASCII);
         String[] lines = headerText.split("\\r\\n");
-        if (System.currentTimeMillis() > created.expiresAtMillis()) {
+        if (closed || System.currentTimeMillis() >= created.expiresAtMillis()) {
             respond(peer, 410, "{\"error\":\"pairing_expired\"}");
             return true;
         }
+        boolean localWiFi = remote instanceof Inet4Address && remote.isSiteLocalAddress()
+                && peer.getLocalAddress() instanceof Inet4Address && peer.getLocalAddress().isSiteLocalAddress()
+                && localNetwork != null && VoWLANListenerPlan.isLocalInterface(
+                        localNetwork.getName(), peer.getLocalAddress().getHostAddress());
         if (lines.length > 0 && "GET /pair/v1/info HTTP/1.1".equals(lines[0])) {
             // Same public, short-lived material as Bonjour TXT. Never reveal code or credentials.
             JSONObject info = new JSONObject().put("product", "airsim-pair").put("version", 1)
@@ -115,11 +158,16 @@ public final class PairingServer implements Closeable {
                     .put("server_time", System.currentTimeMillis());
             // Only the Standalone Agent keeps an E2E SMS key; the AVF Linux Agent cannot (issue #24).
             JSONObject capabilities = RuntimeMode.isStandalone(context) ? E2EPairingKey.capabilities() : new JSONObject();
+            if (localWiFi && nearby.enabled()) capabilities.put("near", 1);
             info.put("capabilities", capabilities.put("pairing_client_id", 1));
             respond(peer, 200, info.toString());
             return false;
         }
-        if (lines.length == 0 || !"POST /pair/v1/claim HTTP/1.1".equals(lines[0])) {
+        String path = lines.length == 0 ? "" : lines[0];
+        boolean comparing = "POST /pair/v1/nearby/begin HTTP/1.1".equals(path)
+                || "POST /pair/v1/nearby/check HTTP/1.1".equals(path)
+                || "POST /pair/v1/nearby/cancel HTTP/1.1".equals(path);
+        if (!comparing && !"POST /pair/v1/claim HTTP/1.1".equals(path)) {
             BridgeLog.info("pairing_claim_rejected reason=route");
             respond(peer, 404, "{\"error\":\"not_found\"}");
             return false;
@@ -132,9 +180,47 @@ public final class PairingServer implements Closeable {
             respond(peer, 400, "{\"error\":\"invalid_session\"}");
             return false;
         }
+        boolean byProximity = claim.optBoolean("nearby", false);
+        String link = remote.getHostAddress() + "/" + peer.getLocalAddress().getHostAddress();
+        if (closed || System.currentTimeMillis() >= created.expiresAtMillis()) {
+            respond(peer, 410, "{\"error\":\"pairing_expired\"}");
+            return true;
+        }
+        if (comparing || byProximity) {
+            if (!localWiFi || !nearby.enabled()) {
+                respond(peer, 403, "{\"error\":\"nearby_unavailable\"}");
+                return false;
+            }
+            if (VoWLANGatewayService.busyForPairing()) {
+                nearby.setEnabled(false);
+                respond(peer, 409, "{\"error\":\"call_in_progress\"}");
+                return false;
+            }
+        }
         byte[] plaintext;
         try {
-            plaintext = created.claim(
+            if (comparing) {
+                JSONObject reply = new JSONObject();
+                if (path.equals("POST /pair/v1/nearby/begin HTTP/1.1")) {
+                    byte[] key = nearby.begin(link, created.id(), PairingCrypto.decodeBase64URL(claim.getString("commitment")));
+                    if (key != null) reply.put("server_public_key", PairingCrypto.base64URL(key));
+                    else reply.put("status", "busy");
+                } else {
+                    byte[] client = PairingCrypto.decodeBase64URL(claim.getString("client_public_key"));
+                    if (path.equals("POST /pair/v1/nearby/cancel HTTP/1.1")) {
+                        nearby.cancel(link, created.id(), client);
+                        reply.put("status", "cancelled");
+                    } else {
+                        reply.put("status", nearby.check(link, created.id(), client));
+                    }
+                }
+                respond(peer, 200, reply.toString());
+                return false;
+            }
+            plaintext = byProximity ? nearby.claim(link, created.id(),
+                    PairingCrypto.decodeBase64URL(claim.getString("client_public_key")),
+                    PairingCrypto.decodeBase64URL(claim.getString("sealed_registration")))
+                    : created.claim(
                     PairingCrypto.decodeBase64URL(claim.getString("client_public_key")),
                     PairingCrypto.decodeBase64URL(claim.getString("sealed_registration")),
                     System.currentTimeMillis());
@@ -144,6 +230,8 @@ public final class PairingServer implements Closeable {
             return false;
         }
         try {
+            setNearbyEnabled(false);
+            listener.onNearbyFinished();
             // A call may start after the code was shown. Check only an authenticated
             // claim, before the first registration, SMS or VoWLAN credential write.
             // Even legacy clients update the shared Agent registration.
@@ -201,13 +289,17 @@ public final class PairingServer implements Closeable {
                     + VoWLANPairingStore.records(context).size());
             VoWLANGatewayService.start(context);
             boolean gatewayListening = !VoWLANGatewayService.localListeners().isEmpty();
-            if (claim.optBoolean("want_direct_route", false)) {
+            boolean manual = claim.optBoolean("want_direct_route", false);
+            String method = byProximity ? "nearby" : manual ? "manual_ip" : "bonjour";
+            BridgeLog.info("pairing_authenticated method=" + method
+                    + " interface=" + (localNetwork == null ? "unknown" : VoWLANListenerPlan.interfaceLabel(localNetwork.getName()))
+                    + " family=" + (remote instanceof java.net.Inet6Address ? "ipv6" : "ipv4"));
+            if (manual) {
                 // Return the live gateway on this exact pairing interface, never guessed ports.
                 DirectGatewayRoutes.Ports ports = awaitDirectRoute(peer.getLocalAddress().getHostAddress());
                 gatewayListening = ports != null;
                 if (ports == null) {
-                    BridgeLog.info("pairing_direct_gateway_unavailable state="
-                            + VoWLANGatewayService.currentDiagnosticState());
+                    BridgeLog.info("pairing_direct_gateway_unavailable state=no_listener_on_pairing_interface");
                     // Older clients require a route proof before accepting a manual pairing.
                     // New clients can save the signed receipt and discover a gateway later.
                     if (clientHash.isEmpty()) {
@@ -228,6 +320,8 @@ public final class PairingServer implements Closeable {
                 }
             }
             respond(peer, 200, response.toString());
+            BridgeLog.info("pairing_saved method=" + method
+                    + " gateway_listening=" + gatewayListening + " local_mode=" + localMode);
             listener.onSaved(localMode, !localMode && e2eKey != null, gatewayListening);
             return true;
         } finally {
@@ -242,18 +336,33 @@ public final class PairingServer implements Closeable {
     private static ServerSocket bindPreferred(Context context) throws IOException {
         int preferred = NetworkSettings.pairingPort(context);
         if (preferred > 0) {
+            ServerSocket socket = null;
             try {
-                ServerSocket socket = new ServerSocket();
+                socket = new ServerSocket();
                 socket.setReuseAddress(true);
                 socket.bind(new InetSocketAddress(preferred));
                 BridgeLog.info("pairing_preferred_port port=" + preferred);
                 return socket;
             } catch (IOException error) {
+                if (socket != null) try { socket.close(); } catch (IOException ignored) {}
                 BridgeLog.info("pairing_preferred_port_busy port=" + preferred
                         + " reason=" + error.getClass().getSimpleName());
             }
         }
         return new ServerSocket(0);
+    }
+
+    private synchronized void retryAdvertisement(int port, PairingSession created) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (closed || registration != null || now < registrationRetryAt
+                || System.currentTimeMillis() >= created.expiresAtMillis()) return;
+        registrationRetryAt = now + 15_000;
+        try { advertise(port, created); }
+        catch (RuntimeException error) {
+            registration = null;
+            BridgeLog.info("pairing_advertisement_failed_manual_available provider=nsd reason="
+                    + error.getClass().getSimpleName() + " retry_ms=15000");
+        }
     }
 
     private void advertise(int port, PairingSession created) {
@@ -264,20 +373,24 @@ public final class PairingServer implements Closeable {
         info.setServiceName("AirSIM-Samsung-" + created.id().substring(0, 8));
         info.setServiceType("_airsim-pair._tcp.");
         info.setPort(port);
-        info.setAttribute("v", "1");
-        info.setAttribute("session", created.id());
-        info.setAttribute("pcid", "1");
-        info.setAttribute("key", PairingCrypto.base64URL(created.publicKey()));
-        info.setAttribute("expires", Long.toString(created.expiresAtMillis()));
-        if (RuntimeMode.isStandalone(context)) info.setAttribute("e2e", "1");
+        PairingDiscoveryPublisher.attributes(created, RuntimeMode.isStandalone(context))
+                .forEach((key, value) -> info.setAttribute(key, value));
         registration = new NsdManager.RegistrationListener() {
-            @Override public void onServiceRegistered(NsdServiceInfo ignored) {}
+            @Override public void onServiceRegistered(NsdServiceInfo ignored) {
+                if (registration == this) BridgeLog.info("pairing_advertisement_registered provider=nsd");
+            }
             @Override public void onRegistrationFailed(NsdServiceInfo ignored, int code) {
-                BridgeLog.info("pairing_advertisement_failed code=" + code);
-                // Keep manual TCP pairing available even if multicast/NSD fails.
+                synchronized (PairingServer.this) {
+                    if (registration != this) return;
+                    registration = null;
+                    registrationRetryAt = android.os.SystemClock.elapsedRealtime() + 15_000;
+                }
+                BridgeLog.info("pairing_advertisement_failed nsd_error=" + code + " provider=nsd retry_ms=15000");
             }
             @Override public void onServiceUnregistered(NsdServiceInfo ignored) {}
-            @Override public void onUnregistrationFailed(NsdServiceInfo ignored, int code) {}
+            @Override public void onUnregistrationFailed(NsdServiceInfo ignored, int code) {
+                BridgeLog.info("pairing_advertisement_unregister_failed nsd_error=" + code);
+            }
         };
         manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, registration);
     }
@@ -395,15 +508,32 @@ public final class PairingServer implements Closeable {
     }
 
     @Override public void close() throws IOException {
-        NsdManager.RegistrationListener active = registration;
-        registration = null;
+        interfaceDiscovery.cancel();
+        NsdManager.RegistrationListener active;
+        synchronized (this) {
+            closed = true;
+            nearby.setEnabled(false);
+            active = registration;
+            registration = null;
+        }
         if (active != null) {
             try { context.getSystemService(NsdManager.class).unregisterService(active); }
-            catch (IllegalArgumentException ignored) {}
+            catch (RuntimeException error) {
+                BridgeLog.info("pairing_advertisement_unregister_failed reason=" + error.getClass().getSimpleName());
+            }
         }
         ServerSocket activeSocket = socket;
-        if (activeSocket != null && !activeSocket.isClosed()) activeSocket.close();
-        timer.shutdownNow();
-        executor.shutdown();
+        try {
+            if (activeSocket != null && !activeSocket.isClosed()) activeSocket.close();
+        } finally {
+            timer.shutdownNow();
+            synchronized (discoveryWorker) {
+                if (!discoveryWorker.isShutdown()) {
+                    discoveryWorker.execute(interfaceDiscovery::close);
+                    discoveryWorker.shutdown();
+                }
+            }
+            executor.shutdown();
+        }
     }
 }

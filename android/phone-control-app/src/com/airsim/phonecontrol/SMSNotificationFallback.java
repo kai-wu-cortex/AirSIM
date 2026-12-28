@@ -11,6 +11,7 @@ final class SMSNotificationFallback {
     static final long MATCH_MS = 5_000;
     static final long RETAIN_MS = 24 * 60 * 60 * 1_000L;
     static final int MAX_RECENT = 512;
+    static final long NOTIFICATION_WINDOW_MS = 15 * 60 * 1_000L;
     private static final Pattern NUMBER = Pattern.compile("\\+?[0-9 ().-]+");
 
     // MIUI decorates its notification preview with the unread total. This
@@ -18,8 +19,28 @@ final class SMSNotificationFallback {
     private static final Pattern UNREAD_COUNT = Pattern.compile(
             "^[\\[［]\\s*[1-9][0-9]{0,5}\\s*[条條]\\s*[\\]］]\\s*");
 
+    // Keep only a digest of the receiving number in the receipt ledger after
+    // an ACK. Carrier names aren't stable or unique enough for correlation.
+    record Line(String slot, int subID, String numberHash) {
+        boolean compatible(Line other) {
+            return (slot.isEmpty() || other.slot.isEmpty() || slot.equals(other.slot))
+                    && (subID < 0 || other.subID < 0 || subID == other.subID)
+                    && (numberHash.isEmpty() || other.numberHash.isEmpty() || numberHash.equals(other.numberHash));
+        }
+
+        Line fillingFrom(Line other) {
+            return new Line(slot.isEmpty() ? other.slot : slot, subID < 0 ? other.subID : subID,
+                    numberHash.isEmpty() ? other.numberHash : numberHash);
+        }
+    }
+
     record Receipt(String canonicalID, String nativeID, String notificationID,
-                   String fingerprint, long receivedAt, long savedAt, String simSlot) {
+                   String fingerprint, long receivedAt, long savedAt, Line line) {
+        Receipt(String canonicalID, String nativeID, String notificationID, String fingerprint,
+                long receivedAt, long savedAt, String simSlot) {
+            this(canonicalID, nativeID, notificationID, fingerprint, receivedAt, savedAt, new Line(simSlot, -1, ""));
+        }
+
         boolean contains(String id) { return id.equals(nativeID) || id.equals(notificationID); }
     }
 
@@ -56,11 +77,26 @@ final class SMSNotificationFallback {
         return body;
     }
 
+    // MIUI may repost an unread SMS with a new post time. Prefer the matching
+    // message date, then the original notification date. A stale notification
+    // can trigger an authorized inbox scan, but cannot create a fresh SMS.
+    static long freshTimestamp(long messageAt, long when, long postedAt, long now) {
+        long timestamp = messageAt > 0 ? messageAt : when > 0 ? when : postedAt;
+        return timestamp >= now - NOTIFICATION_WINDOW_MS ? timestamp : 0;
+    }
+
     static String phoneNumber(String value) {
         String text = value == null ? "" : value.trim();
         if (!NUMBER.matcher(text).matches()) return "";
         String digits = text.replaceAll("[ ().-]", "");
         return digits.isEmpty() || digits.equals("+") ? "" : digits;
+    }
+
+    static String lineNumberKey(String value) {
+        String digits = phoneNumber(value);
+        // Compare the entire subscriber number, never a masked value or last four digits.
+        if (digits.matches("(?:\\+86|0086|86)1[3-9][0-9]{9}")) return digits.substring(digits.length() - 11);
+        return digits.matches("[+]?[0-9]{7,20}") ? digits : "";
     }
 
     static String notificationSender(String title, String telAddress) {
@@ -86,7 +122,7 @@ final class SMSNotificationFallback {
 
     static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
                          long receivedAt, String simSlot) throws Exception {
-        return match(receipts, nativeSMS, fingerprint, receivedAt, simSlot, "", "");
+        return match(receipts, nativeSMS, fingerprint, receivedAt, new Line(simSlot, -1, ""), "", "");
     }
 
     // These are matching candidates only. A carrier's display name cannot by
@@ -108,7 +144,7 @@ final class SMSNotificationFallback {
     }
 
     static Receipt match(List<Receipt> receipts, boolean nativeSMS, String fingerprint,
-                         long receivedAt, String simSlot, String sender, String content) throws Exception {
+                         long receivedAt, Line line, String sender, String content) throws Exception {
         if (fingerprint.isEmpty() || receivedAt <= 0) return null;
         List<String> candidates = new ArrayList<>();
         candidates.add(fingerprint);
@@ -123,7 +159,7 @@ final class SMSNotificationFallback {
             if (!candidates.contains(receipt.fingerprint())
                     || receipt.receivedAt() < receivedAt - window
                     || receipt.receivedAt() > receivedAt + window) continue;
-            if (!simSlot.isEmpty() && !receipt.simSlot().isEmpty() && !simSlot.equals(receipt.simSlot())) continue;
+            if (!line.compatible(receipt.line())) continue;
             // Never guess which SIM/message owns a notification when more than one fits.
             if (candidate != null) return null;
             candidate = receipt;

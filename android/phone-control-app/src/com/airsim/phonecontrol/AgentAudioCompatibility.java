@@ -28,7 +28,14 @@ final class AgentAudioCompatibility {
             "未取得检测数据不代表设备不兼容。Agent 在线也不等于双向通话正常。");
         String tx = fields.getOrDefault("pcm_cap_tx", "unknown");
         boolean redirected = "call_redirect".equals(fields.get("pcm_profile"));
-        if (!redirected && "ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
+        boolean mixed = "redirect_rx_standard_tx".equals(fields.get("pcm_profile"));
+        // A startup query can predate the carrier call. Only live route evidence
+        // can supersede it for mixed uplink, which still needs a real phone Tx.
+        boolean liveMixedTx = mixed && carrierActive && "true".equals(fields.get("pcm_initialized"))
+            && "verified".equals(fields.get("pcm_route")) && "telephony".equals(fields.get("pcm_route_observed"))
+            && number(fields, "pcm_up_bytes") > 0 && number(fields, "pcm_stats_age_ms") >= 0
+            && number(fields, "pcm_stats_age_ms") <= 4000;
+        if (!redirected && !liveMixedTx && "ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
             return result(Level.INCOMPATIBLE, "当前设备暂不兼容 AirSIM · 需要适配",
                 "待适配：通话音频上行注入。特权查询未发现 Telephony Tx，也没有三星 VOICE_TX 接口。",
                 "配对与短信不受此检测限制；需要为当前系统提供可用的通话发送后端。");
@@ -52,7 +59,12 @@ final class AgentAudioCompatibility {
             points.add("这是最近一次会话的故障记录；需要结合权限、通话状态和设备路由判断，不能只按芯片型号定性。");
             return new Result(Level.ATTENTION, "音频桥异常 · 待排查或适配", List.copyOf(points));
         }
-        if (redirected) {
+        if ("true".equals(fields.get("pcm_initialized")) && "tx_route".equals(fields.get("pcm_handsfree"))) {
+            points.add("兼容上行未能绑定电话发送端口，已回退到普通 PCM。");
+        } else if (mixed) {
+            if ("true".equals(fields.get("pcm_initialized")))
+                points.add("兼容上行已启动。下行使用系统重定向，上行通过普通通话端口发送，请双向听测。");
+        } else if (redirected) {
             points.add("使用系统通话音频重定向，实际声音仍需双方确认。");
         } else if (!"ok".equals(fields.get("pcm_cap_query"))) {
             points.add("音频端口能力尚未取得：检查特权查询权限或更新音频桥；不将查询失败当作端口缺失。");

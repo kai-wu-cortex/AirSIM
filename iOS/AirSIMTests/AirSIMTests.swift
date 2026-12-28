@@ -573,7 +573,7 @@ final class LiveActivityReconciliationTests: XCTestCase {
 }
 
 @MainActor
-private final class MemoryActivityStore: LiveActivityStore {
+final class MemoryActivityStore: LiveActivityStore {
     var available = true
     var onActivityAdded: (() -> Void)?
     var values: [LiveActivityEntry]
@@ -1450,13 +1450,23 @@ final class CloudStandbyLifecycleRegressionTests: XCTestCase {
     }
 
     func testForegroundIdleKeepsCloudDeviceCardWithoutRepeatingRelayQuery() async throws {
+        let suite = "AirSIMTests.cloud-standby.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previousTarget = CloudAgentTargetStore.last()
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            if let previousTarget { CloudAgentTargetStore.remember(previousTarget) }
+            else { CloudAgentTargetStore.forget() }
+            ConnectionModePreference.set(previous)
+            AndroidAgentBindingPreference.set(binding)
+        }
+        CloudAgentTargetStore.forget()
         ConnectionModePreference.set(.cloud); AndroidAgentBindingPreference.set(nil)
-        defer { ConnectionModePreference.set(previous); AndroidAgentBindingPreference.set(binding) }
         var reply = try status(online: true)
         var requests = 0, now = Date()
         let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
-            cloudStatusFetcher: { requests += 1; return reply }, cloudStatusNow: { now })
+            pairedDeviceDefaults: defaults, cloudStatusFetcher: { requests += 1; return reply }, cloudStatusNow: { now })
         defer { model.stop() }
         _ = await model.refreshCloudStatusForDiagnostics()
         XCTAssertEqual(model.currentAndroidAgent?.id, "standby-fixture")
@@ -1913,7 +1923,8 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
         browser.stop()
         browser.start()
         let ready = expectation(description: "current scan ready")
-        let readyObservation = browser.$stateText.filter { $0 == "正在等待安卓配对广播…" }
+        let waiting = L10n.effectiveLanguage == .en ? "Waiting for Android pairing announcements…" : "正在等待安卓配对广播…"
+        let readyObservation = browser.$stateText.filter { $0 == waiting }
             .prefix(1).sink { _ in ready.fulfill() }
         current.stateUpdateHandler?(.ready)
         await fulfillment(of: [ready], timeout: 1)
@@ -1924,7 +1935,7 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
         lateState?(.cancelled)
         await fulfillment(of: [staleUpdate], timeout: 0.1)
         lateObservation.cancel()
-        XCTAssertEqual(browser.stateText, "正在等待安卓配对广播…")
+        XCTAssertEqual(browser.stateText, waiting)
         XCTAssertEqual(current.starts, 1)
         XCTAssertEqual(old.cancels, 1)
     }
@@ -1935,7 +1946,8 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
         let browser = SamsungPairingBrowser { _ in instances.removeFirst() }
         browser.start()
         let failed = expectation(description: "scan failure delivered")
-        let observation = browser.$stateText.filter { $0.hasPrefix("局域网扫描失败") }
+        let failure = L10n.effectiveLanguage == .en ? "Local network scan failed" : "局域网扫描失败"
+        let observation = browser.$stateText.filter { $0.hasPrefix(failure) }
             .prefix(1).sink { _ in failed.fulfill() }
         old.stateUpdateHandler?(.failed(.posix(.ENETDOWN)))
         await fulfillment(of: [failed], timeout: 1)
@@ -1945,7 +1957,127 @@ final class SamsungPairingDiscoveryTests: XCTestCase {
         XCTAssertEqual(current.starts, 1, "A failed browser cannot discover when started again")
         browser.stop()
     }
+    func testEmptyAndSilentScansRetryOnlyTwiceThenAllowManualPairingOrRescan() async {
+        let finished = expectation(description: "last scan times out")
+        let extra = expectation(description: "no automatic fourth scan")
+        extra.isInverted = true
+        var instances: [PairingBrowserProbe] = []
+        var manuallyRestarted = false
+        let browser = SamsungPairingBrowser(timeout: .milliseconds(30), retryDelay: .milliseconds(5)) { _ in
+            let probe = PairingBrowserProbe()
+            instances.append(probe)
+            if instances.count == 3 { probe.onCancel = { finished.fulfill() } }
+            if instances.count > 3 && !manuallyRestarted { extra.fulfill() }
+            return probe
+        }
+        browser.start()
+        instances.first?.stateUpdateHandler?(.ready)
+        instances.first?.browseResultsChangedHandler?([], [])
+        await fulfillment(of: [finished], timeout: 2)
+        await fulfillment(of: [extra], timeout: 0.1)
+        XCTAssertEqual(instances.count, 3)
+        XCTAssertTrue(instances.allSatisfy { $0.cancels == 1 && $0.starts == 1 })
+        XCTAssertFalse(browser.isScanning)
+        XCTAssertTrue(browser.offersManual)
+        manuallyRestarted = true
+        browser.restart()
+        XCTAssertEqual(instances.count, 4)
+        XCTAssertFalse(browser.offersManual)
+        XCTAssertTrue(browser.isScanning)
+        browser.stop()
+    }
 
+    func testFailedScanRetriesAndRetiredEventsCannotStopReplacement() async {
+        let retried = expectation(description: "failed browser replaced")
+        var instances: [PairingBrowserProbe] = []
+        let browser = SamsungPairingBrowser(retryDelay: .milliseconds(10)) { _ in
+            let probe = PairingBrowserProbe()
+            instances.append(probe)
+            if instances.count == 2 { retried.fulfill() }
+            return probe
+        }
+        browser.start()
+        let old = instances[0]
+        old.stateUpdateHandler?(.failed(.posix(.ENETDOWN)))
+        await fulfillment(of: [retried], timeout: 1)
+        XCTAssertTrue(browser.offersManual)
+        XCTAssertEqual(old.cancels, 1)
+        let staleUpdate = expectation(description: "late results cannot replace the retry")
+        staleUpdate.isInverted = true
+        let observation = browser.$stateText.dropFirst().sink { _ in staleUpdate.fulfill() }
+        old.browseResultsChangedHandler?([], [])
+        old.stateUpdateHandler?(.cancelled)
+        await fulfillment(of: [staleUpdate], timeout: 0.1)
+        observation.cancel()
+        XCTAssertTrue(browser.isScanning)
+        browser.stop()
+        XCTAssertFalse(browser.offersManual)
+        XCTAssertFalse(browser.isScanning)
+        XCTAssertEqual(instances.count, 2)
+    }
+
+    func testStopDuringRetryDelayCancelsQueuedScan() async {
+        let exposed = expectation(description: "fallback while waiting")
+        let restarted = expectation(description: "no scan after leaving")
+        restarted.isInverted = true
+        let probe = PairingBrowserProbe()
+        let browser = SamsungPairingBrowser(retryDelay: .milliseconds(75)) { _ in
+            if probe.starts > 0 { restarted.fulfill() }
+            return probe
+        }
+        let subscription = browser.$offersManual.filter { $0 }.prefix(1).sink { _ in exposed.fulfill() }
+        browser.start()
+        probe.stateUpdateHandler?(.failed(.posix(.ENETDOWN)))
+        await fulfillment(of: [exposed], timeout: 1)
+        subscription.cancel()
+        browser.stop()
+        await fulfillment(of: [restarted], timeout: 0.2)
+        XCTAssertEqual(probe.cancels, 1)
+        XCTAssertFalse(browser.offersManual)
+    }
+
+    func testDeinitCancelsActiveBrowser() {
+        let probe = PairingBrowserProbe()
+        var browser: SamsungPairingBrowser? = SamsungPairingBrowser { _ in probe }
+        browser?.start()
+        browser = nil
+        XCTAssertEqual(probe.cancels, 1)
+    }
+
+    func testDiscoveryDeduplicatesInterfaceBroadcastsAndRejectsExpiredOrConflictingKeys() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        func candidate(_ name: String, id: String = "session", key: UInt8 = 1, lifetime: TimeInterval = 30) -> SamsungPairingService {
+            SamsungPairingService(endpoint: .service(name: name, type: "_airsim-pair._tcp", domain: "local.", interface: nil),
+                sessionID: id, serverPublicKey: Data(repeating: key, count: 32), expiresAt: now.addingTimeInterval(lifetime),
+                supportsE2ESMS: true, supportsPairingClientID: true)
+        }
+        let nsd = candidate("AirSIM-Original")
+        var hotspot = candidate("AirSIM-Hotspot-1234")
+        hotspot.supportsE2ESMS = false
+        hotspot.supportsPairingClientID = false
+        for items in [[nsd, hotspot], [hotspot, nsd]] {
+            let services = SamsungPairingBrowser.activeServices(items + [
+                candidate("Old", id: "old", lifetime: 0), candidate("Other", id: "other", lifetime: 60)
+            ], now: now)
+            XCTAssertEqual(services.map(\.id), ["session", "other"])
+            let service = try XCTUnwrap(services.first)
+            XCTAssertEqual(service.endpoint, hotspot.endpoint)
+            XCTAssertTrue(service.supportsE2ESMS)
+            XCTAssertTrue(service.supportsPairingClientID)
+        }
+        XCTAssertTrue(SamsungPairingBrowser.activeServices([nsd, candidate("Conflict", key: 2)], now: now).isEmpty)
+    }
+
+    func testMalformedDiscoveryTXTDoesNotCreateAUsableService() {
+        let endpoint = NWEndpoint.hostPort(host: "192.168.49.1", port: 39000)
+        let base = ["v": "1", "session": "session", "key": Data(repeating: 1, count: 32).base64EncodedString(),
+                    "expires": "2000000000000"]
+        for extra in [["session": ""], ["session": String(repeating: "x", count: 129)], ["expires": "inf"],
+                      ["expires": "nan"], ["expires": ""], ["key": "AQ=="]] {
+            let txt = NWTXTRecord(base.merging(extra) { $1 })
+            XCTAssertNil(SamsungPairingBrowser.service(endpoint: endpoint, record: txt))
+        }
+    }
 }
 
 private final class PairingBrowserProbe: SamsungPairingBrowsing {
@@ -1953,8 +2085,9 @@ private final class PairingBrowserProbe: SamsungPairingBrowsing {
     var browseResultsChangedHandler: (@Sendable (Set<NWBrowser.Result>, Set<NWBrowser.Result.Change>) -> Void)?
     var starts = 0
     var cancels = 0
+    var onCancel: (() -> Void)?
     func start(queue: DispatchQueue) { starts += 1 }
-    func cancel() { cancels += 1 }
+    func cancel() { cancels += 1; onCancel?() }
 }
 
 @MainActor
@@ -2497,6 +2630,59 @@ final class WatchAgentRoutingTests: XCTestCase {
         var legacy=payload;legacy.removeValue(forKey:"agent_id");legacy.removeValue(forKey:"generation")
         XCTAssertNil(try WatchVoIPCall(userInfo:legacy).agentID)
         XCTAssertEqual(try WatchVoIPCall(userInfo:legacy).generation,1)
+    }
+}
+
+final class VoWLANReprobeDisplayTests: XCTestCase {
+    @MainActor
+    func testRepeatedLossAfterRediscoveryCanAlwaysRearm() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        var checks = 0
+        for cycle in 1...3 {
+            timer.schedule { XCTFail("A rediscovered endpoint must not be probed by the old timer") }
+            let cancelled = try XCTUnwrap(timer.pending)
+            timer.cancel()
+            XCTAssertNil(timer.pending)
+            timer.schedule(after: .zero) { checks += 1 }
+            let replacement = try XCTUnwrap(timer.pending)
+            timer.schedule(after: .zero) { XCTFail("Duplicate empty snapshot") }
+            XCTAssertEqual(timer.pending, replacement)
+            await cancelled.value
+            await replacement.value
+            XCTAssertEqual(checks, cycle)
+            XCTAssertNil(timer.pending)
+        }
+    }
+
+    @MainActor
+    func testFinishedProbeDoesNotClearNewDisappearance() async throws {
+        let timer = VoWLANDisappearanceCheck()
+        timer.schedule(after: .zero) {
+            XCTAssertNil(timer.pending)
+            timer.schedule { XCTFail("Pending check should be cancelled by browser stop") }
+        }
+        let first = try XCTUnwrap(timer.pending)
+        await first.value
+        let second = try XCTUnwrap(timer.pending)
+        timer.cancel()
+        await second.value
+        XCTAssertTrue(second.isCancelled)
+        XCTAssertNil(timer.pending)
+    }
+
+    func testRediscoveryPreservesVerifiedStateAfterFreshnessWindow() throws {
+        let endpoint = try VoWLANEndpoint(host: "192.168.78.1", controlPort: 8581, pcmPort: 8582)
+        let other = try VoWLANEndpoint(host: "192.168.78.2", controlPort: 8581, pcmPort: 8582)
+        let stale = VoWLANAvailability.verified(endpoint, at: Date().addingTimeInterval(-11))
+        XCTAssertFalse(stale.isReady())
+        XCTAssertTrue(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: other, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(stale, for: endpoint, identityResolved: false))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .discovered(endpoint, at: Date()), for: endpoint, identityResolved: true))
+        XCTAssertFalse(VoWLANReprobeDisplayPolicy.preservesVerified(
+            .unavailable("failed probe"), for: endpoint, identityResolved: true))
+        XCTAssertFalse(stale.isReady(), "Refreshing the display must not extend proof freshness")
     }
 }
 
@@ -4060,6 +4246,40 @@ final class AirSIMTests: XCTestCase {
         XCTAssertEqual(Set(PairedAndroidDeviceStore.records(defaults: reopened).map(\.id)), ["vivo", "samsung"])
     }
 
+    func testPairedDeviceCustomNameIsDisplayOnlyAndSurvivesPairingRefresh() {
+        let suite = "AirSIMTests.paired-device-alias.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = "same-model-phone"
+        PairedAndroidDeviceStore.remember(
+            .init(id: id, deviceName: "HUAWEI BKL-AL20", agentKind: "standalone"), defaults: defaults)
+        PairedAndroidDeviceStore.setCustomName("工作手机", for: id, defaults: defaults)
+        XCTAssertEqual(PairedAndroidDeviceStore.records(defaults: defaults).first?.displayName, "工作手机")
+        XCTAssertEqual(PairedAndroidDeviceStore.records(defaults: defaults).first?.deviceName, "HUAWEI BKL-AL20")
+
+        // A later pairing/health refresh may report a new hardware name, but
+        // must retain the alias and the stable identity.
+        PairedAndroidDeviceStore.remember(
+            .init(id: id, deviceName: "HUAWEI BKL-AL20 (updated)", agentKind: "standalone"), defaults: defaults)
+        let refreshed = try! XCTUnwrap(PairedAndroidDeviceStore.records(defaults: defaults).first)
+        XCTAssertEqual(refreshed.id, id)
+        XCTAssertEqual(refreshed.deviceName, "HUAWEI BKL-AL20 (updated)")
+        XCTAssertEqual(refreshed.displayName, "工作手机")
+
+        PairedAndroidDeviceStore.setCustomName("", for: id, defaults: defaults)
+        XCTAssertEqual(PairedAndroidDeviceStore.displayName(for: id, defaults: defaults), "HUAWEI BKL-AL20 (updated)")
+
+        PairedAndroidDeviceStore.setCustomName("办公室 Redmi", for: id, defaults: defaults)
+        let live = AndroidAgentPresentation(id: id, deviceName: "Redmi Note 8 Pro",
+            phoneNumber: "+8613800000000", agentKind: "standalone", cloudOnline: true,
+            vowlanOnline: false, bluetoothOnline: false, isCurrent: true)
+        let presented = AndroidAgentPresentation.retainingSavedDevices([live],
+            records: PairedAndroidDeviceStore.records(defaults: defaults))
+        XCTAssertEqual(presented.first?.deviceName, "办公室 Redmi")
+        XCTAssertEqual(presented.first?.phoneNumber, "+8613800000000")
+        XCTAssertTrue(presented.first?.isCurrent == true)
+    }
+
     func testFreshVoWLANIdentityClearsOldNumberWhenNewSIMDoesNotReportNumber() throws {
         let endpoint = try VoWLANEndpoint(host: "192.168.31.203", controlPort: 7592, pcmPort: 7593)
         let previous = VoWLANDiscoveredAgent(id: "samsung", endpoint: endpoint, deviceName: "Flip7",
@@ -5264,6 +5484,18 @@ final class AirSIMTests: XCTestCase {
                 agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
                 bluetoothOnline: true, isCurrent: true
             ),
+            // With visible numbers, four devices fit on a page. Keep the cloud
+            // device on the next page to verify the boundary and row identity.
+            AndroidAgentPresentation(
+                id: "vivo", deviceName: "Vivo", phoneNumber: nil,
+                agentKind: "standalone", cloudOnline: false, vowlanOnline: true,
+                bluetoothOnline: false, isCurrent: false
+            ),
+            AndroidAgentPresentation(
+                id: "pixel", deviceName: "Pixel", phoneNumber: nil,
+                agentKind: "standalone", cloudOnline: false, vowlanOnline: false,
+                bluetoothOnline: true, isCurrent: false
+            ),
             AndroidAgentPresentation(
                 id: "xiaomi", deviceName: "小米 15 Pro", phoneNumber: nil,
                 agentKind: "standalone", cloudOnline: true, vowlanOnline: false,
@@ -5274,19 +5506,25 @@ final class AirSIMTests: XCTestCase {
             call: nil, callerName: nil, moduleOnline: true, radio: nil,
             agent: LiveActivityAgentSnapshot(
                 agent: nil, pairedAgentCount: agents.count,
-                agents: agents, currentID: "oneplus"
+                agents: agents, currentID: "oneplus", showNumbers: true
             ),
             idleStartedAt: Date(timeIntervalSince1970: 1)
         )
 
-        XCTAssertEqual(state.agents?.count, 2)
+        XCTAssertEqual(state.pairedAgentCount, 5)
+        XCTAssertEqual(state.agentPageSize, 4)
+        XCTAssertEqual(state.agentPage, 0)
+        XCTAssertEqual(state.agents?.map(\.id), ["samsung", "oneplus", "vivo", "pixel"])
         XCTAssertEqual(state.agents?.filter(\.isCurrent).map(\.id), ["oneplus"])
         XCTAssertEqual(state.agentDeviceName, "一加 12")
         XCTAssertEqual(state.agents?.first(where: { $0.id == "samsung" })?.transport, .vowlan)
         XCTAssertEqual(state.agents?.first(where: { $0.id == "oneplus" })?.transport, .bluetooth)
         let next = LiveActivityAgentSnapshot(agent: nil, pairedAgentCount: agents.count,
-            agents: agents, currentID: "oneplus", page: 1)
-        XCTAssertEqual(next.agents.first?.id, "xiaomi")
+            agents: agents, currentID: "oneplus", page: 1, showNumbers: true)
+        XCTAssertEqual(next.page, 1)
+        XCTAssertEqual(next.agents.map(\.id), ["xiaomi"])
+        XCTAssertEqual(next.agents.filter(\.isCurrent).map(\.id), [])
+        XCTAssertEqual(next.deviceName, "一加 12")
         XCTAssertEqual(next.agents.first?.transport, .cloud)
     }
 
@@ -7534,6 +7772,261 @@ final class VoWLANLANFirstIntegrationTests: XCTestCase {
     #endif
 }
 
+final class CloudMediaBindingTests: XCTestCase {
+    private func answer() -> CloudCallControlEnvelope {
+        CloudCallControlEnvelope(action: "answer", callID: "test", callUUID: UUID().uuidString,
+                                 generation: 1, commandID: UUID().uuidString, traceID: "test",
+                                 audioBufferVersion: 1, audioBufferMode: "stable", audioBufferMilliseconds: 240)
+    }
+
+    @MainActor
+    func testActiveBeforePingStillBindsNewSocketExactlyOnce() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .socketReady), command)
+        XCTAssertEqual(binding.takeAnswer(for: .retry), command)
+        binding.acknowledged = true
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testAgentReconnectReplaysOriginalCommandWithoutReopeningAbandonedCall() async {
+        let command = answer()
+        let binding = CloudCallMediaBinding(answer: command)
+        binding.beginSocket()
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        binding.acknowledged = true
+        XCTAssertEqual(binding.takeAnswer(for: .agentReady), command)
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+        binding.abandoned = true
+        binding.beginSocket()
+        XCTAssertNil(binding.takeAnswer(for: .agentReady))
+        XCTAssertNil(binding.takeAnswer(for: .socketReady))
+        XCTAssertNil(binding.takeAnswer(for: .retry))
+    }
+
+    @MainActor
+    func testMutedDuringCallKitRouteSelectionIsHonoredOnFirstSocket() async {
+        let binding = CloudCallMediaBinding(answer: answer(), initiallyMuted: true)
+        binding.beginSocket()
+        XCTAssertTrue(binding.isMuted)
+        binding.isMuted = false
+        binding.beginSocket()
+        XCTAssertFalse(binding.isMuted)
+    }
+
+    @MainActor
+    func testLocalRecordingSurvivesCloudSocketChangeButDoesNotFollowAnotherCall() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CallRecordingStore(directory: directory)
+        let call = CloudCallMediaBinding(answer: answer())
+        let other = CloudCallMediaBinding(answer: answer())
+        let saved = expectation(description: "Final WAV published")
+        let id = try store.start(tap: call.recordingTap, number: nil) { result in
+            if case .failure(let error) = result { XCTFail("Recording failed: \(error)") }
+            saved.fulfill()
+        }
+        let frame = Data(repeating: 0x10, count: 320)
+        let start = ProcessInfo.processInfo.systemUptime
+        call.recordingTap.append(frame, side: .downlink, at: start)
+        call.beginSocket()
+        other.recordingTap.append(frame, side: .downlink, at: start + 1)
+        call.recordingTap.append(frame, side: .uplink, at: start + 0.04)
+        call.recordingTap.finish()
+        await fulfillment(of: [saved], timeout: 5)
+
+        let item = try XCTUnwrap(store.recordings.first)
+        XCTAssertEqual(item.id, id)
+        let player = try AVAudioPlayer(contentsOf: item.url)
+        XCTAssertEqual(player.duration, 0.04, accuracy: 0.01)
+        XCTAssertEqual(player.duration, item.duration, accuracy: 0.001)
+        XCTAssertEqual(CallRecordingStore(directory: directory).recordings.map(\.id), [id])
+        let failures = await store.delete(ids: [item.id])
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.url.path))
+    }
+
+    @MainActor
+    func testMutedCallStaysSilentAcrossReconnectButNextCallSendsAudio() async {
+        let first = CloudCallMediaBinding(answer: answer())
+        first.isMuted = true
+        first.beginSocket()
+        let samples = Array(repeating: Float(0.25), count: 960)
+        var encoder = CloudPCMResampler()
+        let silent = encoder.encode(samples: samples, sampleRate: 48_000, muted: first.isMuted)
+        XCTAssertEqual(silent, Data(repeating: 0, count: 320))
+        let next = CloudCallMediaBinding(answer: answer())
+        encoder = CloudPCMResampler()
+        let frame = encoder.encode(samples: samples, sampleRate: 48_000, muted: next.isMuted)
+        XCTAssertEqual(frame.count, 320)
+        XCTAssertTrue(frame.contains { $0 != 0 })
+        XCTAssertTrue(first.isMuted)
+    }
+
+    func testSilentFramesAreDifferentFromMissingFrames() {
+        var window = CloudUplinkWindow()
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        window.record(peak: 32768)
+        window.record(peak: 8)
+        XCTAssertEqual(window.nonzeroFrames, 2)
+        XCTAssertEqual(window.peak, 32768)
+    }
+}
+
+final class CloudDuplexRecoveryTests: XCTestCase {
+    func testOutgoingRingbackCannotSatisfyActiveAudio() {
+        typealias Startup = CloudCallAudioStartupPolicy
+        XCTAssertEqual(Startup.target(outgoing: true, state: .connecting, earlyReady: false), .stopped)
+        let early = Startup.target(outgoing: true, state: .connecting, earlyReady: true)
+        XCTAssertEqual(early, .receiveOnly)
+        XCTAssertEqual(CloudAudioGraphMode.running(engine: true, receiveOnly: true, capture: false, sender: false), early)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: true), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .active, earlyReady: false), .duplex)
+        XCTAssertEqual(Startup.target(outgoing: true, state: .ended, earlyReady: true), .stopped)
+        XCTAssertEqual(Startup.target(outgoing: false, state: .connecting, earlyReady: false), .duplex)
+        XCTAssertFalse(Startup.shouldStart(answered: true, mediaPrepared: true, lifecycleState: .active,
+            isOutgoing: true, managedByCallKit: true, callKitAudioSessionActive: false))
+    }
+
+    func testDuplexRequiresEngineCaptureAndSender() {
+        for engine in [false, true] {
+            for capture in [false, true] {
+                for sender in [false, true] {
+                    let actual = CloudAudioGraphMode.running(engine: engine, receiveOnly: false,
+                                                          capture: capture, sender: sender)
+                    XCTAssertEqual(actual, engine && capture && sender ? .duplex : .stopped)
+                }
+            }
+        }
+    }
+
+    func testLongRingbackDoesNotConsumeDuplexGraceOrResetRebuildBudget() {
+        let dial = Date(timeIntervalSince1970: 0)
+        let active = dial.addingTimeInterval(12.55)
+        var health = CloudMediaHealthTracker(startedAt: dial, maximumRebuilds: 1)
+        health.recordDownlink(bytes: 320, peak: 800, at: dial.addingTimeInterval(12), jitterBufferFrames: 1)
+        health.beginDuplexWindow(at: active)
+        XCTAssertNil(health.snapshot.lastDownlinkAt)
+        XCTAssertEqual(health.snapshot.downlinkFrames, 1)
+        health.recordDownlink(bytes: 320, peak: 500, at: active.addingTimeInterval(1), jitterBufferFrames: 3)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(1.9)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(2.1)), .rebuild(.uplinkStalled))
+        XCTAssertTrue(health.beginRebuild(for: .uplinkStalled, at: active.addingTimeInterval(2.1)))
+        health.beginDuplexWindow(at: active.addingTimeInterval(9))
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(9.2)), .none)
+        XCTAssertEqual(health.evaluate(at: active.addingTimeInterval(12)), .failed(.downlinkStalled))
+        XCTAssertEqual(health.snapshot.rebuildCount, 1)
+    }
+
+    func testMutedPacketsCountAsProgressButCaptureAloneDoesNotProveSend() {
+        var window = CloudUplinkWindow()
+        window.captured()
+        XCTAssertEqual(window.capturedFrames, 1)
+        XCTAssertEqual(window.frames, 0)
+        window.record(peak: 0)
+        XCTAssertEqual(window.frames, 1)
+        XCTAssertEqual(window.nonzeroFrames, 0)
+        let start = Date(timeIntervalSince1970: 0)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        for index in 1...30 {
+            let now = start.addingTimeInterval(Double(index))
+            health.recordUplink(bytes: 320, peak: 0, at: now)
+            health.recordDownlink(bytes: 320, peak: 0, at: now, jitterBufferFrames: 3)
+            XCTAssertEqual(health.evaluate(at: now), .none)
+        }
+    }
+
+    func testStallRequiresCurrentActiveAttemptAndNoAction() throws {
+        let uuid = UUID().uuidString
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: uuid,
+                                             generation: 8, commandID: "same", traceID: "test")
+        func accepts(_ id: String = "a", _ callUUID: String? = nil, generation: Int? = 8,
+                     state: CallLifecycleState = .active, action: String? = nil,
+                     status: String = "uplink_stalled") throws -> Bool {
+            var payload: [String: Any] = ["status": status, "call_id": id, "call_uuid": callUUID ?? uuid.lowercased()]
+            if let generation { payload["generation"] = generation }
+            if let action { payload["action"] = action }
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            let control = try XCTUnwrap(CloudPCMControlMessage.decode(text))
+            return control.reportsUplinkStall(for: answer, state: state)
+        }
+        XCTAssertTrue(try accepts())
+        XCTAssertFalse(try accepts("other"))
+        XCTAssertFalse(try accepts("a", UUID().uuidString))
+        XCTAssertFalse(try accepts(generation: nil))
+        XCTAssertFalse(try accepts(generation: 7))
+        XCTAssertFalse(try accepts(state: .connecting))
+        XCTAssertFalse(try accepts(state: .ended))
+        XCTAssertFalse(try accepts(action: "answer"))
+        XCTAssertFalse(try accepts(status: "active"))
+    }
+
+    @MainActor
+    func testRemoteLossReusesAnswerWithoutRedialAndCannotLoopAcrossSockets() async {
+        let answer = CloudCallControlEnvelope(action: "answer", callID: "a", callUUID: UUID().uuidString,
+                                             generation: 1, commandID: "same", traceID: "test")
+        let binding = CloudCallMediaBinding(answer: answer, initiallyMuted: true)
+        func next(_ now: TimeInterval) -> CloudUplinkRecovery.Action {
+            binding.uplinkRecovery.next(at: now, remote: true, sentRecently: true, graph: .duplex)
+        }
+        binding.uplinkRecovery.startedDuplex(at: 10)
+        XCTAssertEqual(next(10.5), .ignore)
+        XCTAssertEqual(next(15), .rebind)
+        XCTAssertEqual(binding.takeAnswer(for: .uplinkRebind), answer)
+        XCTAssertEqual(next(16), .ignore)
+        XCTAssertEqual(next(20), .reconnect)
+        binding.beginSocket()
+        binding.uplinkRecovery.startedDuplex(at: 21)
+        XCTAssertTrue(binding.isMuted)
+        XCTAssertEqual(next(25), .reconnect)
+        XCTAssertTrue(binding.uplinkRecovery.exhausted)
+        XCTAssertEqual(next(55), .ignore)
+        binding.abandoned = true
+        XCTAssertNil(binding.takeAnswer(for: .uplinkRebind))
+        XCTAssertFalse(CloudCallMediaBinding(answer: answer).uplinkRecovery.exhausted)
+    }
+
+    func testNoLocalFramesRestartsCaptureBeforeReplacingSocket() {
+        var recovery = CloudUplinkRecovery()
+        XCTAssertEqual(recovery.next(at: 2, remote: false, sentRecently: false, graph: .duplex), .restartAudio)
+        XCTAssertEqual(recovery.next(at: 4, remote: false, sentRecently: false, graph: .duplex), .ignore)
+        XCTAssertEqual(recovery.next(at: 6.1, remote: false, sentRecently: false, graph: .duplex), .reconnect)
+        XCTAssertEqual(recovery.next(at: 24, remote: true, sentRecently: false, graph: .receiveOnly), .restartAudio)
+    }
+
+    func testAlternatingTimerJitterDoesNotSkipEverySecondPacketOrBurst() {
+        var queue = CloudPCMUplinkSendQueue()
+        for i in 0..<100 {
+            let tick = Double(i) * 0.020 + (i.isMultiple(of: 2) ? 0 : 0.002)
+            queue.enqueue(Data(repeating: UInt8(i), count: 320), at: tick)
+            XCTAssertEqual(queue.next(at: tick)?.first, UInt8(i))
+            queue.complete()
+        }
+        XCTAssertEqual(queue.droppedPackets, 0)
+        queue.enqueue(Data(repeating: 1, count: 320), at: 2)
+        queue.enqueue(Data(repeating: 2, count: 320), at: 2)
+        XCTAssertEqual(queue.next(at: 2.07)?.first, 1)
+        XCTAssertNil(queue.next(at: 2.12))
+        queue.complete()
+        XCTAssertEqual(queue.next(at: 2.12)?.first, 2)
+        queue.complete()
+        queue.enqueue(Data(repeating: 3, count: 320), at: 2.12)
+        XCTAssertNil(queue.next(at: 2.121))
+        XCTAssertNil(queue.next(at: 2.5))
+    }
+}
+
 final class ColdCloudAudioHandoffTests: XCTestCase {
     func testColdAnswerStartsForEitherActivationOrderButNotBeforeBothReady() {
         func canStart(prepared: Bool, activated: Bool, state: CallLifecycleState = .connecting) -> Bool {
@@ -8015,5 +8508,159 @@ final class DistributionResourcesTests: XCTestCase {
         XCTAssertTrue(names.contains("NSPrivacyAccessedAPICategorySystemBootTime"))
         let license = try XCTUnwrap(Bundle.main.url(forResource: "AirSIM-Licenses", withExtension: "txt"))
         XCTAssertFalse(try String(contentsOf: license, encoding: .utf8).isEmpty)
+    }
+}
+
+/// Emulate the Android side with an ephemeral key distinct from the manual pairing key.
+private actor NearbyPairingPeerProbe {
+    private let session = "abcd0000-0001-4000-8000-000000000002"
+    private let key = Curve25519.KeyAgreement.PrivateKey()
+    private let decision: String
+    private let signedReceipt: Bool
+    private let advertise: Bool
+    private var commitment: String?
+    private var client: String?
+    private var approved = false
+    private(set) var digits: String?
+    private(set) var paths: [String] = []
+
+    init(decision: String = "approved", signedReceipt: Bool = true, advertise: Bool = true) {
+        self.decision = decision
+        self.signedReceipt = signedReceipt
+        self.advertise = advertise
+    }
+
+    nonisolated var transport: SamsungPairingClient.Transport {
+        { endpoint, body, method, path, _ in
+            try await self.exchange(endpoint, body, method, path)
+        }
+    }
+
+    private func exchange(_ endpoint: NWEndpoint, _ body: Data, _ method: String, _ path: String) throws -> Data {
+        paths.append(path)
+        XCTAssertEqual(endpoint, .hostPort(host: "192.168.1.4", port: 7600))
+        if path == "/pair/v1/info" {
+            XCTAssertEqual(method, "GET")
+            XCTAssertTrue(body.isEmpty)
+            let manual = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            return try JSONSerialization.data(withJSONObject: [
+                "product": "airsim-pair", "version": 1, "session_id": session,
+                "server_public_key": E2ESMS.base64URL(manual),
+                "expires_at": Date().addingTimeInterval(120).timeIntervalSince1970 * 1000,
+                "capabilities": ["near": advertise ? 1 : 0, "pairing_client_id": 1]
+            ])
+        }
+        XCTAssertEqual(method, "POST")
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(request["version"] as? Int, 1)
+        XCTAssertEqual(request["session_id"] as? String, session)
+        let server = key.publicKey.rawRepresentation
+        if path == "/pair/v1/nearby/begin" {
+            XCTAssertEqual(Set(request.keys), ["version", "session_id", "commitment"])
+            commitment = try XCTUnwrap(request["commitment"] as? String)
+            return try JSONSerialization.data(withJSONObject: ["server_public_key": E2ESMS.base64URL(server)])
+        }
+        let encoded = try XCTUnwrap(request["client_public_key"] as? String)
+        let raw = try XCTUnwrap(E2ESMS.data(base64URL: encoded))
+        XCTAssertEqual(commitment, E2ESMS.base64URL(Data(SHA256.hash(data: raw))))
+        let publicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)
+        let shared = try key.sharedSecretFromKeyAgreement(with: publicKey)
+        if path == "/pair/v1/nearby/check" {
+            XCTAssertEqual(Set(request.keys), ["version", "session_id", "client_public_key"])
+            let input = Data("AirSIMNearby/v1:\(session)".utf8) + server + raw
+            let mac = HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: shared))
+            let value = Data(mac).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            digits = String(format: "%06u", value % 1_000_000)
+            let status = client == nil ? "waiting" : decision
+            approved = status == "approved"
+            client = encoded
+            return try JSONSerialization.data(withJSONObject: ["status": status])
+        }
+        XCTAssertEqual(path, "/pair/v1/claim")
+        XCTAssertTrue(approved)
+        XCTAssertEqual(client, encoded)
+        XCTAssertEqual(request["nearby"] as? Bool, true)
+        XCTAssertEqual(request["want_direct_route"] as? Bool, true)
+        XCTAssertNil(request["vowlan_secret"])
+        let code = try XCTUnwrap(digits)
+        let aes = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(session.utf8),
+            sharedInfo: Data("AirSIMPair/v1:\(code)".utf8), outputByteCount: 32)
+        let sealed = try XCTUnwrap(request["sealed_registration"] as? String)
+        let box = try AES.GCM.SealedBox(combined: XCTUnwrap(E2ESMS.data(base64URL: sealed)))
+        let plaintext = try AES.GCM.open(box, using: aes, authenticating: Data(session.utf8))
+        let registration = try XCTUnwrap(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
+        XCTAssertNotNil(registration["pairing_client_id"])
+        XCTAssertEqual(registration["local_mode"] as? Bool, true)
+        let secret = Data(0..<32)
+        XCTAssertEqual(registration["vowlan_secret"] as? String, E2ESMS.base64URL(secret))
+        func sign(_ text: String) -> String {
+            E2ESMS.base64URL(Data(HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: secret))))
+        }
+        let identity = "\(session)\n\(encoded)\nnear-agent"
+        var result: [String: Any] = ["configured": true, "agent_id": "near-agent",
+            "control_port": 39001, "pcm_port": 39002,
+            "route_proof": sign("AIRSIM-DIRECT1\n\(identity)\n39001\n39002")]
+        if signedReceipt {
+            let digest = SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
+            result["registration_proof"] = sign("AIRSIM-PAIR-ACK1\n\(identity)\n\(digest)")
+        }
+        return try JSONSerialization.data(withJSONObject: result)
+    }
+}
+
+final class NearbyPairingProtocolTests: XCTestCase {
+    private func device(tag: String = "ABCD") -> NearbyPairingDevice {
+        NearbyPairingDevice(id: UUID(), tag: tag, hosts: ["192.168.1.4"], port: 7600, rssi: -43)
+    }
+    private let registration = AgentPushRegistration.local(vowlanSecret: E2ESMS.base64URL(Data(0..<32)))
+
+    func testMismatchedSessionOrMissingCapabilityStopsBeforeRequestingApproval() async {
+        for (tag, available) in [("FFFF", true), ("ABCD", false)] {
+            let peer = NearbyPairingPeerProbe(advertise: available)
+            do {
+                _ = try await SamsungPairingClient.prepareNearby(device: device(tag: tag), transport: peer.transport)
+                XCTFail("The nearby hint must match a currently enabled Android session")
+            } catch {
+                let paths = await peer.paths
+                XCTAssertEqual(paths, ["/pair/v1/info"])
+            }
+        }
+    }
+
+    func testMatchingDigitsAndApprovedClaimProduceVerifiedDirectRoute() async throws {
+        let peer = NearbyPairingPeerProbe()
+        let challenge = try await SamsungPairingClient.prepareNearby(device: device(), transport: peer.transport)
+        let beforeConfirmation = await peer.paths
+        XCTAssertEqual(beforeConfirmation, ["/pair/v1/info", "/pair/v1/nearby/begin", "/pair/v1/nearby/check"])
+        let digits = await peer.digits
+        XCTAssertEqual(challenge.digits, digits)
+        let result = try await SamsungPairingClient.pairNearby(challenge, registration: registration, transport: peer.transport)
+        XCTAssertTrue(result.registrationConfirmed)
+        XCTAssertEqual(result.route, .init(agentID: "near-agent", host: "192.168.1.4", controlPort: 39001, pcmPort: 39002))
+    }
+
+    func testAndroidRejectionNeverSendsRegistration() async throws {
+        let peer = NearbyPairingPeerProbe(decision: "rejected")
+        let challenge = try await SamsungPairingClient.prepareNearby(device: device(), transport: peer.transport)
+        do {
+            _ = try await SamsungPairingClient.pairNearby(challenge, registration: registration, transport: peer.transport)
+            XCTFail("Rejected request was accepted")
+        } catch {
+            let paths = await peer.paths
+            XCTAssertEqual(paths.filter { $0 == "/pair/v1/nearby/check" }.count, 2)
+            XCTAssertFalse(paths.contains("/pair/v1/claim"))
+        }
+    }
+
+    func testSignedPortsCannotReplaceNearbyRegistrationReceipt() async throws {
+        let peer = NearbyPairingPeerProbe(signedReceipt: false)
+        let challenge = try await SamsungPairingClient.prepareNearby(device: device(), transport: peer.transport)
+        do {
+            _ = try await SamsungPairingClient.pairNearby(challenge, registration: registration, transport: peer.transport)
+            XCTFail("Missing registration proof was accepted")
+        } catch {
+            let paths = await peer.paths
+            XCTAssertEqual(paths.last, "/pair/v1/claim")
+        }
     }
 }

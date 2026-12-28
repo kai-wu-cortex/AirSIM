@@ -97,18 +97,28 @@ enum IncomingCallPresentationRequest {
     }
 }
 
-/// 通知点开后 SwiftUI 首屏可能尚未订阅事件；只保存发件人，不持久化短信正文。
+/// A cold launch can precede the SwiftUI subscription. Only keep a delivery
+/// reference here. Legacy fallback IDs may contain the entire message body.
 enum IncomingSMSPresentationRequest {
     static let key = "airsim.pending-sms-sender"
+    private static let idKey = "airsim.pending-sms-delivery"
 
-    static func markPending(sender: String, defaults: UserDefaults = .standard) {
+    static func markPending(sender: String, message: SMSMessage? = nil, defaults: UserDefaults = .standard) {
         defaults.set(sender, forKey: key)
+        defaults.set(message?.deliveryID?.isEmpty == false ? message?.id : nil, forKey: idKey)
+    }
+
+    static func consumeTarget(defaults: UserDefaults = .standard) -> (sender: String, messageID: String?)? {
+        defer {
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: idKey)
+        }
+        guard let sender = defaults.string(forKey: key) else { return nil }
+        return (sender, defaults.string(forKey: idKey))
     }
 
     static func consume(defaults: UserDefaults = .standard) -> String? {
-        let sender = defaults.string(forKey: key)
-        defaults.removeObject(forKey: key)
-        return sender
+        consumeTarget(defaults: defaults)?.sender
     }
 }
 
@@ -121,6 +131,7 @@ struct IncomingSMSNotificationTarget {
 
     static func localUserInfo(for message: SMSMessage) -> [AnyHashable: Any] {
         ["event": "incoming_sms", localMessageIDKey: message.id,
+         "received_at_ms": message.receiptDate.timeIntervalSince1970 * 1_000,
          "agent_id": message.sourceAgentID ?? "", "delivery_id": message.deliveryID ?? ""]
     }
 
@@ -331,6 +342,9 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             case .ignore: completionHandler([]); return
             }
         }
+        // Check after the delivery claim so a delayed APNs receipt still
+        // prevents a second local banner. A locked extension may not decrypt.
+        guard SMSAlertFreshness.shouldAlert(userInfo: info) else { completionHandler([.list]); return }
         completionHandler([.banner, .list, .sound])
     }
 
@@ -374,12 +388,12 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             // Invalid/locked encrypted pushes may open the inbox, never a plaintext fallback sender.
             // Resolve after authenticated ingestion. Old notifications can name
             // the carrier even though the stored conversation has a real number.
-            let sender = target.map { historyStore.messageForNotification(id: $0.message.id)?.sender ?? $0.message.sender }
-            if let sender { IncomingSMSPresentationRequest.markPending(sender: sender) }
+            let opened = target.map { historyStore.messageForNotification(id: $0.message.id) ?? $0.message }
+            if let opened { IncomingSMSPresentationRequest.markPending(sender: opened.sender, message: opened) }
             NotificationCenter.default.post(
                 name: .airsimOpenSMSConversation,
                 object: nil,
-                userInfo: sender.map { ["sender": $0] }
+                userInfo: opened.map { ["sender": $0.sender, "messageID": $0.id] }
             )
             completionHandler()
             return
@@ -616,9 +630,13 @@ private final class ColdLaunchCallKitHandler: CallKitActionHandling {
             VirtualCallTTSController.shared.setMuted(muted)
             return
         }
-        IPhoneCloudCallSession.shared.setMuted(muted)
-        if !IPhoneCloudCallSession.shared.isPrepared,
-           let api = await availableSamsungAPI() { try? await api.setAudioMuted(muted) }
+        // The call still owns its mute intent while the media socket reconnects.
+        let cloud = IPhoneCloudCallSession.shared
+        if let call = cloud.call, cloud.answered {
+            if CallKitController.shared.ownsCloudCall(call) { cloud.setMuted(muted) }
+            return
+        }
+        if let api = await availableSamsungAPI() { try? await api.setAudioMuted(muted) }
     }
     func callKitPlayDTMF(_ digits: String) async throws {
         if VirtualCallTTSController.shared.isPrepared { return }
@@ -1194,7 +1212,9 @@ final class IncomingSMSNotifier {
     }
 
     func notify(message: SMSMessage, displayName: String, appIsActive: Bool) {
-        guard !appIsActive, !notifiedMessageIDs.contains(message.id) else { return }
+        guard !appIsActive, !message.isOutgoing, !notifiedMessageIDs.contains(message.id),
+              SMSAlertFreshness.shouldAlert(timestamp: message.timestamp, receivedAtMS: message.receivedAtMS)
+        else { return }
         guard !coordinator.hasPush(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID) else { return }
 
@@ -1219,7 +1239,10 @@ final class IncomingSMSNotifier {
                     }
                     return
                 }
-                guard !Task.isCancelled, UIApplication.shared.applicationState != .active else { return }
+                // iOS may suspend the fallback task for much longer than two seconds.
+                guard !Task.isCancelled, UIApplication.shared.applicationState != .active,
+                      SMSAlertFreshness.shouldAlert(timestamp: message.timestamp, receivedAtMS: message.receivedAtMS)
+                else { return }
                 self.post(message: message, displayName: displayName)
             }
             return
@@ -1229,7 +1252,8 @@ final class IncomingSMSNotifier {
 
     private func post(message: SMSMessage, displayName: String) {
         let carrier = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.deliveryID,
-            sender: message.sender, content: message.content, timestamp: message.timestamp, simSlot: message.simSlot)
+            sender: message.sender, content: message.content, timestamp: message.timestamp,
+            simSlot: message.simSlot, simSubID: message.simSubID, simNumber: message.simNumber)
         guard let claim = coordinator.claimLocal(
             agentID: message.sourceAgentID, deliveryID: message.deliveryID, carrier: carrier) else { return }
         notifiedMessageIDs.append(message.id)

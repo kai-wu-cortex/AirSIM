@@ -1274,21 +1274,6 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         XCTAssertFalse(peer.commands.contains { $0.path == "/api/calls/hangup" }, "never command a peer with failed identity")
     }
 
-    func testSMSDraftLineRejectsAmbiguousOrReassignedAccounts() throws {
-        let slots = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data("""
-        [{"id":"one","label":"SIM 1","slot_index":0},{"id":"one","label":"SIM 2","slot_index":1}]
-        """.utf8))
-        let line = SMSDraftLine(agentID: "A", slot: slots[0])
-        XCTAssertTrue(line.matches(agentID: "A", slots: [slots[0]]))
-        XCTAssertFalse(line.matches(agentID: "A", slots: slots))
-        XCTAssertFalse(line.matches(agentID: "A", slots: [slots[1]]))
-        XCTAssertFalse(line.matches(agentID: "B", slots: [slots[0]]))
-        XCTAssertFalse(line.matches(agentID: "A", slots: []))
-        let legacy = SMSDraftLine(agentID: "A", slot: nil)
-        XCTAssertTrue(legacy.matches(agentID: "A", slots: []))
-        XCTAssertFalse(legacy.matches(agentID: "A", slots: [slots[0]]))
-    }
-
     func testSMSDraftUsesCapturedAccountAndStopsAfterDeviceChangeOrSIMRemoval() async throws {
         let id = "sms-draft-" + UUID().uuidString
         let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
@@ -1311,27 +1296,60 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         let credential = try VoWLANCredential(secret: aSecret)
         try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
         AndroidAgentBindingPreference.set(id)
+        let otherID = id + "-other"
+        let other = try AuthenticatedHealthPeer(agentID: otherID, secret: bSecret)
+        defer {
+            other.stop()
+            SMSSIMPreference.forget(agentID: otherID)
+            VoWLANPairingRecordStore.remove(agentID: otherID)
+        }
+        other.setSIMSlots([first, second])
+        let otherEndpoint = try await other.start()
+        try await directory.verifyPairing(agentID: otherID, endpoint: otherEndpoint, credential: VoWLANCredential(secret: bSecret))
         let model = AppModel(localDirectory: directory, historyStore: LocalHistoryStore(directoryURL: history))
         defer { model.stop() }
-        model.selectSMSSlot("one", for: id, recipient: "")
-        let line = try XCTUnwrap(model.smsDraftLine(for: ""))
+        let draft = SMSComposeDraft()
+        let slot = try XCTUnwrap(model.smsSIMSlots(for: id).first)
+        draft.choose(slot, agentID: id, using: model)
+        let line = try XCTUnwrap(draft.line)
         XCTAssertEqual(line.accountID, "one")
         XCTAssertEqual(model.selectedSMSSlotID(for: id, recipient: "123"), "two")
-        let sent = await model.sendSMS(to: "123", content: "fixture", line: line)
+        draft.recipient = "123"
+        draft.text = "fixture"
+        let sent = await draft.send(using: model)
         XCTAssertTrue(sent)
         XCTAssertEqual(peer.commands.first { $0.path == "/api/sms/send" }?.simAccount, "one")
 
-        AndroidAgentBindingPreference.set("other")
-        let switched = await model.sendSMS(to: "123", content: "fixture", line: line)
+        // A fresh draft still follows the recipient's saved preference.
+        let next = SMSComposeDraft(recipient: "123")
+        next.text = "keep this"
+        next.captureLine(using: model)
+        XCTAssertEqual(next.line, line)
+        AndroidAgentBindingPreference.set(otherID)
+        let switched = await next.send(using: model)
         XCTAssertFalse(switched)
-        XCTAssertEqual(model.errorMessage, SMSDraftLine.changedMessage)
+        // Replies remain addressed to the receiving device, even while another is current.
+        let replied = await model.sendSMS(to: "456", content: "reply", replyLine: line)
+        XCTAssertTrue(replied)
+        XCTAssertFalse(other.commands.contains { $0.path == "/api/sms/send" })
         AndroidAgentBindingPreference.set(id)
-        peer.setSIMSlots([second])
-        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
-        XCTAssertEqual(model.selectedSMSSlotID(for: id, recipient: "123"), "two")
-        let removed = await model.sendSMS(to: "123", content: "fixture", line: line)
-        XCTAssertFalse(removed)
-        XCTAssertEqual(peer.commands.filter { $0.path == "/api/sms/send" }.count, 1)
+        let replaced = first.merging(["sub_id": 77]) { _, new in new }
+        let moved = first.merging(["slot_index": 1]) { _, new in new }
+        for slots in [[replaced], [moved], [first, first], [], [second]] {
+            peer.setSIMSlots(slots)
+            try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
+            let composed = await next.send(using: model)
+            XCTAssertFalse(composed)
+            let staleReply = await model.sendSMS(to: "456", content: "reply", replyLine: line)
+            XCTAssertFalse(staleReply)
+            XCTAssertEqual(next.text, "keep this")
+            XCTAssertEqual(next.recipient, "123")
+        }
+        XCTAssertEqual(peer.commands.filter { $0.path == "/api/sms/send" }.count, 2)
+        next.choose(try XCTUnwrap(model.smsSIMSlots(for: id).first), agentID: id, using: model)
+        let retried = await next.send(using: model)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(peer.commands.filter { $0.path == "/api/sms/send" }.map(\.simAccount), ["one", "one", "two"])
     }
 
     func testProductionTwoDeviceChainUsesAuthenticatedAPIsAndNeverRetargetsA() async throws {

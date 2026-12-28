@@ -18,10 +18,12 @@ record AudioWatchdogSnapshot(boolean muted, int volume, int mode, boolean speake
             int volume = Integer.parseInt(fields.get("volume"));
             int mode = Integer.parseInt(fields.get("mode"));
             if (volume < 0) throw new IllegalArgumentException();
-            boolean captureSafe = "minimum_nonzero_volume".equals(fields.get("output_policy"));
+            String policy = fields.get("output_policy");
+            boolean echo = "minimum_with_mic_mute".equals(policy);
+            boolean captureSafe = "minimum_nonzero_volume".equals(policy) || echo;
             boolean minimumPolicy = captureSafe || "minimum_volume".equals(fields.get("output_policy"));
-            boolean micRequired = "isolate_local".equals(fields.get("output_policy"));
-            boolean isolate = micRequired || "output_only".equals(fields.get("output_policy"));
+            boolean micRequired = "isolate_local".equals(policy) || echo;
+            boolean isolate = "isolate_local".equals(policy) || "output_only".equals(policy);
             int minimum = Integer.parseInt(fields.getOrDefault("minimum_volume", "-1"));
             if (minimum < -1 || minimum > 1000) throw new IllegalArgumentException();
             String evidence = java.util.List.of("pcm_handsfree", "pcm_profile", "pcm_rx_rate", "pcm_tx_rate", "pcm_tx_channels", "pcm_event", "pcm_initialized", "pcm_capture", "pcm_route",
@@ -48,7 +50,8 @@ record AudioWatchdogSnapshot(boolean muted, int volume, int mode, boolean speake
                 + (minimumVolumePolicy ? " minimum_volume=" + minimumVolume : "");
     }
     boolean targetSatisfied() {
-        if (isolatesLocal) return (!requiresMic || microphoneMuted) && earpieceIndex == 0 && speakerIndex == 0;
+        if (requiresMic && !microphoneMuted) return false;
+        if (isolatesLocal) return earpieceIndex == 0 && speakerIndex == 0;
         if (preservesVolume) return true; // User volume is not an output-policy fault.
         return minimumVolumePolicy
                 ? minimumVolume >= (requiresUnmutedCapture ? 1 : 0) && volume == minimumVolume

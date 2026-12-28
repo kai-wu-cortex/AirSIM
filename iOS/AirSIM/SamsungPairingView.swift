@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreBluetooth
 
 struct SamsungPairingView: View {
     /// This toggle only controls whether Relay/APNs registration is written.
@@ -8,6 +9,10 @@ struct SamsungPairingView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var localPairingOnly = SamsungPairingView.defaultLocalPairingOnly
     @StateObject private var browser = SamsungPairingBrowser()
+    @StateObject private var nearby = NearbyPairingBrowser()
+    @State private var nearbyRequest: UUID?
+    @State private var submittingNearby = false
+    @State private var challenge: SamsungPairingClient.NearbyChallenge?
     @State private var code = ""
     @State private var pairingServiceID: String?
     @State private var message = ""
@@ -32,6 +37,11 @@ struct SamsungPairingView: View {
         model.callLifecycleSnapshot.state.representsCall || model.pendingOutgoingCall != nil
     }
 
+    private var shouldScan: Bool {
+        isVisible && scenePhase == .active && !manual && pairingServiceID == nil
+            && resultAgentID == nil && nearbyRequest == nil && !callBusy
+    }
+
     var body: some View {
         Form {
             Section {
@@ -39,7 +49,7 @@ struct SamsungPairingView: View {
                 Toggle(isOn: $localPairingOnly) {
                     Label("仅本次配对不写入云端", systemImage: "wifi")
                 }
-                .disabled(pairingServiceID != nil || RelayEgressGate.shared.isBlocked)
+                .disabled(pairingServiceID != nil || nearbyRequest != nil || RelayEgressGate.shared.isBlocked)
                 .onChange(of: localPairingOnly) { _ in resultAgentID = nil; message = "" }
                 .accessibilityIdentifier("localPairingOnly")
                 Text(localPairingOnly
@@ -50,96 +60,9 @@ struct SamsungPairingView: View {
               }
             }
 
-            Section("连接步骤") {
-                if callBusy { Label("通话结束后可配对设备", systemImage: "phone") }
-                if usesTLS {
-                    Label("NAS 或路由器已配置有效证书的 TLS 转发", systemImage: "lock.shield")
-                    Label("临时启用配对入口，完成后关闭该入口", systemImage: "network")
-                } else {
-                    Label("让安卓与本机连接同一 Wi-Fi", systemImage: "wifi")
-                    Label("也可让本机连接安卓移动热点", systemImage: "personalhotspot")
-                }
-                Label("在安卓 App 点击“开始一次性配对”", systemImage: "key")
+            if !manual && !callBusy && resultAgentID == nil && (pairingServiceID == nil || nearbyRequest != nil) {
+                nearbySection
             }
-
-            Section("配对方式") {
-                Picker("配对方式", selection: $method) {
-                    Text("自动发现").tag(Method.automatic)
-                    Text("私网 IP").tag(Method.privateIP)
-                    Text("公网域名").tag(Method.publicDomain)
-                }
-                .pickerStyle(.menu)
-                .disabled(pairingServiceID != nil)
-            }
-
-            if usesTLS {
-                Section {
-                    RemoteDirectGuideEntry(context: .firstPairing)
-                }
-            }
-
-            if manual {
-                Section {
-                    TextField(usesTLS ? "HTTPS 域名，例如 phone.example.com" : "安卓 IPv4，例如 192.168.1.2 或 100.64.1.2", text: $host)
-                        .keyboardType(usesTLS ? .URL : .decimalPad)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("manualPairingHost")
-                    TextField(usesTLS ? "HTTPS 配对端口，例如 9443" : "安卓本次配对端口", text: $port)
-                        .keyboardType(.numberPad)
-                        .accessibilityIdentifier("manualPairingPort")
-                    if usesTLS {
-                        TextField("HTTPS 控制端口", text: $controlPort).keyboardType(.numberPad)
-                            .accessibilityIdentifier("publicPairingControlPort")
-                        TextField("TLS 音频端口", text: $pcmPort).keyboardType(.numberPad)
-                            .accessibilityIdentifier("publicPairingPCMPort")
-                    }
-                    codeField
-                    Button("连接并加密配对", systemImage: "lock.shield") {
-                        pairingTask = Task { await pairManually() }
-                    }
-                    .disabled(callBusy || code.count != 6 || host.isEmpty || port.isEmpty || pairingServiceID != nil)
-                    if pairingServiceID != nil { ProgressView("正在连接与认证…") }
-                } header: { Text(usesTLS ? "公网域名配对（试验性 · HTTPS）" : "手动地址配对") } footer: {
-                    if usesTLS {
-                        Text("填写域名，不含 https:// 或路径。三个端口都是 NAS 对外提供的 TLS 端口；配对端口转发到安卓本次配对窗口，控制与音频各自转发。证书必须可信且匹配域名，不支持明文公网连接或跳过证书校验。无需开启 AirSIM 云端模式。")
-                    } else {
-                      Text("先在安卓打开一次性配对窗口，填写该页的配对端口，不是 ADB 或通话端口。使用 Tailscale 时填安卓的 Tailscale IPv4，两端须已接入且允许互访；无需开启 AirSIM 云端模式。"
-                        + "若局域网使用特殊网段（如 30.0.0.0/8），先在设置 → 连接与设备 → 局域网与 VPN中添加该网段。配对后选择 VoWLAN 或自动连接模式。")
-                    }
-                }
-                .disabled(pairingServiceID != nil)
-            } else {
-              Section("发现的设备") {
-                if browser.services.isEmpty {
-                    HStack {
-                        ProgressView()
-                        Text(browser.stateText).foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(browser.services) { service in
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label(service.displayName, systemImage: "iphone.radiowaves.left.and.right")
-                            .font(.headline)
-                        codeField
-                        Button("加密配对", systemImage: "lock.shield") {
-                            pairingTask = Task { await pair(service) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(callBusy || code.count != 6 || pairingServiceID != nil)
-                    }
-                    .padding(.vertical, 4)
-                }
-                Button("重新扫描", systemImage: "arrow.clockwise") {
-                    browser.restart()
-                }
-                .disabled(pairingServiceID != nil)
-                Text("请在安卓打开一次性配对窗口，并允许 iPhone 的本地网络访问。回到 App 或切回自动发现时会重新扫描；路由器隔离或不支持广播的 VPN 可使用手动地址。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-              }
-            }
-
             if let id = resultAgentID {
                 Section("配对结果") {
                     let pending = model.localDevices.hasPendingPairing(agentID: id)
@@ -156,9 +79,10 @@ struct SamsungPairingView: View {
                         ? "已验证在线" : "尚未验证连接")
                     if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 }
-            } else if !message.isEmpty {
+            } else if pairingServiceID == nil && !message.isEmpty {
                 Section("结果") { Text(message) }
             }
+            if nearbyRequest == nil { pairingOptions }
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle(usesTLS ? "公网域名配对 · 试验性" : manual ? "手动地址配对" : "自动发现配对")
@@ -166,28 +90,267 @@ struct SamsungPairingView: View {
         .onAppear {
             isVisible = true
             if RelayEgressGate.shared.isBlocked { localPairingOnly = true }
-            if !manual { browser.start() }
+            if shouldScan { browser.start(); startNearby() }
+        }
+        .onChange(of: shouldScan) { enabled in
+            if enabled { browser.start(); startNearby() }
+            else { browser.stop(); nearby.stop() }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { cancelNearby() }
+        }
+        .onChange(of: callBusy) { busy in
+            if busy { cancelNearby() }
         }
         .onChange(of: method) { value in
-            if value != .automatic { browser.stop() } else { browser.start() }
             host = ""
             port = value == .publicDomain ? "9443" : ""
             code = ""
             resultAgentID = nil
             message = ""
         }
-        .onChange(of: scenePhase) { phase in
-            if phase == .background {
-                browser.stop()
-            } else if isVisible, phase == .active, !manual, pairingServiceID == nil {
-                browser.restart()
-            }
-        }
         .onDisappear {
             isVisible = false
+            cancelNearby()
+            nearby.stop()
             browser.stop()
-            pairingTask?.cancel()
+            if !submittingNearby { pairingTask?.cancel() }
         }
+    }
+
+    @ViewBuilder private var pairingOptions: some View {
+        if manual || callBusy {
+          Section("连接步骤") {
+            if callBusy { Label("通话结束后可配对设备", systemImage: "phone") }
+            if usesTLS {
+                Label("NAS 或路由器已配置有效证书的 TLS 转发", systemImage: "lock.shield")
+                Label("临时启用配对入口，完成后关闭该入口", systemImage: "network")
+            } else {
+                Label("让安卓与本机连接同一 Wi-Fi", systemImage: "wifi")
+                Label("也可让本机连接安卓移动热点", systemImage: "personalhotspot")
+            }
+            Label("在安卓 App 点击“开始一次性配对”", systemImage: "key")
+          }
+        }
+
+        Section("配对方式") {
+            Picker("配对方式", selection: $method) {
+                Text("自动发现").tag(Method.automatic)
+                Text("私网 IP").tag(Method.privateIP)
+                Text("公网域名").tag(Method.publicDomain)
+            }
+            .pickerStyle(.menu)
+            .disabled(pairingServiceID != nil)
+        }
+
+        if usesTLS {
+            Section {
+                RemoteDirectGuideEntry(context: .firstPairing)
+            }
+        }
+
+        if manual {
+            Section {
+                TextField(usesTLS ? "HTTPS 域名，例如 phone.example.com" : "安卓 IPv4，例如 192.168.1.2 或 100.64.1.2", text: $host)
+                    .keyboardType(usesTLS ? .URL : .decimalPad)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("manualPairingHost")
+                TextField(usesTLS ? "HTTPS 配对端口，例如 9443" : "安卓本次配对端口", text: $port)
+                    .keyboardType(.numberPad)
+                    .accessibilityIdentifier("manualPairingPort")
+                if usesTLS {
+                    TextField("HTTPS 控制端口", text: $controlPort).keyboardType(.numberPad)
+                        .accessibilityIdentifier("publicPairingControlPort")
+                    TextField("TLS 音频端口", text: $pcmPort).keyboardType(.numberPad)
+                        .accessibilityIdentifier("publicPairingPCMPort")
+                }
+                codeField
+                Button("连接并加密配对", systemImage: "lock.shield") {
+                    pairingTask = Task { await pairManually() }
+                }
+                .disabled(callBusy || code.count != 6 || host.isEmpty || port.isEmpty || pairingServiceID != nil)
+                if pairingServiceID != nil { ProgressView("正在连接与认证…") }
+            } header: { Text(usesTLS ? "公网域名配对（试验性 · HTTPS）" : "手动地址配对") } footer: {
+                if usesTLS {
+                    Text("填写域名，不含 https:// 或路径。三个端口都是 NAS 对外提供的 TLS 端口；配对端口转发到安卓本次配对窗口，控制与音频各自转发。证书必须可信且匹配域名，不支持明文公网连接或跳过证书校验。无需开启 AirSIM 云端模式。")
+                } else {
+                  Text("先在安卓打开一次性配对窗口，填写该页的配对端口，不是 ADB 或通话端口。使用 Tailscale 时填安卓的 Tailscale IPv4，两端须已接入且允许互访；无需开启 AirSIM 云端模式。"
+                    + "若局域网使用特殊网段（如 30.0.0.0/8），先在设置 → 连接与设备 → 局域网与 VPN中添加该网段。配对后选择 VoWLAN 或自动连接模式。")
+                }
+            }
+            .disabled(pairingServiceID != nil)
+        } else if pairingServiceID != nil {
+            ProgressView(L10n.effectiveLanguage == .en ? "Verifying Android device…" : "正在验证安卓设备…")
+        } else if resultAgentID == nil {
+          Section("局域网发现 · 输入配对码") {
+            if browser.services.isEmpty {
+                HStack {
+                    if browser.isScanning { ProgressView() }
+                    Text(browser.stateText).foregroundStyle(.secondary)
+                }
+                if browser.offersManual {
+                    Button {
+                        method = .privateIP
+                    } label: {
+                        Label(L10n.effectiveLanguage == .en ? "Enter IP and pairing port" : "手动输入 IP 和配对端口",
+                              systemImage: "keyboard")
+                    }
+                    .accessibilityIdentifier("pairingManualFallback")
+                }
+            }
+            ForEach(browser.services) { service in
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(service.displayName, systemImage: "iphone.radiowaves.left.and.right")
+                        .font(.headline)
+                    codeField
+                    Button("加密配对", systemImage: "lock.shield") {
+                        pairingTask = Task { await pair(service) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(callBusy || code.count != 6 || pairingServiceID != nil)
+                }
+                .padding(.vertical, 4)
+            }
+            Button("重新扫描", systemImage: "arrow.clockwise") {
+                if shouldScan { browser.restart(); nearby.stop(); startNearby() }
+            }
+            .disabled(!shouldScan)
+            .accessibilityIdentifier("pairingRescan")
+            Text("请在安卓打开一次性配对窗口，并允许 iPhone 的本地网络访问。回到 App 或切回自动发现时会重新扫描；路由器隔离或不支持广播的 VPN 可使用手动地址。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+          }
+        }
+    }
+
+    private func startNearby() {
+        guard shouldScan, CBManager.authorization != .notDetermined else { return }
+        nearby.start()
+    }
+
+    @ViewBuilder private var nearbySection: some View {
+        Section {
+            if let challenge {
+                VStack(spacing: 12) {
+                    Text("核对安卓弹窗中的数字").font(.headline)
+                    Text("\(challenge.digits.prefix(3)) \(challenge.digits.suffix(3))")
+                        .font(.largeTitle.monospacedDigit().weight(.semibold))
+                        .privacySensitive()
+                    Text("请在两台手机上确认。若数字不一致，请取消。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if pairingServiceID == nil {
+                        Button("数字一致，配对") {
+                            pairingTask = Task { await confirmNearby(challenge) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(callBusy || scenePhase != .active)
+                        .accessibilityIdentifier("pairingNearbyConfirm")
+                    } else {
+                        ProgressView(submittingNearby ? "正在保存配对…" : "等待安卓确认…")
+                    }
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .task(id: challenge.id) {
+                    do { try await Task.sleep(until: challenge.deadline, clock: .continuous) }
+                    catch { return }
+                    if self.challenge?.id == challenge.id && pairingServiceID == nil {
+                        cancelNearby()
+                        message = "核对已超时，请重新选择附近设备。"
+                    }
+                }
+            } else if nearbyRequest != nil {
+                ProgressView("正在通过 Wi-Fi 联系安卓手机…")
+            } else if CBManager.authorization == .notDetermined {
+                Button("开启蓝牙发现", systemImage: "antenna.radiowaves.left.and.right") {
+                    if shouldScan { nearby.start() }
+                }
+            } else if nearby.devices.isEmpty {
+                Label(nearby.stateText.isEmpty ? "等待蓝牙发现" : nearby.stateText,
+                      systemImage: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(nearby.devices) { device in
+                    Button {
+                        selectNearby(device)
+                    } label: {
+                        HStack {
+                            Label("安卓手机  #\(device.tag)", systemImage: "iphone.radiowaves.left.and.right")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("靠近配对").font(.subheadline.weight(.medium))
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("pairingNearbyDevice")
+                }
+            }
+            if nearbyRequest != nil && !submittingNearby {
+                Button("取消", role: .cancel) { cancelNearby() }
+            }
+        } header: {
+            Text("靠近配对 · VoWLAN")
+        } footer: {
+            if nearbyRequest == nil {
+                Text("连接同一 Wi-Fi 或安卓热点。在安卓打开一次性配对，靠近后选择相同编号，无需输入配对码。")
+            }
+        }
+    }
+
+    @MainActor private func selectNearby(_ device: NearbyPairingDevice) {
+        guard shouldScan, nearby.devices.contains(device) else { return }
+        let request = UUID()
+        nearbyRequest = request
+        code = ""
+        message = ""
+        nearby.stop()
+        browser.stop()
+        pairingTask = Task {
+            do {
+                let offer = try await SamsungPairingClient.prepareNearby(device: device)
+                guard nearbyRequest == request, isVisible, !Task.isCancelled,
+                      scenePhase == .active, !callBusy else {
+                    SamsungPairingClient.cancelNearby(offer)
+                    if nearbyRequest == request { nearbyRequest = nil }
+                    return
+                }
+                challenge = offer
+            } catch {
+                guard nearbyRequest == request else { return }
+                nearbyRequest = nil
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func confirmNearby(_ offer: SamsungPairingClient.NearbyChallenge) async {
+        guard let request = nearbyRequest, challenge?.id == offer.id, scenePhase == .active,
+              pairingServiceID == nil, !Task.isCancelled else { return }
+        defer { submittingNearby = false }
+        await performPairing(id: offer.id, manual: true) { registration, offerE2E in
+            try await SamsungPairingClient.pairNearby(offer, registration: registration, offerE2E: offerE2E,
+                willSubmit: {
+                    guard nearbyRequest == request, isVisible, scenePhase == .active, !callBusy,
+                          !Task.isCancelled else { throw CancellationError() }
+                    // Once the registration leaves the phone, let its signed receipt finish saving.
+                    submittingNearby = true
+                })
+        }
+        guard nearbyRequest == request else { return }
+        if resultAgentID == nil { SamsungPairingClient.cancelNearby(offer) }
+        challenge = nil
+        nearbyRequest = nil
+    }
+
+    private func cancelNearby() {
+        guard nearbyRequest != nil, !submittingNearby else { return }
+        pairingTask?.cancel()
+        if let challenge { SamsungPairingClient.cancelNearby(challenge) }
+        challenge = nil
+        nearbyRequest = nil
     }
 
     private var codeField: some View {
@@ -226,11 +389,16 @@ struct SamsungPairingView: View {
     private func performPairing(id: String, manual: Bool,
         operation: (AgentPushRegistration, Bool) async throws -> SamsungPairingClient.PairedDeviceResult
     ) async {
-        guard !callBusy, pairingServiceID == nil else { return }
+        guard !Task.isCancelled, isVisible, !callBusy, pairingServiceID == nil else { return }
         pairingServiceID = id
+        browser.stop()
         resultAgentID = nil
-        message = "正在验证安卓设备…"
-        defer { pairingServiceID = nil }
+        message = ""
+        defer {
+            pairingServiceID = nil
+            // A synchronous failure can finish before SwiftUI observes the busy state.
+            if shouldScan { browser.start() }
+        }
         do {
             message = try await VoIPPushController.shared.performAndroidPairing(
                 localOnly: localPairingOnly

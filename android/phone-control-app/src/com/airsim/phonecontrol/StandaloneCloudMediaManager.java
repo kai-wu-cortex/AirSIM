@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Owns the single cloud call and bridges Relay WebSocket media to loopback Shizuku PCM. */
 final class StandaloneCloudMediaManager implements Closeable {
@@ -305,6 +306,19 @@ final class StandaloneCloudMediaManager implements Closeable {
     private final InetSocketAddress pcmEndpoint = new InetSocketAddress("127.0.0.1", 7580);
     private final java.util.function.LongSupplier pcmClock = System::nanoTime;
 
+    /** Spans the RX-only → duplex transition, but never a replacement WebSocket. */
+    private static final class UplinkCounters {
+        final AtomicLong received = new AtomicLong();
+        final AtomicLong invalid = new AtomicLong();
+        final AtomicLong transitionDrop = new AtomicLong();
+        final AtomicLong accepted = new AtomicLong();
+
+        String summary() {
+            return " ws_rx_packets=" + received.get() + " ws_invalid_packets=" + invalid.get()
+                    + " ws_transition_drop=" + transitionDrop.get() + " ws_accepted_packets=" + accepted.get();
+        }
+    }
+
     private final class CloudSession implements Runnable, Closeable {
         final Descriptor descriptor;
         final CloudCallRetryPolicy.MediaRetry mediaRetry = new CloudCallRetryPolicy.MediaRetry();
@@ -313,6 +327,10 @@ final class StandaloneCloudMediaManager implements Closeable {
         volatile StandaloneWebSocket webSocket;
         volatile Socket pcm;
         volatile CloudPCMMediaPump mediaPump;
+        private volatile UplinkCounters ingress = new UplinkCounters();
+        private AtomicLong observedUplink;
+        private long lastUplinkBytes, lastUplinkProgress;
+        private int uplinkRecoveryRequests;
         private Object pcmRecoveryOwner;
         volatile String mediaProtocol = "";
         volatile boolean mediaStarted;
@@ -341,6 +359,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                     owner = StandaloneWebSocket.connect(endpoint, "");
                     synchronized (this) {
                         if (!running || !relayGeneration.isCurrent()) { closeSocket(owner); return; }
+                        ingress = new UplinkCounters();
                         webSocket = owner;
                     }
                     mediaRetry.authenticated();
@@ -349,7 +368,8 @@ final class StandaloneCloudMediaManager implements Closeable {
                             + DebugRedactor.safeIdentifier(descriptor.callUUID));
                     connected = true;
                     reconnectFailures = 0;
-                    readLoop(owner);
+                    try { readLoop(owner); }
+                    finally { BridgeLog.info("standalone_cloud_uplink_end" + ingress.summary()); }
                 } catch (Exception error) {
                     if (running) {
                         connected = false;
@@ -399,11 +419,21 @@ final class StandaloneCloudMediaManager implements Closeable {
         }
 
         private void readLoop(StandaloneWebSocket owner) throws Exception {
+            UplinkCounters counters = ingress;
             while (running && webSocket == owner) {
                 StandaloneWebSocket.Message message = owner.read();
+                if (!running || webSocket != owner || !relayGeneration.isCurrent()) return;
                 if (message.opcode() == 2) {
+                    counters.received.incrementAndGet();
                     CloudPCMMediaPump pump = mediaPump;
-                    if (pump != null) pump.receive(decodePCM(message.payload()));
+                    byte[] payload = decodePCM(message.payload());
+                    if (payload == null || payload.length == 0 || payload.length % 320 != 0) {
+                        counters.invalid.incrementAndGet();
+                    } else if (pump == null || !pump.receive(payload)) {
+                        counters.transitionDrop.incrementAndGet();
+                    } else {
+                        counters.accepted.incrementAndGet();
+                    }
                     continue;
                 }
                 JSONObject control = new JSONObject(new String(message.payload(), StandardCharsets.UTF_8));
@@ -490,6 +520,48 @@ final class StandaloneCloudMediaManager implements Closeable {
             }
         }
 
+        private boolean ownsDuplex(StandaloneWebSocket owner, Socket connection) {
+            return running && webSocket == owner && mediaStarted && relayGeneration.isCurrent()
+                    && pcm == connection && !connection.isClosed();
+        }
+
+        private synchronized boolean recoveryDue(StandaloneWebSocket owner, Socket connection, AtomicLong up, long bytes) {
+            if (!ownsDuplex(owner, connection) || uplinkRecoveryRequests >= 3) return false;
+            if (CallRepository.state(descriptor.androidID) != android.telecom.Call.STATE_ACTIVE) {
+                observedUplink = null; // Held time cannot count against a newly resumed call.
+                return false;
+            }
+            long now = pcmClock.getAsLong();
+            if (observedUplink != up || bytes != lastUplinkBytes) {
+                observedUplink = up;
+                lastUplinkBytes = bytes;
+                lastUplinkProgress = now;
+                return false;
+            }
+            if (now - lastUplinkProgress < 5_000_000_000L) return false;
+            lastUplinkProgress = now;
+            uplinkRecoveryRequests++; // Per-call budget survives socket and bridge replacement.
+            BridgeLog.info("standalone_cloud_uplink_stalled attempt=" + uplinkRecoveryRequests + ingress.summary());
+            return true;
+        }
+
+        /** Ask the peer to recover its sender. Never re-answer, hang up, or replace working downlink. */
+        private void checkUplink(StandaloneWebSocket owner, Socket connection, AtomicLong up) {
+            long bytes = up.get(); // Valid network bytes only. Silence counts; concealment does not.
+            if (!recoveryDue(owner, connection, up, bytes)) return;
+            // Do not hold the session lock during network writes. close() must be
+            // able to interrupt a blocked write even when the Relay is unreachable.
+            try {
+                for (String value : new String[]{"active", "uplink_stalled"}) {
+                    if (!ownsDuplex(owner, connection) || up.get() != bytes
+                            || CallRepository.state(descriptor.androidID) != android.telecom.Call.STATE_ACTIVE) return;
+                    owner.writeText(status(value, ""));
+                }
+            } catch (Exception error) {
+                BridgeLog.error("standalone_cloud_uplink_hint_failed", error);
+            }
+        }
+
         /** Preserve this call's ownership while live signaling replaces established audio.
          * This does not mark PCM active and is bounded by runPCM's startup deadline. */
         private void beginPCMRecovery(StandaloneWebSocket owner) {
@@ -513,6 +585,10 @@ final class StandaloneCloudMediaManager implements Closeable {
             boolean earlyFailed = false;
             int pcmAttempt = 0;
             long lastDiagnostic = 0;
+            long handoffDeadline = 0;
+            int handoffRetries = 0;
+            AtomicLong duplexUp = null;
+            UplinkCounters counters = ingress;
             try {
                 while (running && webSocket == owner && mediaStarted && relayGeneration.isCurrent()) {
                     bindOutgoing(descriptor);
@@ -533,6 +609,14 @@ final class StandaloneCloudMediaManager implements Closeable {
                             }
                         }
                         closeSocket(connection); connection = null;
+                        if (Boolean.TRUE.equals(receiveOnly) && duplex) {
+                            // The loopback bridge releases its exclusive client only after
+                            // recorder teardown. Yield once before requesting duplex.
+                            handoffDeadline = pcmClock.getAsLong() + 1_000_000_000L;
+                            handoffRetries = 0;
+                            Thread.sleep(50);
+                            continue;
+                        }
                         if (Boolean.TRUE.equals(receiveOnly) && !duplex)
                             owner.writeText(status("early_media_unavailable", "运营商下行已停止"));
                     }
@@ -540,9 +624,10 @@ final class StandaloneCloudMediaManager implements Closeable {
                         final boolean rxOnly = early;
                         if (!rxOnly && startupDeadline == 0) startupDeadline = pcmClock.getAsLong() + 45_000_000_000L;
                         final Socket next = new Socket();
-                        var diagnosticUp = new java.util.concurrent.atomic.AtomicLong();
-                        var diagnosticDown = new java.util.concurrent.atomic.AtomicLong();
+                        var diagnosticUp = new AtomicLong();
+                        var diagnosticDown = new AtomicLong();
                         var telemetry = PCMRelayTelemetry.begin(descriptor.androidID, diagnosticUp, diagnosticDown, "云端");
+                        PCMRelayTelemetry.observeCloud(telemetry, counters.received, counters.invalid, counters.transitionDrop, rxOnly);
                         String pcmPhase = "connect";
                         pcmAttempt++;
                         try {
@@ -561,10 +646,17 @@ final class StandaloneCloudMediaManager implements Closeable {
                             pcmPhase = "stream_setup";
                             BridgeLog.info("standalone_pcm_ready attempt=" + pcmAttempt + " receive_only=" + rxOnly);
                             synchronized (this) {
-                                if (!running || webSocket != owner || !mediaStarted
+                                if (!running || webSocket != owner || !mediaStarted || !relayGeneration.isCurrent()
                                         || (rxOnly ? !earlyEligible() : !duplexEligible())) {
                                     PCMRelayTelemetry.end(telemetry);
-                                    closeSocket(next); continue;
+                                    closeSocket(next);
+                                    if (rxOnly && duplexEligible()) {
+                                        // Telecom reached ACTIVE while the RX-only READY was in flight.
+                                        beginPCMRecovery(owner);
+                                        handoffDeadline = pcmClock.getAsLong() + 1_000_000_000L;
+                                        handoffRetries = 0;
+                                    }
+                                    continue;
                                 }
                                 pcm = next;
                                 // Early-media capability still requires READY. Carrier ACTIVE
@@ -598,10 +690,24 @@ final class StandaloneCloudMediaManager implements Closeable {
                                 releasePCMRecovery();
                             }
                             connection = next; receiveOnly = rxOnly;
+                            if (!rxOnly) {
+                                duplexUp = diagnosticUp;
+                                handoffDeadline = 0;
+                            }
                         } catch (Exception error) {
-                            PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
                             closeSocket(next);
                             long now = pcmClock.getAsLong();
+                            if (!rxOnly && handoffDeadline != 0 && now < handoffDeadline && now < startupDeadline
+                                    && handoffRetries < 2 && "handshake".equals(pcmPhase)
+                                    && (error instanceof java.io.EOFException || error instanceof java.net.SocketException)
+                                    && running && webSocket == owner && relayGeneration.isCurrent() && duplexEligible()) {
+                                PCMRelayTelemetry.end(telemetry);
+                                handoffRetries++;
+                                BridgeLog.info("standalone_pcm_handoff_retry attempt=" + handoffRetries);
+                                Thread.sleep(100L * handoffRetries);
+                                continue;
+                            }
+                            PCMRelayTelemetry.failed(telemetry); PCMRelayTelemetry.end(telemetry);
                             if (pcmAttempt == 1 || now - lastDiagnostic >= 5_000_000_000L || rxOnly
                                     || now > startupDeadline) {
                                 lastDiagnostic = now;
@@ -629,6 +735,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                         }
                         connection = null;
                     }
+                    if (connection != null && !receiveOnly) checkUplink(owner, connection, duplexUp);
                     Thread.sleep(connection == null && duplex ? 750 : 50);
                 }
             } catch (Exception error) {
@@ -653,10 +760,10 @@ final class StandaloneCloudMediaManager implements Closeable {
             return wire.array();
         }
 
-        private byte[] decodePCM(byte[] wire) throws Exception {
+        private byte[] decodePCM(byte[] wire) {
             if (wire.length < 4 || wire[0] != 'A' || wire[1] != 'S' || wire[2] != 'P' || wire[3] != 'M') return wire;
             if (wire.length != 340 || wire[4] != 1 || ByteBuffer.wrap(wire, 6, 2).order(ByteOrder.BIG_ENDIAN).getShort() != 20) {
-                throw new java.io.IOException("AirSIM PCM frame invalid");
+                return null; // A malformed media packet must not tear down call signaling.
             }
             return java.util.Arrays.copyOfRange(wire, 20, wire.length);
         }

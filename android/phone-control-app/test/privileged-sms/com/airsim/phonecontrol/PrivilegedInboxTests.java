@@ -47,19 +47,20 @@ public final class PrivilegedInboxTests {
         provider = new RowsProvider(List.of());
         install(provider);
         equal("[]", recent(-1, 5000, 100), "first scan returns an empty batch");
-        equal("date >= ?", provider.queryArgs.getString("android:query-arg-sql-selection"), "first scan uses the cutoff");
-        equal("[5000]", Arrays.toString(provider.queryArgs.getStringArray("android:query-arg-sql-selection-args")),
+        equal("(date >= ? OR ((date IS NULL OR date <= 0) AND date_sent >= ?))",
+                provider.queryArgs.getString("android:query-arg-sql-selection"), "first scan only falls back to sent time if receipt is missing");
+        equal("[5000, 5000]", Arrays.toString(provider.queryArgs.getStringArray("android:query-arg-sql-selection-args")),
                 "cutoff argument");
         cases++;
 
         provider = new RowsProvider(List.of(
                 new Object[]{1L, null, "one", 10L, 9L, 1},
-                new Object[]{2L, "10086", null, 20L, 19L, 1},
+                new Object[]{2L, "10086", null, 20L, 19L, null},
                 new Object[]{3L, "10010", "three", 30L, 29L, 1}));
         install(provider);
         equal("[{\"address\":\"\",\"body\":\"one\",\"date\":10,\"date_sent\":9,\"id\":1,\"sub_id\":1},"
-                + "{\"address\":\"10086\",\"body\":\"\",\"date\":20,\"date_sent\":19,\"id\":2,\"sub_id\":1}]",
-                recent(0, 0, 2), "row cap and empty strings for missing fields");
+                + "{\"address\":\"10086\",\"body\":\"\",\"date\":20,\"date_sent\":19,\"id\":2,\"sub_id\":-1}]",
+                recent(0, 0, 2), "cap, empty body and NULL subscription not mistaken for sub ID zero");
         equal("content://sms/inbox?limit=2", provider.uri.toString(), "limit follows the cap");
         cases++;
 
@@ -123,6 +124,7 @@ public final class PrivilegedInboxTests {
                         case "moveToNext" -> ++position[0] < rows.size();
                         case "getLong" -> (Long) rows.get(position[0])[(Integer) arguments[0]];
                         case "getString" -> (String) rows.get(position[0])[(Integer) arguments[0]];
+                        case "isNull" -> rows.get(position[0])[(Integer) arguments[0]] == null;
                         case "getInt" -> (Integer) rows.get(position[0])[(Integer) arguments[0]];
                         case "close" -> { closes++; yield null; }
                         case "hashCode" -> System.identityHashCode(proxy);

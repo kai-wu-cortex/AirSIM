@@ -1,5 +1,15 @@
 # AirSIM Android Standalone
 
+## 当前源码中的改动（尚未发布）
+
+- **Android 17 通话**　修复部分手机在虚拟免提不可用、回到普通 PCM 时卡在 N4 媒体握手的问题。Android 14 起，播放端会核对音轨所属的进程和软件包。较早的系统沿用原来的播放方式。
+- **防回声（默认关闭）**　在「设置 → 远端通话音量与本机声音」手动选择「防回声 · 最低音量并静音本机麦克风」。iPhone 接管已接通的电话后，安卓将通话音量降至最低非零档，并检查本机麦克风是否已静音。最低档仍可能有听筒声。若对方听不到你说话，请切回「自动适配」。挂断、远端连接中断或切换策略后恢复原来的麦克风和音量状态。
+- **VoWLAN 配对**　两台手机接入同一 Wi-Fi，或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 打开「自动发现配对」。[靠近配对](../docs/nearby-pairing.md)用蓝牙发现附近设备，核对两端六位数字后分别确认，通话仍走 VoWLAN。蓝牙不可用时可改用[局域网发现](../docs/private-wlan-discovery.md)或手动输入地址、端口和一次性配对码。
+- **双卡短信**　接收时核对系统提供的订阅、卡槽和收件本机号码。信息冲突时保留短信并将接收卡标为未知，不按默认卡或发件人推断。发送时若指定的卡已失效或无法唯一匹配，会提示重新选卡，避免从另一张卡发出。
+- **Shizuku 重启**　服务断开后，旧音频桥会等到系统通话和 PCM 会话都空闲再释放资源，方便新服务接手。若重启后仍提示音频桥被占用，请等本次通话结束，再检查 Shizuku 授权并重试启动音频桥。
+
+建议同时更新 Android 和 iPhone 以使用靠近配对和完整的收件卡信息。已发布安装包请查阅 [GitHub Releases](https://github.com/kai-wu-cortex/AirSIM/releases)。
+
 2026-11-08：[Apps v0.9.8.24](../docs/releases/0.9.8.24.md)，Android Standalone `0.9.8.24（135）`。包含云端音频缓冲、兼容端短信加密、SIM 与未接通知和运营商语音开关；AVF Linux Agent 未更新，不能仅通过更新 Bridge 获得新媒体能力。发布及实机验证范围见说明；以下旧版本记录保留追溯。
 
 ## 通用安卓应用与机型适配
@@ -93,18 +103,31 @@ adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim
 
 日志事件：`standalone_call_event_retry`、`standalone_call_event_dropped`、`standalone_call_event_drop_failed`、`standalone_call_event_other_call`、`standalone_cloud_call_closed_unconfirmed`、`standalone_cloud_media_abandoned`。重试、丢弃和放弃带异常类型、HTTP 状态和 Relay 返回的原因（只保留字母，不含号码等数字）；本地关闭和放弃还带 `call_uuid`，便于对上是哪一通云端通话。关闭被丢弃事件对应的通话时出错，只记 `standalone_call_event_drop_failed`，队列照常继续。
 
-## 云端短信被 Relay 拒绝时
+## 短信补收与提醒
+
+- 普通权限和 Shizuku 分开保存收件箱进度。首次扫描或从没有扫描时间的版本升级时只追溯最近 15 分钟。之后按上次完整扫描的开始时间判断，预留 30 秒重叠。恢复备份时获得新 ID 的更早短信只推进游标。离线期间实际收到的短信可继续补收。
+- 以 Android 收件时间 `received_at_ms` 判断是否需要提醒。旧版缺少该字段时回退到原短信 `timestamp`。收到超过 15 分钟的短信不再触发新的声音和横幅。此规则不改变短信在时间线中的原始时间。
+- 重新配对前，旧版未绑定的云队列归入之前的接收设备。只向同一 `device_id` 补传，更新通知 token 不改变收件设备。已经在本地确认接收且超过提醒窗口的记录结束云端重试，保留去重信息。未确认的短信仍可在本地读取。
+- 需要同时更新 Android、Relay 和 iOS 才能覆盖全部路径。可在调试日志中检查 `sms_inbox_scan` 的扫描与跳过数量，以及 `sms_notification_stale`。排查时无需提交号码、短信正文或验证码。
+
+## 云端短信上传与重试
+
+注册和心跳正常时，单条短信仍可能推送失败。在「状态 → 当前连接模式」查看本次连接的上传结果，点「Push / Relay」可重新检查。只要还有失败项，就优先显示待重试条数，其他短信成功不会清掉提示。
+
+- Relay 返回 HTTP 202 和 `pushed: true` 时显示「APNs 已接受」。同一条重试后得到该回执时显示「重试成功」。这两种结果都不能证明 iPhone 已收到或解密。
+- `duplicate: true` 表示 Relay 确认重复，本次没有新推送。旧版成功回包为空或没有明确回执时显示「推送结果未知」。无法解析的回包仍按原规则重试。
+- 只有 Relay 明确返回 502 和 `APNs delivery failed` 时才提示推送失败。其他 502 也可能来自代理。自建时核对推送密钥对当前 App 的授权、通知权限、APNs 环境和主题。更换 App 标识后重新建立云端配对。验证时让两端保持联网，断开局域网和蓝牙直连，再用新短信分别检查回执和手机上的实际显示。
 
 内置 Agent 将短信提交给 Relay（`/v1/events/sms`），优先处理未失败的短信。队列不因断网时长主动丢弃，但本地最多保留 512 条，不能保证无限积压不丢失：
 
-- 只有 Relay 返回 400 且正文为明确的 `invalid incoming SMS` JSON 错误时，这条短信标为 `cloud_rejected`（不是已送达），退出云端队列，同一轮继续提交后面的。未知/代理 400 仍重试。未被本地确认的短信保留供本地读取，仍受存储容量限制。
+- 只有 Relay 返回 400 且正文精确匹配对应的 JSON 错误时，这条短信才标为 `cloud_rejected`，退出云端队列，同一轮继续提交后面的。明文只认 `invalid incoming SMS`，加密信封只认 `invalid encrypted SMS` 或 `encrypted SMS too large`。旧版 Relay 拒绝加密信封时返回的 `invalid incoming SMS` 和未知/代理 400 仍重试。未被本地确认的短信保留供本地读取，仍受存储容量限制。
 - 其他任何失败（5xx、401、409「iPhone 尚无通知 token」、429、Cloudflare 的 403/404，以及断网、超时）都不放弃：本轮立即停止，整个队列按命令通道同一套冷却暂停（无响应 3 秒起、最长 60 秒；429/5xx 15 秒起、最长 300 秒；遵守 `Retry-After`，带抖动，任何一条成功即复位）。失败的那条自己再退避 5 秒起、翻倍、最长 5 分钟；暂停结束后先提交从未失败过的短信，所以一条坏短信不会把后面的饿死。
 - 短信使用独立串行任务，每轮最多提交 10 条，不占用心跳或 HTTP 命令轮询线程。冷却从请求失败时开始计时，而非发送前。
 - 关闭云端、切换设备身份或停止服务会取消短信请求；旧配置代际的回执不能继续处理后续短信或标记送达。未提交的纯本地功能集成时仍须保留进程级 Relay 出口门禁，不能用此配置校验替代它。
 - 短信中心时间比本机快时，上传前改成本机当前时间（Relay 拒绝超前 5 分钟以上的时间）；去重编号不受影响。
 - 短信提交失败不再让 Agent 主循环进入「正在重连」：心跳、命令拉取照常进行；401 仍会触发设备记录重新注册。重试状态只在内存里，App 重启后从头计时。
 
-日志事件：`standalone_sms_upload_retry verdict=retry|stop attempt=… pause_ms=…`（`retry` 表示 Relay 有响应，`stop` 表示连不上）和 `standalone_sms_upload_dropped`，都带异常类型、HTTP 状态和 Relay 返回的原因，不含发件人、正文或短信编号。
+日志用 `standalone_sms_upload_retry`、`standalone_sms_upload_dropped` 和 `standalone_sms_upload_settled` 区分重试、拒绝和上传成功。只记录固定分类及可用的 HTTP 状态、尝试次数和暂停时间，不记录短信、标识符或回包内容。
 
 ## 运行架构
 
@@ -157,7 +180,7 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
 ## 安装与首次配置
 
 1. 安装 APK，并启动 Shizuku；无线调试重启后通常需要重新启动 Shizuku。
-2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并按页面提示设为默认电话 App。可选择授权「读取短信」作为收件箱兜底：首次授权只记录当前收件箱位置，之后仅扫描新短信；拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
+2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并按页面提示设为默认电话 App。可选择授权「读取短信」作为收件箱兜底。首次扫描范围见[短信补收与提醒](#短信补收与提醒)。拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
    `读取手机状态/号码` 权限用于把 SIM 号码显示在 iPhone 的已配对 Agent 列表；运营商未写入本机号码或拒绝号码权限时，iPhone 会显示“号码未提供”。指定默认通话卡需要电话状态权限。
 3. 小米 HyperOS 无法弹出默认电话选择页时，先在 Shizuku 中授权 AirSIM，再让 App 自动执行系统角色设置；无需手动运行 ADB 命令。
 4. **Shizuku 13.6.0 在 HyperOS 3 上存在 PCM 启动回归**：PCM 子进程会反复启动即退出，必须使用 Shizuku 13.5.4 或等待上游修复。详见 [Shizuku 13.6.0 PCM 回归](../docs/shizuku-13.6.0-pcm-regression.md)。
@@ -169,6 +192,14 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
 在 Android AirSIM「设置 → 默认通话卡」中选择「跟随系统默认」或一张已启用的 SIM/eSIM。卡槽与运营商由系统提供；号码仅在已授权且运营商提供时显示。选项本地保存，重启或覆盖安装后保留。BLE、VoWLAN、Relay 和 Android 本机拨号均使用此设置，无需联网选卡。
 
 AirSIM 使用系统 Telecom 的 `EXTRA_PHONE_ACCOUNT_HANDLE` 指定卡，不修改系统默认通话卡，也不修改默认短信卡。每次拨号重新检查账户；指定卡被停用、移除或电话状态权限被撤销时，明确报错，不自动改用其他卡。紧急呼叫仍由系统的安全路由决定，不保证使用此选项。
+
+### 测试虚拟免提的兼容上行
+
+Android 13 及以上的 Standalone 支持尝试虚拟免提。「兼容上行（实验）」默认关闭，目前仅在真我 GT5 Pro（RMX3888）和调试版三星 SM-F766U 上提供。Android 12 的 Redmi 9 仍使用原 PCM 音频桥。
+
+1. 先在原设置下测试一通远端电话。挂断后，进入「设置 → 远端通话音量与本机声音」，先打开「虚拟免提」，再打开「兼容上行（实验）」。
+2. 再次接通远端电话后，系统重定向负责接收声音，普通电话通道负责发送声音。此时会尝试静音安卓本机。请分别确认双方能听到对方、安卓本机是否仍出声，以及挂断后本机声音是否恢复。
+3. 在「状态 → Agent 自动检测」查看上一通的 N4（实际音频路径或回退）和 N8（上行写入与路由）。即使写入成功，仍需对方确认实际可听。出现单向无声时，挂断后关闭兼容上行。关闭虚拟免提也会清除此选项。
 
 ### 配置 VoBLE 蓝牙模式
 
@@ -220,6 +251,7 @@ adb install -r android-standalone/build/android/AirSIM-Android-Standalone-debug.
 - iPhone 可拨号、接听、拒接、挂断和发送 DTMF；
 - Android 与 iPhone 双向通话音频都从预期设备输出，没有回到小米本机听筒；
 - 短信发送结果以 Android 系统回执为准，并由收件方确认实际收到；
+- 让同一发件人分别向两张卡发送相同内容，检查 iPhone 保留两条记录并标明各自的接收卡。分别用两张卡回复，核对收件方看到的实际发件号码；
 - 分别测试同网 VoWLAN 与异网 Relay，通话中不切换传输路径。
 - 单独选择 VoBLE 后关闭 Wi-Fi，确认拨出、呼入和双向音频不访问 Relay；再验证三秒内同通话恢复和超时终止。
 

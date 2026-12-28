@@ -6,6 +6,9 @@ import java.nio.file.*;
 
 /** Same-boot recovery only; contains audio flags/indices, never phone or call data. */
 final class IsolationRecoveryJournal implements LocalAudioIsolationController.Store {
+    private static final int ORIGINAL = 0x41495331;
+    private static final int SINKS = 0x41495332;
+    private static final int MINIMUM_WITH_MIC = 0x41495333;
     private final Path file;
     private final String bootID;
 
@@ -38,15 +41,19 @@ final class IsolationRecoveryJournal implements LocalAudioIsolationController.St
             throw new IOException("invalid isolation recovery file");
         try (DataInputStream input = new DataInputStream(Files.newInputStream(file))) {
             int version = input.readInt();
-            if (version != 0x41495331 && version != 0x41495332) throw new IOException("invalid isolation recovery format");
+            if (version != ORIGINAL && version != SINKS && version != MINIMUM_WITH_MIC)
+                throw new IOException("invalid isolation recovery format");
             if (!bootID.equals(input.readUTF())) {
                 // The OS resets audio state on reboot; do not replay yesterday's microphone state.
                 clear();
                 return null;
             }
             try {
-                var value = new LocalAudioIsolationController.Snapshot(input.readBoolean(), input.readBoolean(),
-                        input.readInt(), input.readInt(), version == 0x41495331 || input.readBoolean());
+                boolean microphone = input.readBoolean(), muted = input.readBoolean();
+                var value = version == MINIMUM_WITH_MIC
+                        ? LocalAudioIsolationController.Snapshot.minimumWithMic(microphone, muted, input.readInt())
+                        : new LocalAudioIsolationController.Snapshot(microphone, muted, input.readInt(),
+                                input.readInt(), version == ORIGINAL || input.readBoolean());
                 if (input.read() != -1) throw new IOException("invalid isolation recovery length");
                 return value;
             } catch (IllegalArgumentException invalid) { throw new IOException("invalid isolation recovery values", invalid); }
@@ -59,10 +66,13 @@ final class IsolationRecoveryJournal implements LocalAudioIsolationController.St
             // createTempFile is owner-only on Android/Linux. Do not make a recovery file public.
             try (FileOutputStream stream = new FileOutputStream(temporary.toFile());
                     DataOutputStream output = new DataOutputStream(stream)) {
-                output.writeInt(0x41495332); output.writeUTF(bootID);
+                output.writeInt(value.minimumWithMic() ? MINIMUM_WITH_MIC : SINKS); output.writeUTF(bootID);
                 output.writeBoolean(value.microphone()); output.writeBoolean(value.streamMuted());
-                output.writeInt(value.earpiece()); output.writeInt(value.speaker());
-                output.writeBoolean(value.controlsMic());
+                if (value.minimumWithMic()) output.writeInt(value.streamVolume());
+                else {
+                    output.writeInt(value.earpiece()); output.writeInt(value.speaker());
+                    output.writeBoolean(value.controlsMic());
+                }
                 output.flush(); stream.getFD().sync();
             }
             Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

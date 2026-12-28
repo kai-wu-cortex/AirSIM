@@ -161,7 +161,8 @@ final class ShizukuBridgeManager {
         Shizuku.addBinderReceivedListenerSticky(binderReceived);
         Shizuku.addBinderDeadListener(binderDead);
         Shizuku.addRequestPermissionResultListener(permissionResult);
-        if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit);
+        if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit,
+                () -> AppConfig.handsfreeRoute(app));
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
@@ -644,11 +645,13 @@ final class ShizukuBridgeManager {
     }
 
     void refreshCallAudioVolumePolicy() {
+        // Keep the policy paired with this UI event, even if the user switches again before dispatch.
+        String policy = AppConfig.callAudioVolumePolicy(app);
         worker.execute(() -> {
             try {
-                coordinator.setOutputPolicy(AppConfig.callAudioVolumePolicy(app));
+                coordinator.setOutputPolicy(policy);
                 status = coordinator.connected() ? "音量策略已应用 · " + coordinator.lastResult() : "音量策略已保存，等待权限服务连接";
-                BridgeLog.info("call_audio_volume_policy=" + AppConfig.callAudioVolumePolicy(app));
+                BridgeLog.info("call_audio_volume_policy=" + policy);
             } catch (Exception error) {
                 status = "音量策略应用失败，请重新启动权限服务";
                 BridgeLog.error("call_audio_volume_policy_failed", error);

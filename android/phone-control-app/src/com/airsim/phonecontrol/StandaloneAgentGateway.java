@@ -140,6 +140,8 @@ final class StandaloneAgentGateway {
     }
 
     String registerPairing(String registrationJSON) throws Exception {
+        JSONObject previous = store.registration();
+        smsStore.bindLegacyCloudRecipient(previous == null ? "" : previous.optString("device_id"));
         JSONObject registration = store.saveRegistration(registrationJSON);
         ForwardingConfigStore.saveFromRegistration(context, registration);
         StandaloneAgentService.start(context);
@@ -164,7 +166,8 @@ final class StandaloneAgentGateway {
 
     void sendSMSEvent(String json) throws Exception {
         JSONObject event = new JSONObject(json);
-        var ingestion = smsStore.ingest(event, store.configured() && store.cloudEnabled(), System.currentTimeMillis());
+        String recipient = store.smsCloudRecipient();
+        var ingestion = smsStore.ingest(event, !recipient.isBlank(), System.currentTimeMillis(), recipient);
         JSONObject message = ingestion.message().put("event", "incoming_sms");
         if (ingestion.firstDelivery()) NotificationForwarder.handle(context, message);
         if (ingestion.changed()) {

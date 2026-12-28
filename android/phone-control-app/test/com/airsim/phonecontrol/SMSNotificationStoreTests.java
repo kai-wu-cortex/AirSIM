@@ -12,8 +12,10 @@ public final class SMSNotificationStoreTests {
     private static int checks;
     public static void main(String[] args) throws Exception {
         RelayEgressGate.shared.enableAfterRestore();
+        backlog();
         carrierPreviews(); carrierAmbiguity(); carrierCorrection();
         nativeFirst(); lateNative(); acknowledgedThenRestart(); repeatedAndDualSIM(); ambiguous();
+        receivingLine(); lateLineAfterAck(); sameIDOnDifferentLines();
         notificationOnly(); identicalNativeIDs(); legacySlotCollision(); distinctMessages(); failedCommit(); concurrentArrival(); localMode(); legacy(); bounded();
         System.out.println("SMSNotificationStoreTests passed: " + checks + " checks (no SMS sent)");
     }
@@ -30,6 +32,39 @@ public final class SMSNotificationStoreTests {
                                       long time, String slot) throws Exception {
         return event(id, nativeSMS, time, slot).put("sender", sender).put("content", nativeSMS
                 ? SMSNotificationFallback.unpad(body) : SMSNotificationFallback.notificationBody(body, null));
+    }
+    private static void backlog() throws Exception {
+        long now = 1_800_000_000_000L, yesterday = now - 86_400_000L;
+        var context = new Context();
+        var store = new StandaloneSMSStore(context);
+        var delayed = event("just-arrived",true,now,"SIM 1")
+                .put("timestamp",java.time.Instant.ofEpochMilli(yesterday).toString());
+        var message = store.ingest(delayed,true,now,"phone-A").message();
+        check(message.getLong("received_at_ms")==now, "BLE payload carries actual receipt, not carrier time");
+        check(!message.has("cloud_device_id"), "recipient never exposed to local payload");
+        store.ingest(event("old",true,yesterday,"SIM 1"),true,yesterday,"phone-A");
+        store.ingest(event("old-acked",true,yesterday,"SIM 2"),true,yesterday,"phone-A");
+        store.acknowledge(new JSONArray().put("old-acked"));
+        store = new StandaloneSMSStore(context.reopen());
+        check(store.localMessages().getJSONObject(0).getLong("received_at_ms")==now, "receipt persists for LAN");
+        check(store.cloudPending("phone-B",now).length()==0, "a different iPhone cannot flush an old queue");
+        var pending = store.cloudPending("phone-A",now);
+        check(pending.length()==2 && pending.getJSONObject(0).getLong("received_at_ms")==now,
+                "same iPhone can still sync offline SMS and delayed carrier receipt");
+        check(pending.getJSONObject(1).getLong("received_at_ms")==yesterday, "do not restamp backlog");
+        check(!pending.getJSONObject(0).has("cloud_device_id"), "recipient stays private");
+        check(store.localMessages().length()==2, "offline unread records retained");
+        check(!store.ingest(event("old-acked",true,yesterday,"SIM 2"),true,now,"phone-A").firstDelivery(),
+                "retired local ACK keeps its dedup ID");
+        var legacy = event("prior",true,yesterday,"SIM 1");
+        legacy.remove("sms_received_at");
+        store.ingest(legacy,true,now);
+        store.bindLegacyCloudRecipient("phone-A");
+        check(store.cloudPending("phone-B",now).length()==0, "pre-upgrade pending SMS bound before replacing pairing");
+        check(store.cloudPending("phone-A",now).length()==3, "legacy backlog retained for same phone");
+        store.acknowledge(new JSONArray().put("prior").put("just-arrived"));
+        check(store.cloudPending("phone-A",now).length()==2, "legacy ACK falls back to stored time, fresh ACK still eligible");
+        check(store.cloudPending("phone-A",now+900_001).length()==1, "no late cloud re-alert after local ACK");
     }
     private static void carrierPreviews() throws Exception {
         var store = new StandaloneSMSStore(new Context());
@@ -126,6 +161,73 @@ public final class SMSNotificationStoreTests {
         check(store.localMessages().length()==2, "two real messages survive four observations");
         check(store.localMessages().getJSONObject(1).getString("sim_slot").equals("SIM 2"), "second SIM retained");
         check(put(store,"n3",true,T+2000,T+2000,"SIM 2").firstDelivery(), "same SIM repeated body also survives");
+    }
+    private static void receivingLine() throws Exception {
+        var context = new Context();
+        var store = new StandaloneSMSStore(context);
+        var original = put(store, "preview", false, T, T, "");
+        var nativeEvent = event("broadcast", true, T, "SIM 2").put("sim_number", "+8613800000000")
+                .put("sim_sub_id", 0).put("sim_carrier", "示例电信");
+        var update = store.ingest(nativeEvent, true, T + 500);
+        check(update.changed() && !update.firstDelivery(), "native line enriches a matching preview once");
+        store = new StandaloneSMSStore(context.reopen());
+        check(!put(store, "broadcast", true, T, T + 600, "").changed(), "sparse replay cannot erase a snapshot");
+        for (var row : new JSONObject[]{update.message(), store.localMessages().getJSONObject(0),
+                                       store.cloudPending().getJSONObject(0)}) {
+            check(row.getString("delivery_id").equals(original.message().getString("delivery_id"))
+                    && row.getString("sim_slot").equals("SIM 2") && row.getInt("sim_sub_id") == 0
+                    && row.getString("sim_number").equals("+8613800000000")
+                    && row.getString("sim_carrier").equals("示例电信"), "BLE, LAN, pending sealed SMS retain the same line");
+        }
+        var unknown = store.ingest(event("unknown", true, T+6000, "").put("sim_sub_id", Integer.MAX_VALUE)
+                .put("sim_number", JSONObject.NULL).put("sim_carrier", " "), true, T+6000).message();
+        check(!unknown.has("sim_sub_id") && !unknown.has("sim_number") && !unknown.has("sim_carrier")
+                && unknown.getString("sim_slot").isEmpty(), "unknown line stays unknown");
+        check(!context.getSharedPreferences("standalone_sms", 0).getString("notification_receipts_v1", "")
+                .contains("13800000000"), "dedup ledger retains no raw subscriber number");
+    }
+    private static void lateLineAfterAck() throws Exception {
+        var context = new Context();
+        var store = new StandaloneSMSStore(context);
+        put(store, "inbox", true, T, T, "SIM 2");
+        store.markCloudSent("inbox");
+        store.acknowledge(new JSONArray().put("inbox"));
+        store = new StandaloneSMSStore(context.reopen());
+        var full = event("inbox", true, T, "SIM 2").put("sim_sub_id", 42).put("sim_number", "+8613800000000");
+        var enriched = store.ingest(full, true, T+1000);
+        check(enriched.changed() && !enriched.firstDelivery() && store.cloudPending().length() == 0
+                && enriched.message().getInt("sim_sub_id") == 42, "late snapshot corrects a local ACK without a cloud re-alert");
+        store.acknowledge(new JSONArray().put("inbox"));
+        check(!store.ingest(full.put("sim_number", "13800000000"), true, T+2000).changed(),
+                "equivalent national format is not a different line");
+        check(store.localMessages().length() == 0, "do not resurrect a repeated snapshot");
+        store.ingest(carrier("native", true, "10000", "余额", T + 3000, ""), true, T + 3000);
+        store.markCloudSent("native");
+        store.acknowledge(new JSONArray().put("native"));
+        var alias = carrier("alias", false, "中国电信", "余额", T + 3000, "SIM 2").put("sim_sub_id", 42);
+        check(!store.ingest(alias, true, T + 4000).changed(), "an alias cannot republish a pruned native SMS");
+        var actual = carrier("native", true, "10000", "余额", T + 3000, "SIM 2").put("sim_sub_id", 42);
+        check(store.ingest(actual, true, T + 5000).changed() && store.cloudPending().length() == 0,
+                "the original phone number can still enrich the acknowledged SMS");
+    }
+    private static void sameIDOnDifferentLines() throws Exception {
+        for (String key : new String[]{"sim_sub_id", "sim_number"}) {
+            var context = new Context();
+            var store = new StandaloneSMSStore(context);
+            var first = event("shared", true, T, "SIM 1").put(key, key.equals("sim_number") ? "+12025550101" : 20);
+            var second = event("shared", true, T, "SIM 1").put(key, key.equals("sim_number") ? "+12025550102" : 21);
+            store.ingest(first, true, T);
+            var separate = store.ingest(second, true, T);
+            String alias = separate.message().getString("delivery_id");
+            check(separate.firstDelivery() && !alias.equals("shared"), "same ID but different " + key + " is distinct");
+            store = new StandaloneSMSStore(context.reopen());
+            check(!store.ingest(second, true, T+100).changed() && !store.ingest(first, true, T+100).changed(),
+                    "both identities survive restart for " + key);
+            var preview = event("preview", false, T, "").put(key, second.get(key));
+            check(store.ingest(preview, true, T+200).message().getString("delivery_id").equals(alias),
+                    "cross-channel matching uses " + key);
+            check(store.localMessages().length() == 2 && store.cloudPending().length() == 2, "retain both receiving lines");
+        }
     }
     private static void ambiguous() throws Exception {
         var store=new StandaloneSMSStore(new Context());

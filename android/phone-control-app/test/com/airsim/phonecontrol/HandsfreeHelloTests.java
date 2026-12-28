@@ -38,6 +38,38 @@ public final class HandsfreeHelloTests {
         byte[] request = HandsfreeHello.duplex(peer,"id");
         check(requests[0]==1 && request.length==59 &&
                 new String(request,0,11,StandardCharsets.US_ASCII).equals("AIRSIMHF01\n"));
+        check(HandsfreeHello.Route.supportsMixed(34, true, "RMX3888", false));
+        check(HandsfreeHello.Route.supportsMixed(33, true, "rmx3888", false));
+        check(!HandsfreeHello.Route.supportsMixed(32, true, "RMX3888", true));
+        check(!HandsfreeHello.Route.supportsMixed(34, false, "RMX3888", true));
+        check(!HandsfreeHello.Route.supportsMixed(31, true, "M2004J19C", true));
+        check(!HandsfreeHello.Route.supportsMixed(34, true, "unknown", true));
+        check(!HandsfreeHello.Route.supportsMixed(36, true, "SM-F766U", false));
+        check(HandsfreeHello.Route.supportsMixed(36, true, "SM-F766U", true));
+        for (int mask = 0; mask < 8; mask++) {
+            var route = HandsfreeHello.Route.select((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0);
+            check(route == (mask == 7 ? HandsfreeHello.Route.MIXED : HandsfreeHello.Route.SYSTEM));
+        }
+        byte[] permit = new byte[48];
+        java.util.Arrays.fill(permit, (byte) 42);
+        boolean[] mixed = {true};
+        HandsfreeHello.install((id,port) -> java.util.Base64.getEncoder().encodeToString(permit),
+                () -> mixed[0] ? HandsfreeHello.Route.MIXED : HandsfreeHello.Route.SYSTEM);
+        request = HandsfreeHello.duplex(peer,"id");
+        check(request.length == 59 && new String(request,0,11,StandardCharsets.US_ASCII).equals("AIRSIMHF03\n"));
+        check(java.util.Arrays.equals(java.util.Arrays.copyOfRange(request,11,59),permit));
+        peer.local=false;
+        check(normal(peer,"id"));
+        peer.local=true;
+        check(normal(peer,""));
+        mixed[0] = false;
+        check(new String(HandsfreeHello.duplex(peer,"id"),0,11,StandardCharsets.US_ASCII).equals("AIRSIMHF01\n"));
+        HandsfreeHello.install((id,port) -> "unsupported", () -> HandsfreeHello.Route.MIXED);
+        check(normal(peer,"id"));
+        HandsfreeHello.install((id,port) -> { throw new HandsfreeHello.StaleOwner(); },
+                () -> HandsfreeHello.Route.MIXED);
+        try { HandsfreeHello.duplex(peer,"id"); throw new AssertionError("stale mixed call accepted"); }
+        catch (HandsfreeHello.StaleOwner expected) { checks++; }
         HandsfreeHello.install((id,port) -> "unsupported");
         check(normal(peer,"id"));
         HandsfreeHello.install((id,port) -> { throw new HandsfreeHello.StaleOwner(); });

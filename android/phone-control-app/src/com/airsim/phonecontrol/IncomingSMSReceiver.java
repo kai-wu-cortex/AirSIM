@@ -38,10 +38,8 @@ public final class IncomingSMSReceiver extends BroadcastReceiver {
                 long eventTimestamp = timestamp > 0 ? timestamp : System.currentTimeMillis();
                 String id = SMSDeliveryIdentity.id(StandaloneAgentStore.currentE2EKey(application),
                         sender, body, eventTimestamp);
-                JSONObject event = new JSONObject(WireJson.smsEvent(UUID.randomUUID().toString(),
-                        id, sender == null ? "" : sender, body,
-                        Instant.ofEpochMilli(eventTimestamp).toString(),
-                        LocalSubscriptions.incomingSMSSlot(intent.getExtras())));
+                JSONObject event = LocalSubscriptions.incoming(application, intent.getExtras()).event(
+                        UUID.randomUUID().toString(), id, sender, body, Instant.ofEpochMilli(eventTimestamp).toString());
                 if (RuntimeMode.isStandalone(application)) {
                     event.put("sms_source", "native").put("sms_received_at", receivedAt);
                     StandaloneAgentGateway.get(application).sendSMSEvent(event.toString());

@@ -101,6 +101,15 @@ public final class LocalOutputMuteControllerTests {
     }
 
     private static void preserveVolumeAndDeviceSelection() throws Exception {
+        for (String value : new String[]{null, "", "auto", "minimum", "preserve", "minimum_with_mic_mute",
+                "isolate", "isolate_local", "output_only", "unknown"}) {
+            check(!"minimum_with_mic_mute".equals(LocalOutputMuteController.remotePolicy(value, "samsung", "SM-S9310")),
+                    "fresh, legacy or unrecognized preference activated microphone mute");
+        }
+        check("minimum_with_mic_mute".equals(LocalOutputMuteController.remotePolicy("minimum_mic_mute", "Google", "Pixel 6")),
+                "explicit echo policy lost during selection");
+        check(LocalOutputMuteController.wireStrategy("minimum_with_mic_mute")
+                == LocalOutputMuteController.Strategy.MINIMUM_WITH_MIC_MUTE, "echo wire policy not recognized");
         check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("auto","Xiaomi","Redmi 9")), "Redmi defaults to minimum");
         check("preserve_volume".equals(LocalOutputMuteController.remotePolicy("auto","Google","Pixel 6")), "Pixel coupling");
         check("minimum_nonzero_volume".equals(LocalOutputMuteController.remotePolicy("auto","samsung","S")), "Samsung coupling");

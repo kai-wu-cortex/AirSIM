@@ -47,6 +47,17 @@ SOFTWARE.
 The source hashes and transformation details are in `PhoneRegion-source.json`.
 Region labels are offline number-prefix estimates, not a subscriber's current location or carrier.
 
+## Android local discovery
+
+The Standalone and AVF Bridge APKs use [JmDNS 3.5.10](https://github.com/jmdns/jmdns) and [SLF4J API 2.0.7](https://www.slf4j.org/) for local service discovery. The [dependency script](android/phone-control-app/mdns-dependencies.sh) pins the artifacts and checks their SHA-256 digests. Both APKs include the following license texts under `assets/third-party-mdns/`.
+
+- JmDNS — [Apache License 2.0](android/phone-control-app/assets/third-party-mdns/JmDNS-LICENSE.txt)
+- SLF4J API — [MIT License](android/phone-control-app/assets/third-party-mdns/SLF4J-LICENSE.txt), © 2004–2022 QOS.ch Sarl (Switzerland)
+
+## Paired device icons
+
+The iPhone app and Live Activity extension use 16 [device brand icons](iOS/AirSIM/Assets.xcassets/DeviceBrands) from [Simple Icons 16.41.0](https://github.com/simple-icons/simple-icons/tree/16.41.0/icons) (CC0-1.0). These marks identify paired hardware. Trademarks belong to their respective owners. Their use does not imply endorsement or affiliation.
+
 ## Service-number artwork
 
 Historical notice: v0.9.8.26 bundled iPhone and Watch service-number artwork identifying telecom, banking and courier services. That artwork and its display mapping were removed from the working source when the PR #47 UI was reverted on 2026-11-21. Brand marks belong to their respective owners; inclusion does not imply endorsement or authenticate a message sender. Sources and exact number mappings are documented in [docs/SMSCarrierIcons.md](docs/SMSCarrierIcons.md). Visual assets and display mapping were adapted from 2020cqyd/AirSIM PR #47 (b8a9bac685c4c33f5ebbc4fd641b5da7677e3086).

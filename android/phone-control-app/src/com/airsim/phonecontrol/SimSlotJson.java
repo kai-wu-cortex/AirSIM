@@ -93,6 +93,9 @@ public final class SimSlotJson {
             if (!snapshot.error().isEmpty()) return values;
             refreshSignals(context);
             String selected = DefaultCallAccount.selectedKey(context);
+            int defaultSMS;
+            try { defaultSMS = SmsManager.getDefaultSmsSubscriptionId(); }
+            catch (RuntimeException unavailable) { defaultSMS = -1; }
             for (DefaultCallAccount.Account account : snapshot.accounts()) {
                 JSONObject slot = new JSONObject()
                         .put("id", account.key())
@@ -104,8 +107,8 @@ public final class SimSlotJson {
                         .put("carrier_name", account.carrierName())
                         .put("is_embedded", account.embedded())
                         .put("is_default_voice", account.defaultVoice())
-                        .put("is_default_sms", account.defaultSms()
-                                || account.subscriptionId() == SmsManager.getDefaultSmsSubscriptionId());
+                        .put("is_default_sms", account.subscriptionId() >= 0 && account.subscriptionId() < Integer.MAX_VALUE
+                                && (account.defaultSms() || account.subscriptionId() == defaultSMS));
                 JSONObject signal = signal(context, account.subscriptionId());
                 if (signal != null) slot.put("signal", signal);
                 values.put(slot);

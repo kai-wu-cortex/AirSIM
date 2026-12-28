@@ -64,6 +64,10 @@ struct SMSMessage {
     var sender = "fixture"
     var timestamp = Date()
     var simSlot: String?
+    var receivedAtMS: Int64?
+    var simSubID: Int?
+    var simNumber: String?
+    var isOutgoing = false
 }
 enum IncomingSMSNotificationTarget {
     static func localUserInfo(for message: SMSMessage) -> [AnyHashable: Any] {
@@ -83,6 +87,22 @@ enum IncomingSMSNotificationTarget {
         let c = SMSNotificationCoordinator(defaults: defaults)
         let n = IncomingSMSNotifier(coordinator: c)
         let center = UNUserNotificationCenter.current()
+        let old = Date().addingTimeInterval(-24 * 60 * 60)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        check(SMSAlertFreshness.shouldAlert(timestamp: now.addingTimeInterval(-900), receivedAtMS: nil, now: now),
+              "15 minute boundary is inclusive")
+        check(!SMSAlertFreshness.shouldAlert(timestamp: now.addingTimeInterval(-901), receivedAtMS: 0, now: now),
+              "invalid receipt metadata falls back to the legacy timestamp")
+        check(!SMSAlertFreshness.shouldAlert(userInfo: ["timestamp": "2026-12-13T18:13:00.123Z"], now: now),
+              "delayed APNs falls back to the outer fractional timestamp")
+        check(SMSAlertFreshness.shouldAlert(userInfo: ["timestamp": "2026-12-13T18:13:00Z",
+              "received_at_ms": 1_800_000_000_000], now: now), "APNs receipt outranks delayed carrier time")
+        let oldSync = SMSMessage(id: "old-ble", sourceAgentID: "A", deliveryID: "old-ble", timestamp: old)
+        n.notify(message: oldSync, displayName: "Number", appIsActive: false)
+        let rewritten = SMSMessage(id: "old-lan", sourceAgentID: "A", deliveryID: "old-lan",
+                                   receivedAtMS: Int64(old.timeIntervalSince1970 * 1000))
+        n.notify(message: rewritten, displayName: "Number", appIsActive: false)
+        check(center.requests.isEmpty, "old sync is silent with legacy time or an explicit old receive date")
         let local = SMSMessage(id: "local-lan", sourceAgentID: "A", deliveryID: "delivery1")
         n.notify(message: local, displayName: "Contact", appIsActive: false)
         n.notify(message: .init(id: "local-ble", sourceAgentID: "A", deliveryID: "delivery1"), displayName: "Number", appIsActive: false)
@@ -112,9 +132,14 @@ enum IncomingSMSNotificationTarget {
         check(center.requests.count == 1, "system-delivered APNs without host receipt must suppress two-second fallback")
         check(c.hasPush(agentID: "A", deliveryID: "cloud"), "system-delivered APNs repairs the receipt ledger")
         center.delivered = []
+        n.notify(message: .init(id: "old-cloud", sourceAgentID: "A", deliveryID: "old-cloud", timestamp: old),
+                 displayName: "Number", appIsActive: false)
+        n.notify(message: .init(id: "aging", sourceAgentID: "A", deliveryID: "aging",
+                                timestamp: Date().addingTimeInterval(-899)), displayName: "Number", appIsActive: false)
         n.notify(message: .init(id: "lost-push", sourceAgentID: "A", deliveryID: "lost-push"), displayName: "Number", appIsActive: false)
         try? await Task.sleep(nanoseconds: 2_200_000_000)
-        check(center.requests.count == 2, "failed/misconfigured cloud delivery retains local fallback")
+        check(center.requests.count == 2 && center.requests.last?.content.userInfo["delivery_id"] as? String == "lost-push",
+              "only a fresh message may alert after waiting for APNs")
         let late = UNMutableNotificationContent()
         late.userInfo = ["event": "incoming_sms", "agent_id": "A", "delivery_id": "lost-push"]
         late.sound = .default
@@ -158,8 +183,13 @@ enum IncomingSMSNotificationTarget {
         n.notify(message: .init(id: "active", sourceAgentID: "A", deliveryID: "active"), displayName: "Number", appIsActive: true)
         check(center.requests.count == 4, "foreground sync does not create a local notification")
 
+        let delayed = SMSMessage(id: "delayed-pdu", sourceAgentID: "A", deliveryID: "delayed-pdu", timestamp: old,
+                                 receivedAtMS: Int64(Date().timeIntervalSince1970 * 1000))
+        n.notify(message: delayed, displayName: "Number", appIsActive: false)
+        check(center.requests.count == 5, "a freshly received SMS with a delayed carrier timestamp still alerts")
         // The two APNs in the Redmi case arrived eight seconds apart, but
         // the timestamps in the payloads are just two seconds apart.
+        let carrierBase = Date().addingTimeInterval(-10)
         func carrier(_ id: String, _ sender: String, _ text: String, _ seconds: Int, slot: String = "") -> UNMutableNotificationContent {
             let content = UNMutableNotificationContent()
             content.title = sender
@@ -168,7 +198,7 @@ enum IncomingSMSNotificationTarget {
             content.sound = .default
             content.userInfo = ["event": "incoming_sms", "agent_id": "redmi", "delivery_id": id,
                 "sender": sender, "content": text, "sim_slot": slot,
-                "timestamp": "2026-12-13T18:13:0\(seconds).000Z"]
+                "timestamp": ISO8601DateFormatter().string(from: carrierBase.addingTimeInterval(Double(seconds)))]
             return content
         }
         let text = "运营商回复。。"
@@ -203,6 +233,16 @@ enum IncomingSMSNotificationTarget {
             NotificationService().didReceive(.init(identifier: "remote", content: item,
                                                      trigger: UNPushNotificationTrigger())) { _ in }
         }
+        center.delivered = []
+        let stale = carrier("archived", "10000", text, -3_600)
+        receive(stale)
+        check(stale.sound == nil && stale.interruptionLevel == .passive,
+              "a cached APNs alert should appear quietly even with no previous visible notice")
+        let newReceipt = carrier("delayed", "10000", text, -3_600)
+        newReceipt.userInfo["received_at_ms"] = Int64(Date().timeIntervalSince1970 * 1_000)
+        receive(newReceipt)
+        check(newReceipt.sound != nil && newReceipt.interruptionLevel == .active,
+              "delayed carrier time does not silence a new APNs receipt")
         center.delivered = [delivered(preview, "preview-first")]
         let numeric = carrier("numeric", "10000", text, 1, slot: "SIM 2")
         receive(numeric)
@@ -232,6 +272,14 @@ enum IncomingSMSNotificationTarget {
         let next = carrier("next", "10000", text, 4)
         receive(next)
         check(next.sound != nil && !center.removed.contains("paired"), "a consumed preview cannot hide a new SMS")
+        let previousCount = center.requests.count
+        for (id, sender, subID) in [("lineA", "10000", 41), ("lineB", "中国电信", 42)] {
+            let sms = SMSMessage(id: id, sourceAgentID: "redmi", deliveryID: id,
+                                 content: "双卡同文", sender: sender, simSubID: subID)
+            n.notify(message: sms, displayName: sender, appIsActive: false)
+        }
+        check(center.requests.count == previousCount + 2,
+              "two subscriptions with missing slot labels cannot suppress each other's alerts")
         print("Notification ownership: \(count) checks passed")
     }
 }

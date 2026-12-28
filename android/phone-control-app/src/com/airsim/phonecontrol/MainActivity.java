@@ -59,6 +59,7 @@ public final class MainActivity extends Activity {
     private static final int CALL_ACCOUNT_PERMISSION_REQUEST = 104;
     private static final int SHIZUKU_SETUP_REQUEST = 105;
     private static final int DIAGNOSTIC_TXT_REQUEST = 106;
+    private static final int NEARBY_PERMISSION_REQUEST = 107;
     private static final java.util.concurrent.ExecutorService DIAGNOSTIC_WORKER = Executors.newSingleThreadExecutor();
     private static final String SHIZUKU_STARTUP_CHECKED = "shizuku_startup_checked";
     private static final String OPTIONAL_SMS_PROMPTED = "optional_sms_prompted";
@@ -132,6 +133,7 @@ public final class MainActivity extends Activity {
     private boolean agentOnline;
     private String agentDetail = "待检测";
     private boolean pushConfigured;
+    private TextView cloudSMSStatus;
     private String pushDetail = "尚未检查";
     private String pushDiagnostic = "尚未读取 Agent 的 Push 状态";
 	private boolean cloudEnabled;
@@ -150,7 +152,12 @@ public final class MainActivity extends Activity {
 
     private PairingServer pairingServer;
     private CountDownTimer pairingCountdown;
-    private String pairingCode = "";
+    private long pairingGeneration;
+    private NearbyPairingAdvertiser nearbyAdvertiser;
+    private AlertDialog nearbyDialog;
+    private LinearLayout nearbyCard;
+    private TextView nearbyStatus;
+    private TextView nearbyPermission;
     private long pairingExpiresAt;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable debugRefresh = new Runnable() {
@@ -189,6 +196,7 @@ public final class MainActivity extends Activity {
             bridge.refreshBridgeStatus();
             renderAudioCompatibility();
             refreshPrivilegeTile();
+            refreshCloudSMSStatus();
             if (currentPage == Page.SETTINGS) refreshShizukuStatus();
             return bridge.bridgeRunning();
         }, this::renderPCMStatus, new LiveStatusPoller.Scheduler() {
@@ -233,6 +241,10 @@ public final class MainActivity extends Activity {
 	@Override public void onRequestPermissionsResult(
 			int requestCode, String[] permissions, int[] grantResults) {
 		super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == NEARBY_PERMISSION_REQUEST) {
+            refreshNearbyPairing();
+            return;
+        }
         if (requestCode == LocalPhonePanel.READ_PERMISSION && localPhonePanel != null) localPhonePanel.refresh();
 		if (requestCode == 101 && !localPhonePage()) requestOptionalSMSPermission();
 		if (requestCode == 101 && hasVoBLEPermissions()) {
@@ -349,6 +361,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showPage(Page page) {
+        if (pairingServer != null) stopPairingServer();
         if (RuntimeMode.isStandalone(this) && currentPage == Page.CALLS && number != null) localDialDraft = number.getText().toString();
         if (localPhonePanel != null) { localPhonePanel.close(); localPhonePanel = null; }
         if (pcmStatusPoller != null) pcmStatusPoller.stop();
@@ -360,6 +373,7 @@ public final class MainActivity extends Activity {
         voBLEClearCredentialButton = null;
         pcmHealthTile = null;
         privilegeHealthTile = null;
+        cloudSMSStatus = null;
         shizukuStatus = null;
         privilegeChannelGroup = null;
         audioCompatibilityTitle = null;
@@ -446,6 +460,11 @@ public final class MainActivity extends Activity {
         connectionTitle.setTypeface(Typeface.DEFAULT_BOLD);
         connectionCard.addView(connectionTitle, matchWithTop(5));
         connectionCard.addView(label(connectionDetail, 13, MUTED, Gravity.START), matchWithTop(5));
+        if (RuntimeMode.isStandalone(this)) {
+            cloudSMSStatus = label("", 13, MUTED, Gravity.START);
+            connectionCard.addView(cloudSMSStatus, matchWithTop(5));
+            refreshCloudSMSStatus();
+        }
         root.addView(connectionCard, matchWithTop(12));
 
         LinearLayout bluetoothCard = card(SURFACE, 18);
@@ -865,8 +884,13 @@ public final class MainActivity extends Activity {
         volumeCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         volumeCard.addView(description("部分手机的通话音量也会影响转发给 iPhone 的声音。此设置适用于 VoWLAN、VoBLE 和使用此音频桥的云端通话。"));
         RadioGroup volumeChoices = new RadioGroup(this);
-        String[] volumeKeys = {"auto", "preserve", "minimum"};
-        String[] volumeLabels = {"自动适配", "保留通话音量 · 优先远端声音", "降低本机声音 · 最低非零音量"};
+        String[] volumeKeys = {"auto", "preserve", "minimum", "minimum_mic_mute"};
+        String[] volumeLabels = {
+                "自动适配",
+                "保留通话音量 · 优先远端声音",
+                "降低本机声音 · 最低非零音量",
+                "防回声 · 最低音量并静音本机麦克风"
+        };
         java.util.Map<Integer, String> volumeIDs = new java.util.HashMap<>();
         for (int index = 0; index < volumeKeys.length; index++) {
             RadioButton option = new RadioButton(this);
@@ -882,7 +906,7 @@ public final class MainActivity extends Activity {
             String currentChoice = AppConfig.callAudioVolumeSelection(this);
             if (choice.equals(currentChoice)) return;
             AppConfig.setCallAudioVolumeSelection(this, choice);
-            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            AirSIMInCallService.volumePreferenceChanged(this);
             volumeExplanation.setText(callAudioVolumeExplanation());
             toast("音量偏好已保存，正在应用");
         });
@@ -895,6 +919,8 @@ public final class MainActivity extends Activity {
             handsfree.setTextColor(handsfree.isEnabled() ? TEXT : MUTED);
             handsfree.setMinHeight(dp(48));
             handsfree.setChecked(AppConfig.virtualHandsfree(this));
+            volumeCard.addView(handsfree, matchWithTop(8));
+            Runnable refreshUplink = addMixedUplinkSetting(volumeCard, volumeChoices, volumeExplanation);
             handsfree.setOnCheckedChangeListener((button, enabled) -> {
                 if (enabled == AppConfig.virtualHandsfree(this)) return;
                 if (!CallRepository.callIDs().isEmpty()) {
@@ -903,13 +929,15 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 AppConfig.virtualHandsfree(this, enabled);
+                refreshUplink.run();
+                ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+                AirSIMInCallService.refreshAudioPolicy();
                 toast(enabled ? "下次远端通话将尝试系统音频重定向" : "已恢复默认 PCM 通道");
             });
-            volumeCard.addView(handsfree, matchWithTop(8));
         }
         if (RuntimeMode.isStandalone(this) && Build.VERSION.SDK_INT >= 33) {
             volumeCard.addView(description("仅已接通的远端通话尝试使用。需要系统授权和机型支持，启动不成功时尝试原 PCM 桥。"
-                    + "不会添加蓝牙设备，本机声音仍由上方选项控制。"), matchWithTop(2));
+                    + "不会添加蓝牙设备。"), matchWithTop(2));
             TextView probe = secondaryButton("检测虚拟免提支持情况");
             TextView outcome = description("");
             outcome.setVisibility(View.GONE);
@@ -1113,6 +1141,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openPairingPage() {
+        stopPairingServer();
         handler.removeCallbacks(debugRefresh);
         voBLEAuthenticationVisible = false;
         handler.removeCallbacks(voBLEAuthenticationRefresh);
@@ -1124,6 +1153,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openVoBLEAuthenticationPage() {
+        stopPairingServer();
         handler.removeCallbacks(debugRefresh);
         handler.removeCallbacks(voBLEAuthenticationRefresh);
         voBLEAuthenticationVisible = true;
@@ -1257,30 +1287,43 @@ public final class MainActivity extends Activity {
         TextView title = label("一次性配对", 30, TEXT, Gravity.START);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title, matchWithTop(8));
-        root.addView(description("让 iPhone 与三星连接同一 Wi‑Fi 或三星热点"), matchWithTop(6));
+        root.addView(description("让 iPhone 连接同一 Wi-Fi 或本机热点，再打开 AirSIM 的自动发现配对。"), matchWithTop(6));
+
+        nearbyCard = card(SURFACE, 22);
+        nearbyCard.setOrientation(LinearLayout.VERTICAL);
+        nearbyCard.setPadding(dp(18), dp(16), dp(18), dp(16));
+        nearbyStatus = label("正在准备靠近配对…", 18, PRIMARY, Gravity.START);
+        nearbyStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        nearbyCard.addView(nearbyStatus);
+        nearbyCard.addView(description("打开两台设备的蓝牙，将 iPhone 靠近并选择相同编号。核对两端弹窗中的数字后确认，无需手输配对码。"), matchWithTop(6));
+        nearbyPermission = secondaryButton("允许附近设备");
+        nearbyPermission.setVisibility(View.GONE);
+        nearbyPermission.setOnClickListener(v -> {
+            if (Build.VERSION.SDK_INT >= 31 && !hasVoBLEPermissions()) {
+                requestPermissions(new String[]{ Manifest.permission.BLUETOOTH_CONNECT,
+                        Manifest.permission.BLUETOOTH_ADVERTISE }, NEARBY_PERMISSION_REQUEST);
+            }
+        });
+        nearbyCard.addView(nearbyPermission, matchWithTop(10));
+        root.addView(nearbyCard, matchWithTop(16));
 
         LinearLayout pairingCard = card(SURFACE, 28);
         pairingCard.setOrientation(LinearLayout.VERTICAL);
         pairingCard.setGravity(Gravity.CENTER_HORIZONTAL);
         pairingCard.setPadding(dp(20), dp(24), dp(20), dp(24));
-        pairingCard.addView(label("配对码（一次性）", 14, MUTED, Gravity.CENTER));
+        pairingCard.addView(label("手动输入配对码", 14, MUTED, Gravity.CENTER));
         pairingCodeView = label(
-                MainScreenPresentation.formatPairingCode(pairingCode), 42, TEXT, Gravity.CENTER);
+                MainScreenPresentation.formatPairingCode(""), 42, TEXT, Gravity.CENTER);
         pairingCodeView.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
         pairingCodeView.setLetterSpacing(0.05f);
-        pairingCodeView.setBackground(rounded(Color.rgb(20, 32, 45), 18, BORDER, 1));
+        pairingCodeView.setBackground(rounded(BG, 18, BORDER, 1));
         pairingCodeView.setPadding(dp(18), dp(18), dp(18), dp(18));
         pairingCard.addView(pairingCodeView, matchWithTop(18));
 
-        pairingCountdownView = label("正在生成安全密钥…", 14, Color.rgb(135, 183, 238), Gravity.CENTER);
+        pairingCountdownView = label("正在生成安全密钥…", 14, MUTED, Gravity.CENTER);
         pairingCard.addView(pairingCountdownView, matchWithTop(16));
 
-        ImageView link = icon(android.R.drawable.ic_menu_share, CYAN, 92);
-        link.setPadding(dp(22), dp(22), dp(22), dp(22));
-        pairingCard.addView(link, new LinearLayout.LayoutParams(dp(112), dp(112)));
-
         pairingStatus = label("正在检查局域网并生成临时密钥…", 15, TEXT, Gravity.CENTER);
-        pairingStatus.setMaxLines(4);
         pairingCard.addView(pairingStatus, matchWithTop(10));
         root.addView(pairingCard, matchWithTop(20));
 
@@ -2086,6 +2129,10 @@ public final class MainActivity extends Activity {
             }
             case PUSH -> {
                 details = "状态：" + pushDetail + "\n" + pushDiagnostic
+                        + (RuntimeMode.isStandalone(this)
+                            ? "\n云端短信（本次检查）：" + StandaloneAgentService.smsSummary().description()
+                                + "\nAPNs 接受推送不代表 iPhone 已收到或解密短信。"
+                            : "")
                         + "\n原因：" + (agentOnline ? "请核对开关、Relay 地址、APNs token 与最近错误"
                             : "Agent 不可达时无法确认云端注册或心跳");
                 keywords = new String[]{"push", "relay", "pairing"};
@@ -2235,14 +2282,14 @@ public final class MainActivity extends Activity {
     }
 
     private void startPairing() {
-        stopPairingServer();
         if (pairingStatus != null) pairingStatus.setText("正在检查局域网并生成临时密钥…");
+        final long generation = pairingGeneration;
         pairingServer = new PairingServer(this, new PairingServer.Listener() {
             @Override public void onStarted(String code, String address, long expiresAtMillis) {
                 BridgeLog.info("pairing_started address=" + address + " expires_at=" + expiresAtMillis);
-                pairingCode = code;
-                pairingExpiresAt = expiresAtMillis;
-                runOnUiThread(() -> {
+                handler.post(() -> {
+                    if (generation != pairingGeneration) return;
+                    pairingExpiresAt = expiresAtMillis;
                     if (pairingCodeView != null) pairingCodeView.setText(
                             MainScreenPresentation.formatPairingCode(code));
                     if (pairingStatus != null) {
@@ -2253,11 +2300,55 @@ public final class MainActivity extends Activity {
                 });
             }
 
+            @Override public void onNearbyAvailable(String sessionID, int port, long expiresAtMillis) {
+                handler.post(() -> {
+                    if (generation != pairingGeneration) return;
+                    nearbyAdvertiser = new NearbyPairingAdvertiser(MainActivity.this, sessionID, port,
+                            expiresAtMillis, (active, statusText) -> {
+                        if (generation != pairingGeneration || pairingServer == null) return;
+                        boolean enabled = active && nearbyPageVisible();
+                        pairingServer.setNearbyEnabled(enabled);
+                        nearbyStatus.setText(statusText);
+                        nearbyStatus.setTextColor(enabled ? PRIMARY : MUTED);
+                        if (active && !enabled) nearbyAdvertiser.pause();
+                    });
+                    refreshNearbyPairing();
+                });
+            }
+
+            @Override public void onNearbyConfirmation(String digits, java.util.function.Consumer<Boolean> respond) {
+                handler.post(() -> {
+                    if (generation != pairingGeneration || !nearbyReady() || nearbyDialog != null) {
+                        respond.accept(false);
+                        return;
+                    }
+                    confirmNearbyPairing(digits, respond);
+                });
+            }
+
+            @Override public void onNearbyDismissed() {
+                handler.post(() -> {
+                    if (generation == pairingGeneration) dismissNearbyDialog();
+                });
+            }
+
+            @Override public void onNearbyFinished() {
+                handler.post(() -> {
+                    if (generation != pairingGeneration) return;
+                    endNearbyPairing();
+                    cancelPairingCountdown();
+                    pairingCodeView.setText("--- ---");
+                    pairingCountdownView.setText("正在保存配对…");
+                });
+            }
+
             @Override public void onSaved(boolean localMode, boolean smsKeySaved, boolean gatewayListening) {
                 BridgeLog.info("pairing_completed local=" + localMode + " sms_key=" + smsKeySaved
                         + " gateway_listening=" + gatewayListening);
-                runOnUiThread(() -> {
+                handler.post(() -> {
+                    if (generation != pairingGeneration) return;
                     cancelPairingCountdown();
+                    endNearbyPairing();
                     if (pairingCodeView != null) {
                         pairingCodeView.setText("本机已保存配对");
                         pairingCodeView.setTextSize(28);
@@ -2271,8 +2362,11 @@ public final class MainActivity extends Activity {
 
             @Override public void onFailed(String message) {
                 BridgeLog.error("pairing_failed", new IllegalStateException(message));
-                runOnUiThread(() -> {
+                handler.post(() -> {
+                    if (generation != pairingGeneration) return;
                     cancelPairingCountdown();
+                    endNearbyPairing();
+                    pairingCodeView.setText("--- ---");
                     if (pairingCountdownView != null) pairingCountdownView.setText("配对窗口已关闭");
                     if (pairingStatus != null) pairingStatus.setText("配对失败：" + message);
                 });
@@ -2281,17 +2375,86 @@ public final class MainActivity extends Activity {
         pairingServer.start();
     }
 
+    private boolean nearbyPageVisible() {
+        return resumed && !isFinishing() && !isDestroyed() && nearbyCard != null && nearbyCard.isShown()
+                && (hasWindowFocus() || (nearbyDialog != null && nearbyDialog.isShowing()))
+                && !VoWLANGatewayService.busyForPairing() && hasVoBLEPermissions();
+    }
+
+    private boolean nearbyReady() {
+        return nearbyAdvertiser != null && nearbyAdvertiser.isActive() && nearbyPageVisible();
+    }
+
+    private void refreshNearbyPairing() {
+        if (nearbyAdvertiser == null) return;
+        nearbyPermission.setVisibility(hasVoBLEPermissions() ? View.GONE : View.VISIBLE);
+        if (nearbyPageVisible()) {
+            nearbyAdvertiser.refresh();
+            return;
+        }
+        pauseNearbyPairing();
+        nearbyStatus.setText(!hasVoBLEPermissions() ? "靠近配对需要附近设备权限"
+                : VoWLANGatewayService.busyForPairing() ? "通话结束后可靠近配对" : "靠近配对已暂停");
+        nearbyStatus.setTextColor(MUTED);
+    }
+
+    private void confirmNearbyPairing(String digits, java.util.function.Consumer<Boolean> respond) {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("确认与附近的 iPhone 配对？")
+                .setMessage("请核对 iPhone 上的数字\n\n" + MainScreenPresentation.formatPairingCode(digits)
+                        + "\n\n配对后该设备可使用本机通话和短信。数字不一致或并非你发起的请求，请拒绝。")
+                .setNegativeButton("拒绝", null)
+                .setPositiveButton("数字一致，配对", (d, which) -> {
+                    if (nearbyDialog != d) return;
+                    boolean approved = nearbyReady() && nearbyDialog.getWindow().getDecorView().hasWindowFocus();
+                    nearbyDialog = null;
+                    respond.accept(approved);
+                }).create();
+        dialog.setOnDismissListener(d -> {
+            if (nearbyDialog == d) {
+                nearbyDialog = null;
+                respond.accept(false);
+            }
+        });
+        nearbyDialog = dialog;
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+        dialog.getWindow().getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(focused -> {
+            if (!focused && nearbyDialog == dialog && dialog.isShowing()) pauseNearbyPairing();
+        });
+    }
+
+    private void dismissNearbyDialog() {
+        AlertDialog dialog = nearbyDialog;
+        nearbyDialog = null;
+        if (dialog != null) dialog.dismiss();
+    }
+
+    private void pauseNearbyPairing() {
+        if (nearbyAdvertiser != null) nearbyAdvertiser.pause();
+        dismissNearbyDialog();
+    }
+
+    private void endNearbyPairing() {
+        pauseNearbyPairing();
+        nearbyAdvertiser = null;
+        if (nearbyCard != null) nearbyCard.setVisibility(View.GONE);
+    }
+
     private void startPairingCountdown() {
         cancelPairingCountdown();
         long remaining = Math.max(0, pairingExpiresAt - System.currentTimeMillis());
         pairingCountdown = new CountDownTimer(remaining, 1_000) {
             @Override public void onTick(long millisUntilFinished) {
+                refreshNearbyPairing();
                 long seconds = millisUntilFinished / 1_000;
                 if (pairingCountdownView != null) pairingCountdownView.setText(
                         String.format(java.util.Locale.CHINA, "%02d:%02d 后失效", seconds / 60, seconds % 60));
             }
 
             @Override public void onFinish() {
+                endNearbyPairing();
+                pairingCodeView.setText("--- ---");
                 if (pairingCountdownView != null) pairingCountdownView.setText("配对窗口已失效");
             }
         }.start();
@@ -2303,7 +2466,9 @@ public final class MainActivity extends Activity {
     }
 
     private void stopPairingServer() {
+        pairingGeneration++;
         cancelPairingCountdown();
+        endNearbyPairing();
         PairingServer active = pairingServer;
         pairingServer = null;
         if (active != null) {
@@ -2335,8 +2500,48 @@ public final class MainActivity extends Activity {
         return NetworkSettings.isUsablePort(value) ? value : -1;
     }
 
+    private Runnable addMixedUplinkSetting(LinearLayout card, RadioGroup volumeChoices, TextView explanation) {
+        if (!AppConfig.supportsMixedUplink(this)) return () -> {};
+        Switch mixed = new Switch(this);
+        mixed.setText("兼容上行（实验）");
+        mixed.setMinHeight(dp(48));
+        card.addView(mixed, matchWithTop(4));
+        card.addView(description("需先开启虚拟免提。接通后使用系统重定向接收、普通电话通道发送，并尝试静音安卓麦克风、听筒和扬声器。"
+                + "部分机型仍可能出声或单向无声，请先双向听测，异常时挂断并关闭此项。"), matchWithTop(2));
+        Runnable refresh = () -> {
+            boolean active = AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED;
+            mixed.setEnabled(AppConfig.virtualHandsfree(this));
+            mixed.setTextColor(mixed.isEnabled() ? TEXT : MUTED);
+            mixed.setChecked(active);
+            for (int i = 0; i < volumeChoices.getChildCount(); i++)
+                volumeChoices.getChildAt(i).setEnabled(!active);
+            volumeChoices.setAlpha(active ? 0.5f : 1f);
+            explanation.setText(callAudioVolumeExplanation());
+        };
+        refresh.run();
+        mixed.setOnCheckedChangeListener((button, enabled) -> {
+            if (enabled == (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)) return;
+            if (!CallRepository.callIDs().isEmpty()) {
+                refresh.run();
+                toast("请在通话结束后切换兼容上行");
+                return;
+            }
+            AppConfig.mixedUplink(this, enabled);
+            refresh.run();
+            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            AirSIMInCallService.refreshAudioPolicy();
+            toast(enabled ? "下次远端通话将尝试兼容上行" : "已恢复原音量设置和系统重定向");
+        });
+        return refresh;
+    }
+
     private String callAudioVolumeExplanation() {
-        boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
+        if (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)
+            return "兼容上行已开启。关闭后会恢复上方音量设置。";
+        String policy = AppConfig.callAudioVolumePolicy(this);
+        if ("minimum_with_mic_mute".equals(policy))
+            return "远端接管通话后，将安卓通话音量降至最低非零档并静音本机麦克风。通话结束后自动恢复。若对方听不到你说话，请切回「自动适配」。";
+        boolean preserve = "preserve_volume".equals(policy);
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
                 ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";
         return auto + (preserve
@@ -2530,6 +2735,20 @@ public final class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         return "";
+    }
+
+    private void refreshCloudSMSStatus() {
+        if (cloudSMSStatus == null) return;
+        var summary = StandaloneAgentService.smsSummary();
+        if (summary.equals(cloudSMSStatus.getTag())) return;
+        cloudSMSStatus.setTag(summary);
+        boolean visible = summary.result() != CloudSMSStatus.Result.NONE;
+        cloudSMSStatus.setVisibility(visible ? View.VISIBLE : View.GONE);
+        cloudSMSStatus.setText(visible ? "云端短信 · " + summary.description() : "");
+        if (visible) {
+            cloudSMSStatus.setTextColor(summary.retrying() > 0 || summary.result() == CloudSMSStatus.Result.REJECTED
+                    ? WARNING : MUTED);
+        }
     }
 
     private void refreshPrivilegeTile() {
@@ -2746,9 +2965,16 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) refreshNearbyPairing();
+        else if (nearbyDialog == null) pauseNearbyPairing();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        refreshNearbyPairing();
         if (localPhonePanel != null) localPhonePanel.resume();
         if (hasVoBLEPermissions()) {
             com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
@@ -2766,6 +2992,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        pauseNearbyPairing();
         if (localPhonePanel != null) localPhonePanel.pause();
         if (appUpdates != null) appUpdates.pause();
         if (pcmStatusPoller != null) pcmStatusPoller.stop();

@@ -50,6 +50,13 @@
 - `/v1/calls/:uuid/connect`、`/v1/devices/:deviceID/commands/connect`：已认证 WebSocket。
 - `GET /healthz`、`GET /dashboard`：健康检查和运维界面。
 
+### 短信提醒与离线补收
+
+`/v1/events/sms` 保留原短信 `timestamp`。新版 Android 同时上报可选的 `received_at_ms`，表示安卓实际收到短信的 Unix 毫秒时间。缺失、无效或超前超过 5 分钟的收件时间回退到原短信时间。明文和端到端加密短信共用同一规则。
+
+- 收件后 15 分钟内使用 `alert`。重试时重新核对时间。超过窗口只发送 `background` 静默更新，不带提示音或通知文案。两种方式共用同一去重记录。
+- Dashboard 的短信事件按 `alert` 和 `background` 区分。事件时间表示 Relay 处理推送的时间。成功仅代表 APNs 接受请求，不能推断 iPhone 展示时间或真实收件时间。iOS 可能延迟或省略后台更新，未在本地确认的记录可在下次本地连接时补收。
+
 数据职责如下：
 
 - `DEVICES` KV：设备与状态的容灾镜像、短期 Relay 数据。
@@ -387,6 +394,14 @@ npx wrangler tail
 ```
 
 日志不得记录 `.p8`、完整 APNs token、设备 Secret、完整电话号码或媒体内容。
+
+### 云端通话单向无声排查
+
+Worker 和 ECS 自建版共用 `CallMediaSession`。按通话 UUID 前 8 位 `call_tag` 和时间关联 `call_control_trace`、`call_media_stats`。有媒体流量时约每 5 秒输出一次增量统计，媒体归属变更、连接断开或出错时补报当前窗口。计数仅保存在内存中，休眠或重启后会重置。
+
+- `uplink` 指 iPhone 或 Watch 发往 Agent，`downlink` 指 Agent 发往客户端。`rx_frames` 和 `tx_frames` 分别统计 Relay 收到和成功交给本地 WebSocket 发送的 PCM 帧数。`rx_bytes` 和 `tx_bytes` 按每帧 320 字节计算，排除 ASPM 包头。静音帧也计数。接听前同时转发到多个终端时，发送数可高于接收数。
+- 若下行正常、上行 `packets` 为 0，检查客户端采集及网络。若有包但 `invalid` 非零，检查帧大小和包头。若收到有效 PCM 却没有转发，检查 `no_owner`（未取得归属）、`wrong_owner`（其他终端已接听）、`no_peer`（对端没连接）或 `write_failed`（本地发送失败）。
+- `owner` 表示本窗口的媒体归属，`claimed` 和 `inherited` 分别统计取得归属和重连继承的次数。上行 `tx_bytes` 大于 0 仍需对照 Agent 收包及音频桥写入日志确认实际送达。
 
 ## 10. 安全与回滚
 

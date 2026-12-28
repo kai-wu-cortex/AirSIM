@@ -13,6 +13,7 @@ public final class CaptureAuditCompatTests {
     private static AudioRecord recorder() {
         AudioRecord.starts = 0;
         AudioRecord.auditFailure = AudioRecord.unrelatedFailure = AudioRecord.retryFailure = false;
+        AudioRecord.android17Frames = false;
         Build.MANUFACTURER = "HONOR";
         Build.VERSION.SDK_INT = 36;
         return new AudioRecord(3, 8000, 1, 2, 320);
@@ -37,6 +38,11 @@ public final class CaptureAuditCompatTests {
             check(AudioRecord.starts == 1 && r.getAudioSource() == 3, "other OEM unaffected");
             r.release();
         }
+        r = recorder(); Build.VERSION.SDK_INT = 37; AudioRecord.auditFailure = AudioRecord.android17Frames = true;
+        PhoneAudioBridge.startRecordingCompat(r, 0);
+        check(AudioRecord.starts == 2 && r.getRecordingState() == 3, "Android 17 audit retries once");
+        r.release();
+
         r = recorder(); Build.VERSION.SDK_INT = 35; AudioRecord.auditFailure = true;
         try { PhoneAudioBridge.startRecordingCompat(r, 0); throw new AssertionError("must fail"); }
         catch (NullPointerException expected) {}

@@ -90,12 +90,16 @@ final class AppSettings: ObservableObject {
     @Published var language: AppLanguage {
         didSet { UserDefaults.standard.set(language.rawValue, forKey: L10n.languageKey) }
     }
+    @Published var hideUnknownSIMInRecents: Bool {
+        didSet { UserDefaults.standard.set(hideUnknownSIMInRecents, forKey: "airsim.recents.hide-unknown-sim") }
+    }
 
     init() {
         let defaults = UserDefaults.standard
         theme = AppTheme(rawValue: defaults.string(forKey: "airsim.ui-theme") ?? "sky") ?? .sky
         appearance = AppAppearance(rawValue: defaults.string(forKey: L10n.appearanceKey) ?? "") ?? .system
         language = AppLanguage(rawValue: defaults.string(forKey: L10n.languageKey) ?? "") ?? .system
+        hideUnknownSIMInRecents = defaults.object(forKey: "airsim.recents.hide-unknown-sim") as? Bool ?? true
     }
 }
 
@@ -117,10 +121,19 @@ enum L10n {
 
     private static let english: [String: String] = [
         "全部": "All", "未接来电": "Missed", "搜索号码": "Search numbers",
+        "隐藏未知 SIM 提示": "Hide Unknown SIM Notices",
+        "列表省略缺失信息和当前可用卡片，通话详情仍显示完整信息。": "Hide missing details and alternative SIMs in Recents. Call details still show all available information.",
         "%d 次通话": "%d calls", "信息 · 短信": "Text Message",
         "拨号": "Dial", "最近": "Recents", "最近通话": "Recents", "短信": "Messages", "联系人": "Contacts", "通讯录": "Contacts", "设置": "Settings",
         "输入号码": "Enter number", "接听": "Accept", "拒接": "Decline", "挂断": "End", "静音": "Mute",
         "取消静音": "Unmute", "扬声器": "Speaker", "录音": "Record", "停止录音": "Stop Recording", "通话中": "On Call",
+        "通话录音": "Call Recordings", "录音中": "Recording", "录音已保存": "Recording saved",
+        "此 iPhone 尚未接入双向通话音频，暂时无法录音。": "Recording requires two-way call audio on this iPhone.",
+        "未收到通话音频，没有保存录音。": "No call audio was received. No recording was saved.",
+        "录音保存失败，请检查 iPhone 可用空间。": "Recording could not be saved. Check iPhone storage.",
+        "无法开始录音，请检查 iPhone 可用空间。": "Could not start recording. Check iPhone storage.",
+        "录制双方通话并保存到此 iPhone": "Record both sides of the call and save on this iPhone",
+        "停止并保存到最近通话中的通话录音": "Stop and save to Call Recordings in Recents",
         "等待接听": "Waiting", "正在重连": "Reconnecting", "暂无通话记录": "No Recents", "新信息": "New Message", "收件人": "To",
         "短信内容": "Message", "发送": "Send", "已发送": "Sent", "取消": "Cancel", "刷新": "Refresh", "暂无短信": "No Messages",
         "读取后自动清理模块短信": "Auto-clean module SMS after reading", "清空全部短信": "Clear all SMS",
@@ -136,6 +149,18 @@ enum L10n {
         "发送 AT": "Send AT", "外观": "Appearance", "显示模式": "Display Mode", "语言": "Language", "跟随系统": "Follow System",
         "浅色": "Light", "深色": "Dark", "模块代理": "Module Agent", "在线": "Online", "离线": "Offline",
         "未查看": "Unseen", "标为已读": "Mark as Read", "全部标为已读": "Mark All as Read",
+        "全部已读": "Read All", "已读": "Read", "刷新短信": "Refresh Messages",
+        "将全部未接来电标为已读": "Mark All Missed Calls as Read", "选择通话记录": "Select Calls",
+        "没有未读的未接来电": "No unread missed calls",
+        "已将 %d 通未接来电标为已读": "Missed calls marked as read: %d",
+        "未能保存已读状态，请重试": "Couldn’t save read status. Try again.",
+        "暂无未接来电": "No missed calls", "未找到匹配号码": "No matching numbers",
+        "通话记录筛选": "Filter calls",
+        "全选": "Select All", "取消全选": "Deselect All", "部分已选": "Partially Selected",
+        "删除全部记录": "Delete All Calls", "删除 %d 条记录": "Delete %d Calls",
+        "删除该号码的全部本机通话记录？": "Delete all local calls for this number?",
+        "删除所选本机通话记录？": "Delete the selected local calls?",
+        "仅删除此 iPhone 的通话记录，已保存的录音和安卓系统记录会保留。": "This removes calls from this iPhone only. Saved recordings and Android call history are kept.",
         "%d 条未读短信": "%d unread messages",
         "未接": "Missed", "呼入": "Incoming", "呼出": "Outgoing", "处理中": "Working", "保存": "Save",
         "删除": "Delete", "切换": "Switch", "重命名": "Rename", "错误": "Error",

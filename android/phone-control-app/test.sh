@@ -351,10 +351,13 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkRecoveryGate.java \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANAdvertisementEpoch.java \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANGatewaySet.java \
+  "$ROOT"/src/com/airsim/phonecontrol/VoWLANListenerPlan.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VoWLANListenerPlanTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoWLANGatewaySetTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoWLANNetworkRecoveryTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANNetworkRecoveryTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANGatewaySetTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VoWLANListenerPlanTests
 
 # Compile the actual executor against Android; replace only the telephony boundary at runtime.
 ANDROID_JAR="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}/platforms/android-35/android.jar"
@@ -442,3 +445,6 @@ sh "$ROOT/test-native-messaging.sh"
 
 # Exercise the actual timer and the final queued Telecom action, not the scheduling stub.
 sh "$ROOT/test-hangup-guard.sh"
+
+JAVA_HOME="$JAVA_HOME" sh "$ROOT/test-local-discovery.sh"
+JAVA_HOME="$JAVA_HOME" sh "$ROOT/test-nearby-pairing.sh"

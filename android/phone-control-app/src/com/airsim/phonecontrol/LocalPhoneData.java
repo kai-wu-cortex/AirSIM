@@ -38,7 +38,7 @@ final class LocalPhoneData {
                     cursor.getLong(3),
                     type,
                     cursor.getInt(5) != 0 || (!DefaultSMSRole.held(context) && read.contains(id)),
-                    cursor.getInt(6),
+                    cursor.isNull(6) ? -1 : cursor.getInt(6),
                     type == 5
                         ? "failed"
                         : type == 4 || type == 6
@@ -89,15 +89,5 @@ final class LocalPhoneData {
                   cursor.getLong(5)));
     }
     return rows;
-  }
-
-  static String simLabel(Context context, int subscription) {
-    if (subscription < 0) return "";
-    try {
-      int slot = android.telephony.SubscriptionManager.getSlotIndex(subscription);
-      return slot < 0 ? "" : "SIM " + (slot + 1);
-    } catch (RuntimeException ignored) {
-      return "";
-    }
   }
 }

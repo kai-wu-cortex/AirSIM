@@ -225,7 +225,7 @@ public final class LocalSMSActivity extends Activity {
   private void chooseSIM() {
     DefaultCallAccount.Snapshot snapshot = DefaultCallAccount.snapshot(this);
     List<DefaultCallAccount.Account> accounts = new ArrayList<>();
-    for (var a : snapshot.accounts()) if (a.subscriptionId() >= 0) accounts.add(a);
+    for (var a : snapshot.accounts()) if (DefaultCallAccount.validSubscription(a.subscriptionId())) accounts.add(a);
     String[] choices = new String[accounts.size() + 1];
     choices[0] = "系统默认短信卡";
     int selected = simKey.isEmpty() ? 0 : -1;
@@ -363,6 +363,13 @@ public final class LocalSMSActivity extends Activity {
           }
           Collections.sort(
               selected, Comparator.comparingLong(LocalPhonePresentation.Message::date));
+          // Resolve each distinct provider subscription once on the reader
+          // thread. An inactive or placeholder ID must not map to the default.
+          Map<Integer, String> labels = new TreeMap<>();
+          for (var message : selected) {
+            labels.computeIfAbsent(message.subscription(),
+                id -> LocalSubscriptions.incoming(this, id).slot());
+          }
           final String error = failure;
           runOnUiThread(
               () -> {
@@ -391,7 +398,7 @@ public final class LocalSMSActivity extends Activity {
                       }
                     });
                 recoverPending(selected);
-                render(selected);
+                render(selected, labels);
               });
         });
   }
@@ -409,8 +416,8 @@ public final class LocalSMSActivity extends Activity {
       }
   }
 
-  private void render(List<LocalPhonePresentation.Message> rows) {
-    String key = rows.toString();
+  private void render(List<LocalPhonePresentation.Message> rows, Map<Integer, String> labels) {
+    String key = rows.toString() + labels;
     if (key.equals(signature)) return;
     boolean initial = signature.isEmpty();
     boolean atBottom = scroll.getScrollY() + scroll.getHeight() >= messages.getHeight() - dp(80);
@@ -452,7 +459,7 @@ public final class LocalSMSActivity extends Activity {
       LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
       bp.topMargin = dp(6);
       row.addView(bubble, bp);
-      String slot = LocalPhoneData.simLabel(this, m.subscription());
+      String slot = labels.getOrDefault(m.subscription(), "");
       String label =
           incoming
               ? slot
@@ -504,7 +511,8 @@ public final class LocalSMSActivity extends Activity {
           simKey.isEmpty()
               ? SubscriptionManager.getDefaultSmsSubscriptionId()
               : DefaultCallAccount.smsSubscription(DefaultCallAccount.snapshot(this), simKey);
-      if (subscription < 0) throw new IllegalStateException("请先在系统选择默认短信 SIM，或选择本次短信 SIM");
+      if (!DefaultCallAccount.validSubscription(subscription))
+        throw new IllegalStateException("请先在系统选择默认短信 SIM，或选择本次短信 SIM");
       id =
           store.reserve(
               recipient,

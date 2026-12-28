@@ -20,7 +20,9 @@ public final class RemoteCallMuteLifecycleTests {
             destroyRestoresOriginalVolume();
             queuedRefreshCannotRemuteAfterDestroy();
         } finally { AppConfig.volumePolicy = "minimum_nonzero_volume"; }
-        dialingWaitsForAnswerBeforeReducingSamsungOutput();
+        dialingWaitsForAnsweredOwnership();
+        echoPolicyRequiresAnsweredOwnership();
+        switchingToEchoCannotReuseAnEarlierMute();
         ordinaryCallsStayAudible();
         routeChangePreservesUserCaptureVolume();
         for (String mode : new String[]{"remote_silent", "local_and_push"}) {
@@ -208,7 +210,7 @@ public final class RemoteCallMuteLifecycleTests {
         try (Fixture f = new Fixture(Call.STATE_DIALING)) {
             Object owner = new Object();
             RemoteAudioSessionRegistry.setCloud(owner, true, f.id);
-            check(f.audio.volume == 6 && !f.audio.muted, "dialing alone must preserve Samsung volume");
+            check(f.audio.volume == 6 && !f.audio.muted, "dialing alone must preserve call volume");
             f.call.setStateForTest(Call.STATE_ACTIVE);
             check(f.audio.volume == 1 && !f.audio.muted && manager.output.isVerifiedMinimum(),
                     "answered remote-owned call must lower the actual stream index, not claim mute");
@@ -221,16 +223,64 @@ public final class RemoteCallMuteLifecycleTests {
         passed++;
     }
 
-    private static void dialingWaitsForAnswerBeforeReducingSamsungOutput() {
+    private static void dialingWaitsForAnsweredOwnership() {
         try (Fixture f = new Fixture(Call.STATE_DIALING)) {
             Object owner = new Object();
             RemoteAudioSessionRegistry.setCloud(owner, true, f.id);
             check(!f.audio.muted && f.audio.volume == 6,
-                    "prepared remote audio must not lower Samsung output before the call is answered");
+                    "prepared remote audio must not lower output before the call is answered");
             f.call.setStateForTest(Call.STATE_ACTIVE);
             check(f.audio.muted, "answered remote audio may apply the selected suppression strategy");
             RemoteAudioSessionRegistry.setCloud(owner, false, "");
             check(!f.audio.muted && f.audio.volume == 6, "media loss must restore the original output");
+        }
+        passed++;
+    }
+
+    private static void echoPolicyRequiresAnsweredOwnership() {
+        String original = android.os.Build.MANUFACTURER;
+        AppConfig.volumePolicy = "minimum_with_mic_mute";
+        try {
+            android.os.Build.MANUFACTURER = "Xiaomi";
+            dialingWaitsForAnsweredOwnership();
+            ordinaryCallsStayAudible();
+            ringingIsNotAnsweredOwnership();
+            for (String transport : new String[]{"vowlan", "voble", "cloud"})
+                remoteLifecycle("remote_silent", transport);
+            extraNativeCallRestoresOutput();
+            disconnectingRetainsUntilRemoval();
+            destroyRestoresOriginalVolume();
+        } finally {
+            android.os.Build.MANUFACTURER = original;
+            AppConfig.volumePolicy = "minimum_nonzero_volume";
+        }
+    }
+
+    private static void switchingToEchoCannotReuseAnEarlierMute() {
+        String original = android.os.Build.MANUFACTURER;
+        android.os.Build.MANUFACTURER = "Xiaomi";
+        try (Fixture f = new Fixture(Call.STATE_DIALING)) {
+            Object owner = new Object();
+            RemoteAudioSessionRegistry.setCloud(owner, true, f.id);
+            check(f.audio.muted, "ordinary output reduction should already own the ringing tone");
+            AppConfig.volumePolicy = "minimum_with_mic_mute";
+            AirSIMInCallService.volumePreferenceChanged(f.service);
+            check(!ShizukuBridgeManager.INSTANCE.mutedAtPolicyChange && !f.audio.muted,
+                    "dialing intent was replayed as microphone mute during a preference change");
+            AppConfig.volumePolicy = "minimum_nonzero_volume";
+            AirSIMInCallService.volumePreferenceChanged(f.service);
+            check(f.audio.muted, "switching back should resume output-only reduction");
+            f.call.setStateForTest(Call.STATE_ACTIVE);
+            f.call.setStateForTest(Call.STATE_DISCONNECTING);
+            check(f.audio.muted, "expected a short output tail");
+            AppConfig.volumePolicy = "minimum_with_mic_mute";
+            AirSIMInCallService.volumePreferenceChanged(f.service);
+            check(!ShizukuBridgeManager.INSTANCE.mutedAtPolicyChange && !f.audio.muted,
+                    "an old output tail must not acquire a new microphone policy");
+            RemoteAudioSessionRegistry.setCloud(owner, false, "");
+        } finally {
+            android.os.Build.MANUFACTURER = original;
+            AppConfig.volumePolicy = "minimum_nonzero_volume";
         }
         passed++;
     }

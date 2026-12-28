@@ -29,6 +29,7 @@ final class VoBLEAudioEngine: ObservableObject {
     private var playbackQueue = PlaybackQueueTracker(maximumFrames: 480)
     private var pendingCapture = Data()
     private var muted = false
+    private(set) var recordingTap = CallRecordingTap()
     private(set) var receiveOnly = false
     private var captureInstalled = false
     var onEarlyPlayback: (() -> Void)?
@@ -98,7 +99,10 @@ final class VoBLEAudioEngine: ObservableObject {
         encoder?.setMuted(value)
     }
 
-    func stop() {
+    func stop(preservingMute: Bool = false) {
+        recordingTap.finish()
+        recordingTap = CallRecordingTap()
+        if !preservingMute { muted = false }
         let deactivateAppSession = gate.appAudioSessionActive
         let fields = ["app_owned_session": String(deactivateAppSession),
                       "callkit_audio_active": String(gate.callKitAudioActive),
@@ -146,7 +150,11 @@ final class VoBLEAudioEngine: ObservableObject {
             try installInputTap(input, nil) {
                 [weak self, weak encoder] buffer, _ in
                 guard let encoded = encoder?.encode(buffer), !encoded.isEmpty else { return }
-                Task { @MainActor [weak self] in self?.acceptCaptured(encoded) }
+                let capturedAt = ProcessInfo.processInfo.systemUptime
+                Task { @MainActor [weak self, weak encoder] in
+                    guard let self, let encoder, self.running, self.encoder === encoder else { return }
+                    self.acceptCaptured(encoded, at: capturedAt)
+                }
             }
             captureInstalled = true
             inputRate = inputFormat.sampleRate
@@ -220,11 +228,13 @@ final class VoBLEAudioEngine: ObservableObject {
         }
     }
 
-    private func acceptCaptured(_ data: Data) {
+    private func acceptCaptured(_ data: Data, at capturedAt: TimeInterval) {
         guard !receiveOnly else { return }
+        recordingTap.append(data, side: .uplink, at: capturedAt)
         pendingCapture.append(data)
         while pendingCapture.count >= 320 {
-            transport.enqueueCapturedPCM(Data(pendingCapture.prefix(320)))
+            let frame = Data(pendingCapture.prefix(320))
+            transport.enqueueCapturedPCM(frame)
 #if DEBUG
             capturedFrames += 1
 #endif
@@ -258,6 +268,7 @@ final class VoBLEAudioEngine: ObservableObject {
             }
         }
         guard playbackQueue.reserve(frames: samples) else { return }
+        if !receiveOnly { recordingTap.append(frame.pcm, side: .downlink) }
         let generation = playbackGeneration
         VoBLEPlaybackScheduling.schedule(buffer, on: player) {
             [weak self] in

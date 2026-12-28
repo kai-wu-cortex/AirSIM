@@ -117,7 +117,7 @@ public final class AgentWatchdogService extends Service {
             String id = message.getString("delivery_id");
             new AgentClient(this).sendSMSEvent(WireJson.smsEvent(id, id,
                     message.optString("sender"), message.optString("content"),
-                    message.optString("timestamp")));
+                    message.optString("timestamp"), message.optString("sim_slot")));
             smsStore.markCloudSent(id);
             smsStore.acknowledge(new JSONArray().put(id));
         }

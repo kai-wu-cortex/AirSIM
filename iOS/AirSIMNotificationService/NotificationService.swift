@@ -61,6 +61,12 @@ final class NotificationService: UNNotificationServiceExtension {
             finish(content)
             return
         }
+        // An alert accepted earlier can reach an offline iPhone long after receipt.
+        // Preserve its payload for history, without ringing for a backlog.
+        if !SMSAlertFreshness.shouldAlert(userInfo: content.userInfo) {
+            content.sound = nil
+            content.interruptionLevel = .passive
+        }
         let carrier = SMSCarrierDelivery(info: content.userInfo, outcome: outcome)
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
             var stale = delivered.filter {

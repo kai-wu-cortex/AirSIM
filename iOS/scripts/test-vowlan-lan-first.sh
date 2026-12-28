@@ -13,6 +13,7 @@ models=section(s,'struct VoWLANEndpoint:','enum RemoteDirectConfiguration')
 # Include the production discovery value/initializer; health-response decoding is outside this policy test.
 models+=section(s,'struct VoWLANDiscoveredAgent:','    func refreshed(with identity:')+'}\n'
 models+=section(s,'enum VoWLANRouteCandidates {','struct VoWLANProbeGeneration')
+models+=section(s,'enum VoWLANAvailability:', 'enum ConnectionStatusHeadline')
 models+=section(s,'enum VoWLANControllerError:','@MainActor\nenum VoWLANProbeRecovery')
 a=(root/'AirSIM/VoWLANAuth.swift').read_text()
 models+=section(a,'struct VoWLANPairingRecord:','enum VoWLANPairingRecordStore')
@@ -22,9 +23,11 @@ p=(root/'Shared/WatchCallPayload.swift').read_text()
 models+=section(p,'enum RemoteDirectHost {','struct WatchLocalPCMEndpoint:')
 (out/'Models.swift').write_text('import Foundation\nimport Darwin\n'+models)
 t=(root/'AirSIMTests/AirSIMTests.swift').read_text()
-start=t.index('final class VoWLANLANFirstIntegrationTests:')
-end=t.find('\nfinal class ', start + 1)
-t=t[start:end if end != -1 else len(t)]
+def test_suite(name):
+    start=t.index('final class '+name+':')
+    end=t.find('\nfinal class ', start + 1)
+    return t[start:end if end != -1 else len(t)]
+t='\n'.join(test_suite(name) for name in ['VoWLANLANFirstIntegrationTests','VoWLANReprobeDisplayTests'])
 (out/'Sources/RoutePolicy').mkdir(parents=True)
 (out/'Tests/RoutePolicyTests').mkdir(parents=True)
 (out/'Models.swift').rename(out/'Sources/RoutePolicy/Models.swift')

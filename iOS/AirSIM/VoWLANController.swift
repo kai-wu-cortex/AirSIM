@@ -429,6 +429,40 @@ enum VoWLANAvailability: Equatable, Sendable {
     var allowsCallAttempt: Bool { isOnlineForDisplay }
 }
 
+/// Rediscovery is not a disconnect. A verified endpoint stays online in the
+/// UI while a stale health proof is refreshed; only a failed probe may revoke it.
+enum VoWLANReprobeDisplayPolicy {
+    static func preservesVerified(_ availability: VoWLANAvailability,
+                                  for endpoint: VoWLANEndpoint,
+                                  identityResolved: Bool) -> Bool {
+        availability.endpoint == endpoint && availability.isOnlineForDisplay && identityResolved
+    }
+}
+
+/// Coalesce empty Bonjour snapshots without extending the grace period.
+/// Cancellation releases the slot synchronously, before another snapshot can arrive.
+@MainActor
+final class VoWLANDisappearanceCheck {
+    private(set) var pending: Task<Void, Never>?
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    func schedule(after delay: Duration = .seconds(8), check: @escaping @MainActor () async -> Void) {
+        guard pending == nil else { return }
+        pending = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            // Clear before awaiting the probe. An older callback must never
+            // remove a newer timer scheduled while its probe was in flight.
+            self.pending = nil
+            await check()
+        }
+    }
+}
+
 enum ConnectionStatusHeadline {
     static func title(summary: ModuleConnectionSummary, vowlanOnline: Bool) -> String {
         if vowlanOnline { return "VoWLAN 在线" }
@@ -711,11 +745,20 @@ final class VoWLANController: ObservableObject {
     private var browser: NWBrowser?
     private var browserLifecycle = VoWLANBrowserLifecycle()
     private var recoveryGate = VoWLANRecoveryGate()
-    private var discoveredEndpoint: VoWLANEndpoint?
+    private var discoveredEndpoint: VoWLANEndpoint? {
+        // Even reselecting the same endpoint ends its previous disappearance.
+        didSet { disappearanceCheck.cancel() }
+    }
     private var latestBonjourAgents: [VoWLANDiscoveredAgent] = []
-    private var disappearanceTask: Task<Void, Never>?
+    private let disappearanceCheck = VoWLANDisappearanceCheck()
     private var identityEpoch: UInt64 = 0 {
-        didSet { probeFlight.cancel(); verifiedIdentity = nil; endpointFailures.removeAll(); preferredVerifiedEndpoint = nil }
+        didSet {
+            disappearanceCheck.cancel()
+            probeFlight.cancel()
+            verifiedIdentity = nil
+            endpointFailures.removeAll()
+            preferredVerifiedEndpoint = nil
+        }
     }
     private var endpointFailures: [VoWLANEndpoint: (count: Int, retry: Date)] = [:]
     private var preferredVerifiedEndpoint: VoWLANEndpoint?
@@ -813,7 +856,6 @@ final class VoWLANController: ObservableObject {
         identityEpoch &+= 1
         let selected = agentID.flatMap { id in discoveredAgents.first(where: { $0.id == id }) }
         if let selected {
-            disappearanceTask?.cancel()
             discoveredEndpoint = selected.endpoint
             availability = .discovered(selected.endpoint, at: Date())
             Task { await probeNow() }
@@ -898,10 +940,15 @@ final class VoWLANController: ObservableObject {
                     ?? (bound == nil ? self.discoveredEndpoint.flatMap { endpoints.contains($0) ? $0 : nil } : nil)
                     ?? (bound == nil ? agents.first?.endpoint : nil)
                 if let endpoint {
-                    self.disappearanceTask?.cancel()
                     self.discoveredEndpoint = endpoint
-                    if self.availability.endpoint == endpoint, self.availability.isReady(),
-                       self.resolvedAgentID(for: endpoint) != nil { return }
+                    if VoWLANReprobeDisplayPolicy.preservesVerified(
+                        self.availability, for: endpoint,
+                        identityResolved: self.resolvedAgentID(for: endpoint) != nil) {
+                        // A repeated Bonjour result is not a disconnect. Preserve
+                        // verified UI state while refreshing an old health proof.
+                        if !self.availability.isReady() { await self.probeNow() }
+                        return
+                    }
                     self.availability = .discovered(endpoint, at: Date())
                     await AgentVerboseTraceRecorder.shared.recordEvent(
                         source: "ios", category: "vowlan", phase: "discovered",
@@ -964,8 +1011,6 @@ final class VoWLANController: ObservableObject {
         networkMonitor?.cancel()
         networkMonitor = nil
         identityEpoch &+= 1
-        disappearanceTask?.cancel()
-        disappearanceTask = nil
         browserLifecycle.stop()
         stopCurrentBrowser()
         discoveredEndpoint = nil
@@ -973,20 +1018,19 @@ final class VoWLANController: ObservableObject {
     }
 
     private func scheduleDisappearanceCheck(generation: UInt64) {
-        guard disappearanceTask == nil else { return }
-        disappearanceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(8))
-            guard let self, !Task.isCancelled,
-                  self.browserLifecycle.accepts(generation) else { return }
-            self.disappearanceTask = nil
-            if let endpoint = self.discoveredEndpoint {
+        disappearanceCheck.schedule { [weak self] in
+            guard let self, self.browserLifecycle.accepts(generation),
+                  !self.callInProgress(), let endpoint = self.discoveredEndpoint else { return }
+            if !VoWLANReprobeDisplayPolicy.preservesVerified(
+                self.availability, for: endpoint, identityResolved: self.resolvedAgentID(for: endpoint) != nil) {
                 self.availability = .discovered(endpoint, at: Date())
-                await self.probeNow()
             }
+            await self.probeNow()
         }
     }
 
     private func stopCurrentBrowser() {
+        disappearanceCheck.cancel()
         let active = browser
         browser = nil
         active?.browseResultsChangedHandler = nil

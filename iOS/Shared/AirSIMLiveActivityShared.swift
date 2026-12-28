@@ -45,6 +45,9 @@ struct AirSIMCallActivityAttributes: ActivityAttributes {
         /// 当前用于拨号和媒体路由的 Android Agent。字段保持可选，以兼容旧版 Relay
         /// 推送的 ContentState，并避免升级时让已存在的 Live Activity 解码失败。
         let agentDeviceName: String?
+        // The selected device can be off-page. Keep its identity independent of
+        // the visible page and tolerate missing or newer IDs from other versions.
+        let agentBrandID: String?
         var agentPhoneNumber: String?
         let agentKind: String?
         let pairedAgentCount: Int?
@@ -75,6 +78,7 @@ struct AirSIMCallActivityAttributes: ActivityAttributes {
             let cloudOnline: Bool
             let isCurrent: Bool
             var simSignals: [SIMSignalSummary]? = nil
+            var brandID: String? = nil
 
             var transport: Transport? {
                 if vowlanOnline { return .vowlan }
@@ -99,6 +103,7 @@ struct AirSIMCallActivityAttributes: ActivityAttributes {
             downloadBytesPerSecond: Double? = nil,
             uploadBytesPerSecond: Double? = nil,
             agentDeviceName: String? = nil,
+            agentBrandID: String? = nil,
             agentPhoneNumber: String? = nil,
             agentKind: String? = nil,
             pairedAgentCount: Int? = nil,
@@ -129,6 +134,7 @@ struct AirSIMCallActivityAttributes: ActivityAttributes {
             self.downloadBytesPerSecond = downloadBytesPerSecond
             self.uploadBytesPerSecond = uploadBytesPerSecond
             self.agentDeviceName = agentDeviceName
+            self.agentBrandID = agentBrandID
             self.agentPhoneNumber = agentPhoneNumber
             self.agentKind = agentKind
             self.pairedAgentCount = pairedAgentCount
@@ -292,6 +298,7 @@ extension AirSIMCallActivityAttributes.ContentState {
             startedAt: startedAt,
             transport: transport,
             agentDeviceName: display.agentDeviceName,
+            agentBrandID: display.agentBrandID,
             agentPhoneNumber: display.agentPhoneNumber,
             agentKind: display.agentKind,
             pairedAgentCount: pairedAgentCount,
@@ -315,7 +322,27 @@ enum LiveActivityAgentPaging {
     static func capacity(showNumbers: Bool, signals: [[SIMSignalSummary]]) -> Int {
         // Two rows: three columns for signals, two columns for readable numbers.
         let hasNumbers = signals.contains { $0.contains { $0.phoneNumber?.isEmpty == false } }
-        return showNumbers && hasNumbers ? 4 : 6
+        let preferred = showNumbers && hasNumbers ? 4 : 6
+        guard signals.contains(where: { $0.count > 3 }) else { return preferred }
+
+        // Dense multi-SIM rosters can exceed ActivityKit's 4 KiB limit. Use
+        // one page size for the entire directory so changing the current
+        // device never skips rows. An off-page selection carries its own SIMs.
+        let encoder = JSONEncoder()
+        let sizes = signals.map { rows in
+            let visible = showNumbers ? rows : rows.map { row in
+                var copy = row
+                copy.phoneNumber = nil
+                return copy
+            }
+            return (try? encoder.encode(visible).count) ?? 4096
+        }.sorted(by: >)
+        // Reserve space for the activity metadata and per-device labels.
+        for size in stride(from: preferred, through: 4, by: -2) {
+            let rows = sizes.prefix(size + 1).reduce(0, +)
+            if rows + 650 + 250 * min(size, sizes.count) < 4096 { return size }
+        }
+        return 2
     }
 
     static func normalizedSize(_ size: Int?) -> Int {
@@ -357,6 +384,13 @@ enum LiveActivityVisualPolicy {
     }
 }
 
+extension AirSIMCallActivityAttributes.ContentState {
+    var currentDeviceBrand: DeviceBrand? {
+        let id = agentBrandID ?? agents?.first(where: \.isCurrent)?.brandID
+        return id.flatMap(DeviceBrand.init(rawValue:))
+    }
+}
+
 /// Shared by the expanded island and lock screen; each device remains a full tap target.
 struct AirSIMAgentGrid: View {
     let agents: [AirSIMCallActivityAttributes.ContentState.AgentSummary]
@@ -385,13 +419,15 @@ struct AirSIMAgentGrid: View {
         let singleDevice = (totalDeviceCount ?? agents.count) == 1
         return VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
-                LiveActivityConnectionIcon(mark: mark, size: 12)
-                    .accessibilityHidden(true)
+                DeviceBrandMark(brand: agent.brandID.flatMap(DeviceBrand.init(rawValue:)) ?? .phone, size: 16)
                 Text(agent.name)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(agent.transport == nil ? Color.white.opacity(0.55) : .white)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                Spacer(minLength: 0)
+                LiveActivityConnectionIcon(mark: mark, size: 12)
+                    .accessibilityHidden(true)
             }
             SIMSignalStrip(signals: rows, date: Date(), available: agent.transport != nil,
                            usesSlotBadge: true, inline: singleDevice || (!hasNumbers && !hasCarriers),

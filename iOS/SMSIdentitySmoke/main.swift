@@ -13,6 +13,27 @@ func withStore(_ body: (LocalHistoryStore, URL) -> Void) {
     defer { try? FileManager.default.removeItem(at: url) }
     body(LocalHistoryStore(directoryURL: url), url)
 }
+withStore { store, path in
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let response = #"[{"sender":"fixture","content":"test\u0000","timestamp":"2026-12-15T11:00:00Z","delivery_id":"backfill","received_at_ms":1797332400000},{"sender":"fixture","content":"new","timestamp":"2026-12-14T11:00:00Z","delivery_id":"fresh","received_at_ms":1797465600000}]"#
+    let batch = try! decoder.decode([SMSMessage].self, from: Data(response.utf8))
+    let stored = store.ingestMessages(batch)!
+    check(stored.acceptedMessageIDs == Set(batch.map(\.id)), "quiet backfill can be acknowledged after saving")
+    check(stored.messages.first?.content == "test", "history remains in carrier time order and trims NUL padding")
+    let alerts = stored.newMessages.filter {
+        SMSAlertFreshness.shouldAlert(timestamp: $0.timestamp, receivedAtMS: $0.receivedAtMS,
+                                      now: Date(timeIntervalSince1970: 1_797_465_601))
+    }
+    check(alerts.map(\.deliveryID) == ["fresh"], "backfill stays in history and the late carrier receipt alerts")
+    var repeatPush = batch[0]
+    repeatPush.receivedAtMS = nil
+    check(store.ingestMessages([repeatPush])?.newMessages.isEmpty == true, "a second transport remains silent")
+    let reloaded = LocalHistoryStore(directoryURL: path).loadMessages()
+    check(reloaded.map(\.receivedAtMS) == batch.map(\.receivedAtMS), "receipt survives padding cleanup, legacy push and restart")
+    check(reloaded.sorted { $0.receiptDate > $1.receiptDate }.first?.deliveryID == "fresh",
+          "an old send time cannot crowd a new SMS out of a limited alert batch")
+}
 for order in [[sms("A", sim: "SIM 2"), sms("A")], [sms("A"), sms("A", sim: "SIM 2")]] {
     withStore { store, path in
         for message in order { check(store.saveMessages([message]), "write") }
@@ -248,4 +269,92 @@ checkDistinct([carrierSMS, carrierNotice("[6条]" + replyBody + "。")], "differ
 var repeated = carrierSMS
 repeated.deliveryID = "another-native"
 checkDistinct([carrierSMS, repeated, carrierNotice()], "multiple matching deliveries are ambiguous")
+
+// Slot order is not subscription identity. A replay from an older transport
+// with a stale slot must not undo the native receipt-time snapshot.
+var dualSIM = carrierSMS
+dualSIM.simSubID = 42
+dualSIM.simNumber = "+8613800000002"
+dualSIM.simCarrier = "移动"
+var oldPush = carrierSMS
+oldPush.simSlot = "SIM 1"
+for order in [[dualSIM, oldPush], [oldPush, dualSIM]] {
+    withStore { store, path in
+        let first = store.ingestMessages([order[0]])!
+        check(store.markMessagesRead(first.messages), "mark one copy read")
+        let again = store.ingestMessages([order[1]])!
+        check(again.newMessages.isEmpty, "a SIM correction is not a new message")
+        let reopened = LocalHistoryStore(directoryURL: path)
+        let rows = reopened.loadMessages()
+        checkCarrierReply(rows)
+        check(rows[0].lineSnapshot == dualSIM.lineSnapshot, "preserve correct line across push, padding and restart")
+        check(reopened.unreadMessageIDs(in: rows).isEmpty, "a SIM correction remains read")
+    }
+}
+var noSlot = dualSIM
+noSlot.simSlot = nil
+noSlot.simCarrier = nil
+var noNumber = dualSIM
+noNumber.simNumber = nil
+for order in [[noSlot, noNumber], [noNumber, noSlot]] {
+    let rows = SMSHistoryPolicy.deduplicated(order)
+    check(rows.count == 1 && rows[0].lineSnapshot == dualSIM.lineSnapshot, "combine compatible partial observations")
+}
+var otherNumber = carrierNotice()
+otherNumber.simNumber = "13800000001"
+checkDistinct([dualSIM, otherNumber], "a second receiving number is a distinct SMS despite a missing slot")
+otherNumber.simNumber = nil
+otherNumber.simSubID = 43
+checkDistinct([dualSIM, otherNumber], "different subscriptions never pair as carrier preview and original")
+for format in ["+86 138 0000 0002", "008613800000002", "8613800000002", "13800000002"] {
+    check(SMSLineSnapshot.numberKey(format) == "13800000002", "match the complete mobile line")
+}
+for bad in ["0002", "138****0002", "unknown", "SIM 1", "1-2-3"] {
+    check(SMSLineSnapshot.numberKey(bad) == nil, "do not guess a line from a suffix or a placeholder")
+}
+
+for outgoing in [false, true] {
+    withStore { store, path in
+        func line(_ slot: Int) -> SMSMessage {
+            if outgoing {
+                return SMSHistoryPolicy.appendingSentMessage(recipient: "10086", content: "same text",
+                    at: Date(timeIntervalSince1970: 100), to: [], limit: 1, sourceAgentID: "A",
+                    simSlot: "SIM \(slot)", simSubID: 40 + slot, simNumber: "+861380000000\(slot)",
+                    simCarrier: "移动")[0]
+            }
+            var legacy = sms("A", sim: "SIM \(slot)")
+            legacy.deliveryID = nil
+            return legacy
+        }
+        let a = line(1), b = line(2)
+        let saved = store.ingestMessages([a, b])!
+        check(a.id != b.id && saved.messages.count == 2, "two lines exchanged identical text in the same second")
+        check(store.markMessagesRead([a]), "read one SIM")
+        if !outgoing { check(store.unreadMessageIDs(in: saved.messages) == [b.id], "other SIM remains unread") }
+        check(store.deleteMessages(ids: [a.id], from: saved.messages), "delete one SIM")
+        let reopened = LocalHistoryStore(directoryURL: path)
+        check(reopened.loadMessages() == [b], "preserve other line metadata across restart")
+        check(reopened.ingestMessages([a, b])!.messages == [b], "late replay respects line-specific deletion")
+    }
+}
+for deleted in [false, true] {
+    withStore { store, path in
+        var old = sms("A", sim: "SIM 2")
+        old.deliveryID = nil
+        var upgraded = sms("A", sim: "SIM 2")
+        upgraded.simSubID = 42
+        upgraded.simNumber = "13800000002"
+        var other = sms("A", "other", sim: "SIM 1")
+        other.simSubID = 41
+        other.simNumber = "13800000001"
+        check(store.saveMessages([old]), "save slot-only legacy row")
+        check(store.markMessagesRead([old]), "read slot-only legacy row")
+        if deleted { check(store.deleteMessages(ids: [old.id], from: [old]), "delete slot-only legacy row") }
+        let reopened = LocalHistoryStore(directoryURL: path)
+        let rows = reopened.ingestMessages([other, upgraded])!.messages
+        check(Set(rows.map(\.id)) == (deleted ? [other.id] : [other.id, upgraded.id]),
+              "line metadata upgrade cannot duplicate a row or resurrect a deletion")
+        check(reopened.unreadMessageIDs(in: rows) == [other.id], "legacy read marker follows only the matching SIM")
+    }
+}
 print("SMS identity checks passed: \(checks)")

@@ -38,7 +38,7 @@ actor AgentVerboseTraceRecorder {
     func setMediaReady(_ ready: Bool) {}
     func setCallKitAudioActive(_ active: Bool) {}
     func setMuted(_ muted: Bool) {}
-    func stop() {}
+    func stop(preservingMute: Bool = false) {}
     func prepareForCall(managedByCallKit: Bool, callKitAudioActive: Bool, receiveOnly: Bool) async throws {
         self.receiveOnly = receiveOnly
     }
