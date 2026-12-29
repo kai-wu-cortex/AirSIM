@@ -842,6 +842,32 @@ final class SMSNavigationUITests: XCTestCase {
 }
 
 final class SettingsJourneyUITests: XCTestCase {
+    @MainActor func testWeChatHandoffRequiresLocalPairingAndFreshCode() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        open("connections", in: app)
+        open("weChat", in: app)
+        let code = app.secureTextFields["wechat.code"]
+        let connect = app.buttons["wechat.start"]
+        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(connect.isEnabled)
+        XCTAssertFalse(app.buttons["wechat.stop"].exists)
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "WeChat handoff — opt-in only"
+        capture.lifetime = .keepAlways
+        add(capture)
+        code.tap()
+        code.typeText("123456")
+        XCTAssertFalse(connect.isEnabled)
+        app.navigationBars.buttons.firstMatch.tap()
+        open("weChat", in: app)
+        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        XCTAssertFalse(connect.isEnabled)
+        XCTAssertEqual(code.value as? String, code.placeholderValue)
+    }
+
+
     @MainActor func testSettingsIconRowsKeepAlignedTapTargets() {
         let app = launchSettings()
         defer { app.terminate() }

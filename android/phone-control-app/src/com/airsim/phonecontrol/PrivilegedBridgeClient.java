@@ -68,6 +68,22 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         transact(PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE, false, false);
     }
 
+    String weChatAudio(String owner, android.os.ParcelFileDescriptor audio) throws Exception {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedBridgeProtocol.DESCRIPTOR);
+            data.writeString(owner);
+            if (audio != null) audio.writeToParcel(data, 0);
+            if (!binder.transact(PrivilegedBridgeProtocol.TRANSACTION_WECHAT_AUDIO, data, reply, 0))
+                throw new java.io.IOException("请更新并重启 Shizuku 权限服务");
+            reply.readException();
+            String result = reply.readString();
+            if (result == null || result.startsWith("error:"))
+                throw new java.io.IOException(result == null ? "权限服务未响应" : result.substring(6));
+            return result;
+        } finally { data.recycle(); reply.recycle(); }
+    }
+
     String handsfreePermit(int port) throws RemoteException {
         Parcel data = Parcel.obtain(), reply = Parcel.obtain();
         try {

@@ -175,6 +175,21 @@ final class ShizukuBridgeManager {
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
     }
 
+    boolean ownsWeChatClient(PrivilegedBridgeClient client) {
+        return client != null && client == privilegedClient && rootTransport == null
+                && channel != PrivilegeChannelPreference.Channel.ROOT && CallRepository.callIDs().isEmpty();
+    }
+
+    PrivilegedBridgeClient weChatClient() throws java.io.IOException {
+        PrivilegedBridgeClient client = privilegedClient;
+        if (!RuntimeMode.isStandalone(app) || android.os.Build.VERSION.SDK_INT < 33 || client == null
+                || rootTransport != null || channel == PrivilegeChannelPreference.Channel.ROOT)
+            throw new java.io.IOException("请在权限通道选择仅 Shizuku 并授权启动（最低 Android 13）");
+        if (!CallRepository.callIDs().isEmpty())
+            throw new java.io.IOException("请先结束运营商通话");
+        return client;
+    }
+
     String probeHandsfree() {
         RootBridgeTransport root = rootTransport;
         PrivilegedBridgeClient client = privilegedClient;

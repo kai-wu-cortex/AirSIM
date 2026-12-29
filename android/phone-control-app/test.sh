@@ -429,6 +429,7 @@ mkdir -p "$PCM_OUT"
 sh "$ROOT/test-audio-policy.sh"
 
 sh "$ROOT/test-privileged-sms.sh"
+sh "$ROOT/test-wechat.sh"
 # Read-only SIM mapping: core Telecom fixtures plus the actual privileged service.
 "$JAVAC" --release 17 -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" -d "$OUT/privileged-sms" \
   "$ROOT/test/com/airsim/phonecontrol/PrivilegedSIMMappingTests.java"

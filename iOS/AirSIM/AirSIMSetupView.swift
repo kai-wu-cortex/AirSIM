@@ -412,7 +412,7 @@ private struct RemoteDirectSettingsView: View {
 
 /// Typed navigation keeps drafts in the settings owner while details come and go.
 enum AirSIMSettingsPage: Hashable, Identifiable {
-    case home, local, connections, mode, add, pairAuto, pairManual, pairDomain
+    case home, local, connections, weChat, mode, add, pairAuto, pairManual, pairDomain
     case device(String), deviceInfo(String)
     case status, network, prefixes, bluetooth, bluetoothPair, bluetoothStatus, relay, tls, tlsGuide
     case calls, background, forwarding, widgets, order, widgetGuide, islandGuide
@@ -431,6 +431,7 @@ enum AirSIMSettingsPage: Hashable, Identifiable {
         case .home: return "设置"
         case .local: return "纯本地模式"
         case .connections: return "连接与设备"
+        case .weChat: return "微信语音接力"
         case .mode: return "通话连接方式"
         case .add: return "添加设备"
         case .pairAuto: return "自动发现配对"
@@ -846,6 +847,7 @@ struct AirSIMSettingsView: View {
         case .pairManual: SamsungPairingView(initialMethod: .privateIP)
         case .pairDomain: SamsungPairingView(initialMethod: .publicDomain)
         case .bluetoothPair: VoBLEPairingView()
+        case .weChat: WeChatHandoffView(discovery: model.vowlan)
         case .tls: RemoteDirectSettingsView()
         case .tlsGuide: RemoteDirectGuideView(context: .firstPairing, embedded: true)
         case .forwarding: NotificationForwardingView()
@@ -904,6 +906,7 @@ struct AirSIMSettingsView: View {
             deviceListSection
             Section {
                 link(.mode, "arrow.triangle.branch", detail: selectedMode.title)
+                link(.weChat, "waveform.and.mic", detail: "实验 · 仅 VoWLAN · 每次单独允许")
                 link(.relay, "cloud", detail: "服务器地址与音频缓冲")
                 link(.status, "waveform.path.ecg")
             }
