@@ -2,24 +2,30 @@ package com.airsim.bridge;
 
 final class BridgeStats {
     synchronized void resetAudio() {
-        downlinkBytes = 0; downlinkPeak = 0; uplinkBytes = 0; uplinkPeak = 0;
+        downlinkBytes = 0; downlinkPeak = 0; downlinkNonzeroFrames = 0; uplinkBytes = 0; uplinkPeak = 0; uplinkNonzeroFrames = 0;
     }
     private long downlinkBytes;
     private int downlinkPeak;
+    private long downlinkNonzeroFrames;
     private long uplinkBytes;
     private int uplinkPeak;
+    private long uplinkNonzeroFrames;
     private long rejectedClients;
 
     synchronized void recordDownlink(byte[] pcm, int length) {
         validatePCM(pcm, length);
         downlinkBytes += length;
-        downlinkPeak = Math.max(downlinkPeak, pcm16LEPeak(pcm, length));
+        int peak = pcm16LEPeak(pcm, length);
+        if (peak > 1) downlinkNonzeroFrames++;
+        downlinkPeak = Math.max(downlinkPeak, peak);
     }
 
     synchronized void recordUplink(byte[] pcm, int length) {
         validatePCM(pcm, length);
         uplinkBytes += length;
-        uplinkPeak = Math.max(uplinkPeak, pcm16LEPeak(pcm, length));
+        int peak = pcm16LEPeak(pcm, length);
+        if (peak != 0) uplinkNonzeroFrames++;
+        uplinkPeak = Math.max(uplinkPeak, peak);
     }
 
     synchronized void recordRejectedClient() {
@@ -31,9 +37,11 @@ final class BridgeStats {
             downlinkBytes,
             downlinkBytes / BridgeProtocol.FRAME_BYTES,
             downlinkPeak,
+            downlinkNonzeroFrames,
             uplinkBytes,
             uplinkBytes / BridgeProtocol.FRAME_BYTES,
             uplinkPeak,
+            uplinkNonzeroFrames,
             rejectedClients);
     }
 
@@ -57,9 +65,11 @@ final class BridgeStats {
         long downlinkBytes,
         long downlinkFrames,
         int downlinkPeak,
+        long downlinkNonzeroFrames,
         long uplinkBytes,
         long uplinkFrames,
         int uplinkPeak,
+        long uplinkNonzeroFrames,
         long rejectedClients) {
         String downlinkSignal() {
             return downlinkBytes == 0 ? "not_observed" : downlinkPeak == 0 ? "all_zero" : "observed";

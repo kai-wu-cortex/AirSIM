@@ -82,6 +82,7 @@ public final class HandsfreeTests {
             check(AudioRecord.live == 0 && AudioTrack.live == 0, "partial setup leaked");
         }
         testTrackWrites();
+        UplinkPlaybackTests.run();
         exchange(signer,verifier,false,false);
         stalledTrackReleasesSession(signer, verifier);
         exchange(signer,verifier,true,false);
@@ -148,6 +149,7 @@ public final class HandsfreeTests {
         AudioTrack partial = new AudioTrack() {
             int attempts;
             @Override public int write(byte[] data, int offset, int count, int mode) {
+                check(mode == 1, "blocking AudioTrack.write can strand the owner");
                 // Two bursts of 26 zero writes exceed the limit only if progress is ignored.
                 if (++attempts % 27 != 0) return 0;
                 int progress = Math.min(count, 160);
@@ -248,6 +250,13 @@ public final class HandsfreeTests {
                 for (int i=0;i<100 && AudioTrack.received==null;i++) Thread.sleep(5);
                 check(AudioTrack.received!=null && AudioTrack.received.length==(bindTx && !AudioTrack.rejectNativeBuild ? 3840 : 320)
                         && AudioTrack.received[0]==21,"simulated uplink not delivered");
+                client.shutdownOutput();
+            } else if (denied) {
+                // On the ordinary PCM path, a failed TX is isolated from the
+                // working downlink. The call owner, not the writer, closes it.
+                Thread.sleep(500);
+                input.readFully(frame);
+                check(frame[0] == 64 && !server.isClosed(), "stalled TX shut down working capture");
                 client.shutdownOutput();
             }
             pump.get(3,java.util.concurrent.TimeUnit.SECONDS);

@@ -46,6 +46,7 @@ final class ShizukuBridgeManager {
     private volatile RootBridgeTransport rootTransport;
     private volatile PrivilegeChannelPreference.Channel channel;
     private final java.util.concurrent.atomic.AtomicLong audioWatchdogGeneration = new java.util.concurrent.atomic.AtomicLong();
+    private final AudioCompatibilitySettings compatibility;
     private volatile boolean audioWatchdogActive;
     private String audioWatchdogKey = "";
     private final ExecutorService audioProbeWorker = Executors.newSingleThreadExecutor();
@@ -118,6 +119,7 @@ final class ShizukuBridgeManager {
 
     private ShizukuBridgeManager(Context context) {
         app = context.getApplicationContext();
+        compatibility = new AudioCompatibilitySettings(app);
         try { coordinator.setOutputPolicy(AppConfig.callAudioVolumePolicy(app)); }
         catch (Exception error) { throw new IllegalStateException(error); }
         muteRetrier = new MuteRequestRetrier(new MuteRequestRetrier.Scheduler() {
@@ -155,14 +157,19 @@ final class ShizukuBridgeManager {
                 .tag("airsim-pcm-v1")
                 // Bump when the embedded bridge or its lifecycle changes so an
                 // APK update cannot keep Vivo/Samsung running an old daemon.
-                .version(AppInformation.privilegedServiceVersion(app));
+                .version(PrivilegedBridgeProtocol.daemonVersion(AppInformation.privilegedServiceVersion(app)));
         channel = PrivilegeChannelPreference.get(app);
         startRootChannel();
         Shizuku.addBinderReceivedListenerSticky(binderReceived);
         Shizuku.addBinderDeadListener(binderDead);
         Shizuku.addRequestPermissionResultListener(permissionResult);
         if (RuntimeMode.isStandalone(app)) HandsfreeHello.install(this::handsfreePermit,
-                () -> AppConfig.handsfreeRoute(app));
+                () -> {
+                    var manual = AppConfig.handsfreeRoute(app);
+                    if (!compatibility.enabled() || manual == HandsfreeHello.Route.MIXED) return manual;
+                    return AppConfig.virtualHandsfree(app) ? HandsfreeHello.Route.ADAPTIVE_REDIRECT
+                            : HandsfreeHello.Route.ADAPTIVE;
+                }, () -> compatibility.hint(rootTransport != null));
         SMSCommandExecutor.setPrivilegedSender(this::sendSms);
         DefaultCallAccount.setSubscriptionResolver(this::resolveSmsSubscription);
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
@@ -186,7 +193,7 @@ final class ShizukuBridgeManager {
     }
 
     private String handsfreePermit(String call, int port) throws Exception {
-        if (!AppConfig.virtualHandsfree(app) || CallRepository.callIDs().size() != 1
+        if (!(port < 0 ? compatibility.enabled() : AppConfig.virtualHandsfree(app)) || CallRepository.callIDs().size() != 1
                 || !CallRepository.permitsPCM(call)) return "";
         RootBridgeTransport root = rootTransport;
         PrivilegedBridgeClient client = privilegedClient;
@@ -684,7 +691,17 @@ final class ShizukuBridgeManager {
                     + " app=" + AppInformation.version(app) + " sdk=" + android.os.Build.VERSION.SDK_INT
                     + " manufacturer=" + android.os.Build.MANUFACTURER + " model=" + android.os.Build.MODEL);
             RemoteAudioWatchdog monitor = new RemoteAudioWatchdog(new RemoteAudioWatchdog.Backend() {
-                public AudioWatchdogSnapshot probe() throws Exception { return boundedAudioProbe(); }
+                public AudioWatchdogSnapshot probe() throws Exception {
+                    long connection = coordinator.connectionGeneration();
+                    boolean root = rootTransport != null;
+                    var snapshot = boundedAudioProbe();
+                    if (watchdogCurrent(generation) && coordinator.desiredMuted()
+                            && connection == coordinator.connectionGeneration() && root == (rootTransport != null)
+                            && CallRepository.callIDs().size() == 1 && RuntimeMode.isStandalone(app)) {
+                        compatibility.observe(root, snapshot);
+                    }
+                    return snapshot;
+                }
                 public void repair(int step) throws Exception {
                     if (!watchdogCurrent(generation)) return;
                     if (step >= 2) AirSIMInCallService.refreshAudioPolicy();

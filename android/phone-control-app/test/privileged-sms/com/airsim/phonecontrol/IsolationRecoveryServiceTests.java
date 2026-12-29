@@ -9,6 +9,7 @@ public final class IsolationRecoveryServiceTests {
     private static final String ECHO = "minimum_with_mic_mute";
     private static int checks;
     public static void main(String[] args) throws Exception {
+        vendorPolicyLifecycle();
         shutdownRetriesAfterTransientFailure();
         lateWriteIsRestoredBeforeExit("isolate_local");
         lateWriteIsRestoredBeforeExit(ECHO);
@@ -21,6 +22,65 @@ public final class IsolationRecoveryServiceTests {
         echoPolicySurvivesProcessLoss();
         echoPolicySwitchesRestoreBeforeReapplying();
         System.out.println("IsolationRecoveryServiceTests passed: " + checks + " checks");
+    }
+
+    private static void vendorPolicyLifecycle() throws Exception {
+        var f = new Fixture();
+        set(f.service, "standalonePCM", true);
+        android.os.Build.HARDWARE = "qcom";
+        var evidence = (PCMHealthEvidence) field(f.service, "pcmEvidence");
+        try {
+            try { f.apply(true, "vowlan", "vendor_rx"); throw new AssertionError("no PCM owner"); }
+            catch (java.io.IOException expected) {}
+            evidence.observe("{\"event\":\"client_ready\",\"result\":\"receive_only_capture\"}");
+            try { f.apply(true, "vowlan", "vendor_rx"); throw new AssertionError("early media admitted"); }
+            catch (java.io.IOException expected) {}
+            check(f.audio.vendorWrites.isEmpty(), "write before duplex");
+            evidence.observe("{\"event\":\"client_ready\",\"result\":\"audio_initialized\"}");
+            f.apply(true, "voble", "vendor_rx");
+            check(f.audio.vendorWrites.equals(java.util.List.of("device_mute=true;direction=rx"))
+                    && f.audio.volume == 5 && !f.audio.muted && !f.audio.microphone, "only Samsung Qualcomm RX");
+            var snapshot = f.snapshot();
+            check(snapshot.targetSatisfied() && snapshot.diagnostic().contains("vendor_result=requested")
+                    && !snapshot.diagnostic().contains("vendor_result=readback"), "no acoustic overclaim");
+            f.now.addAndGet(IsolationLease.DURATION_MILLIS + 1);
+            f.tick();
+            check(f.audio.vendorWrites.size() == 2 && f.audio.vendorWrites.get(1).equals("device_mute=false;direction=rx")
+                    && f.store.read() == null, "owner lease expiry");
+            f.apply(true, "cloud", "vendor_rx");
+            f.apply(true, "cloud", "preserve_volume");
+            check(f.audio.vendorWrites.size() == 4 && f.store.read() == null, "switch to preserve restores vendor key");
+            android.os.Build.HARDWARE = "mt6768";
+            f.audio.vendorRx = "Set_SpeechCall_DL_Mute=0";
+            f.apply(true, "vowlan", "vendor_rx");
+            check(f.snapshot().targetSatisfied() && f.snapshot().diagnostic().contains("vendor_result=readback"), "MTK readback");
+            f.audio.vendorRx = "Set_SpeechCall_DL_Mute=0"; // ROM resets the parameter when the route changes.
+            check(!f.snapshot().targetSatisfied(), "do not cache a stale positive readback");
+            f.apply(true, "vowlan", "vendor_rx");
+            check(f.snapshot().targetSatisfied(), "reassert only on readback drift");
+            evidence.observe("{\"event\":\"adaptive_path\",\"hint\":2,\"result\":\"selected\"}");
+            evidence.observe("{\"event\":\"voice_tx_recovery\",\"result\":\"exhausted\"}");
+            f.tick();
+            check(f.store.read() != null, "switching uplink must retain the current Rx lease");
+            evidence.observe("{\"event\":\"adaptive_path\",\"hint\":2,\"result\":\"exhausted\"}");
+            f.tick();
+            check(f.store.read() == null && f.audio.vendorRx.endsWith("=0"), "final Tx failure releases vendor mute");
+            evidence.observe("{\"event\":\"audio_initialized\"}");
+            evidence.observe("{\"event\":\"client_ready\",\"result\":\"audio_initialized\"}");
+            f.apply(true, "vowlan", "vendor_rx");
+            check(f.store.read() != null, "new duplex session can reapply mute");
+            evidence.observe("{\"event\":\"client_closed\"}");
+            f.tick();
+            check(f.store.read() == null && f.audio.vendorRx.endsWith("=0"), "client closed releases before lease deadline");
+            android.os.Build.HARDWARE = "test";
+            evidence.observe("{\"event\":\"client_ready\",\"result\":\"audio_initialized\"}");
+            int writes = f.audio.vendorWrites.size();
+            check(f.apply(true, "vowlan", "vendor_rx").contains("output_fallback=true")
+                    && f.audio.volume == 1 && f.audio.vendorWrites.size() == writes && !f.audio.muted,
+                    "unknown hardware conservatively falls back");
+            f.apply(false, "vowlan", "vendor_rx");
+            check(f.audio.volume == 5, "fallback restores user volume");
+        } finally { android.os.Build.HARDWARE = "test"; f.service.shutdown(); }
     }
 
     private static void echoPolicyReadsBackMicAndVolume() throws Exception {
@@ -215,6 +275,10 @@ public final class IsolationRecoveryServiceTests {
         check(renewals[0] == 2, "new mic policy needs a live lease");
         coordinator.setOutputPolicy("minimum_nonzero_volume"); coordinator.audioSnapshot();
         check(renewals[0] == 2, "ordinary minimum must not renew mic policy");
+        coordinator.setOutputPolicy("vendor_rx"); coordinator.audioSnapshot();
+        check(renewals[0] == 3, "vendor request needs lease renewal");
+        coordinator.setLocalOutputMuted(false); coordinator.audioSnapshot();
+        check(renewals[0] == 3, "inactive vendor request never renews");
     }
 
     private static final class Fixture {

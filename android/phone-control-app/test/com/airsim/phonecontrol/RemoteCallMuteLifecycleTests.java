@@ -7,8 +7,9 @@ public final class RemoteCallMuteLifecycleTests {
     private static int passed;
     public static void main(String[] args) throws Exception {
         for (String transport : new String[]{"vowlan", "voble", "cloud"}) {
-            isolationLifecycle(transport, false);
-            isolationLifecycle(transport, true);
+            isolationLifecycle(transport, "isolate_local");
+            isolationLifecycle(transport, "output_only");
+            isolationLifecycle(transport, "vendor_rx");
             AppConfig.volumePolicy = "isolate_local";
             try { remoteLifecycle("remote_silent", transport); }
             finally { AppConfig.volumePolicy = "minimum_nonzero_volume"; }
@@ -46,8 +47,9 @@ public final class RemoteCallMuteLifecycleTests {
         System.out.println("RemoteCallMuteLifecycleTests passed: " + passed + " scenarios");
     }
 
-    private static void isolationLifecycle(String transport, boolean outputOnly) {
-        AppConfig.volumePolicy = outputOnly ? "output_only" : "isolate_local";
+    private static void isolationLifecycle(String transport, String policy) {
+        boolean outputOnly = policy.equals("output_only");
+        AppConfig.volumePolicy = policy;
         Object owner = new Object();
         DirectCallOwnership.Lease lease = null;
         try (Fixture f = new Fixture(Call.STATE_DIALING)) {
@@ -65,6 +67,12 @@ public final class RemoteCallMuteLifecycleTests {
             check(f.audio.muted == outputOnly, transport + " only sink mute permitted during owned dialing");
             f.call.setStateForTest(Call.STATE_ACTIVE);
             check(f.audio.muted, "answered owned call activates isolation intent");
+            if (policy.equals("vendor_rx")) {
+                f.call.setStateForTest(Call.STATE_HOLDING);
+                check(!f.audio.muted, "hold releases vendor Rx");
+                f.call.setStateForTest(Call.STATE_ACTIVE);
+                check(f.audio.muted, "resume renews vendor Rx");
+            }
             f.call.setStateForTest(Call.STATE_DISCONNECTING);
             check(!f.audio.muted && !ShizukuBridgeManager.INSTANCE.watchdog,
                     "mic isolation must not survive in the output-tail window");

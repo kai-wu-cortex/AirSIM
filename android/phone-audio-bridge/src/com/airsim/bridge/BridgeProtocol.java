@@ -46,7 +46,7 @@ final class BridgeProtocol {
     }
 
     /** Separate local-only receive path. Legacy handshake validation remains strict. */
-    enum Mode { EARLY, PCM, HANDSFREE, HANDSFREE_MIXED }
+    enum Mode { EARLY, PCM, HANDSFREE, HANDSFREE_MIXED, ADAPTIVE, ADAPTIVE_REDIRECT }
 
     static boolean readMediaHello(InputStream input) throws IOException {
         return readMode(input, null, 0, () -> 0L) == Mode.EARLY;
@@ -63,8 +63,10 @@ final class BridgeProtocol {
         }
         if (Arrays.equals(hello, CLIENT_HELLO)) return Mode.PCM;
         if (Arrays.equals(hello, "AIRSIMRX01\n".getBytes(StandardCharsets.US_ASCII))) return Mode.EARLY;
-        // Both variants require an authorised, one-use local call session.
+        // All extended modes require an authorised, one-use local call session.
         Mode requested = switch (new String(hello, StandardCharsets.US_ASCII)) {
+            case "AIRSIMAD01\n" -> Mode.ADAPTIVE;
+            case "AIRSIMAD02\n" -> Mode.ADAPTIVE_REDIRECT;
             case "AIRSIMHF01\n" -> Mode.HANDSFREE;
             case "AIRSIMHF03\n" -> Mode.HANDSFREE_MIXED;
             default -> null;

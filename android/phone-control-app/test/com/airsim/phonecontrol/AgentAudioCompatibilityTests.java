@@ -9,6 +9,8 @@ public final class AgentAudioCompatibilityTests {
         + " pcm_route=verified pcm_route_observed=telephony";
 
     public static void main(String[] args) throws Exception {
+        expect(LIVE + " pcm_up_silent_ms=5000", true, AgentAudioCompatibility.Level.PENDING, "待人工验证");
+        expect(LIVE + " pcm_tx_recovery=exhausted", true, AgentAudioCompatibility.Level.ATTENTION, "上行");
         check(AgentAudioCompatibility.knownShizukuMtkStartupRisk("mt6768", "13.6.0.r1086.2650830c"), "Redmi observed Shizuku combination not detected");
         check(!AgentAudioCompatibility.knownShizukuMtkStartupRisk("mt6768", "13.5.4"), "compatible version mislabeled");
         check(!AgentAudioCompatibility.knownShizukuMtkStartupRisk("mt6768", "13.6.01"), "different version mislabeled");
@@ -32,9 +34,19 @@ public final class AgentAudioCompatibilityTests {
             AgentAudioCompatibility.Level.ATTENTION, "权限");
         expect(CAP + " pcm_failure=session_error pcm_error_code=telephony_tx_unavailable", false,
             AgentAudioCompatibility.Level.INCOMPATIBLE, "需要适配");
+        var rejected = CAP.replace("telephony", "missing") + " pcm_failure=session_error pcm_error_code=telephony_tx_rejected";
+        expect(rejected, false, AgentAudioCompatibility.Level.ATTENTION, "待排查");
+        check(AgentAudioCompatibility.evaluate(rejected, false).details().contains("已发现"), "found but rejected phone sink");
+        expect(CAP.replace("telephony", "missing") + " pcm_failure=session_error pcm_error_code=permission_denied",
+                false, AgentAudioCompatibility.Level.ATTENTION, "权限");
         expect(CAP + " pcm_failure=session_error pcm_error_code=handshake_failed", false,
             AgentAudioCompatibility.Level.ATTENTION, "待排查");
         expect(LIVE, true, AgentAudioCompatibility.Level.OBSERVED, "已观察到");
+        var adaptive = LIVE + " pcm_path_id=2 pcm_path_status=stable output_policy=vendor_rx vendor_result=requested";
+        var live = AgentAudioCompatibility.evaluate(adaptive.replace("pcm_cap_tx=telephony", "pcm_cap_tx=missing"), true);
+        check(live.level() == AgentAudioCompatibility.Level.OBSERVED && live.details().contains("通话设备")
+                && live.details().contains("无法回读"), "live path and write-only mute outrank startup enumeration");
+        expect(LIVE + " pcm_path_status=failed pcm_path_id=4", true, AgentAudioCompatibility.Level.ATTENTION, "恢复失败");
         String mixed = LIVE + " pcm_handsfree=active pcm_profile=redirect_rx_standard_tx";
         check(AgentAudioCompatibility.evaluate(mixed, true).details().contains("兼容上行已启动"), "mixed Tx hidden");
         String staleCapabilities = mixed.replace("pcm_cap_tx=telephony", "pcm_cap_tx=missing");
@@ -65,8 +77,10 @@ public final class AgentAudioCompatibilityTests {
         expect(LIVE.replace("pcm_route=verified", "pcm_route=unverified"), true,
             AgentAudioCompatibility.Level.ATTENTION, "路由待验证");
         String samsungHidden = LIVE.replace("pcm_cap_tx=telephony", "pcm_cap_tx=samsung_tag")
-            .replace("pcm_route_observed=telephony", "pcm_route_observed=other").replace("pcm_route=verified", "pcm_route=unverified");
+            .replace("pcm_route_observed=telephony", "pcm_route_observed=unknown").replace("pcm_route=verified", "pcm_route=unverified");
         expect(samsungHidden, true, AgentAudioCompatibility.Level.ATTENTION, "路由待验证");
+        expect(samsungHidden.replace("pcm_route_observed=unknown", "pcm_route_observed=other"),
+            true, AgentAudioCompatibility.Level.ATTENTION, "路由异常");
         expect(LIVE.replace("down_peak=100", "down_peak=0"), true,
             AgentAudioCompatibility.Level.PENDING, "人工验证");
         check(!AgentAudioCompatibility.evaluate(LIVE + " token=private number=12345678901", true).details().contains("12345678901"),

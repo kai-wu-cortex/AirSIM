@@ -884,15 +884,17 @@ public final class MainActivity extends Activity {
         volumeCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         volumeCard.addView(description("部分手机的通话音量也会影响转发给 iPhone 的声音。此设置适用于 VoWLAN、VoBLE 和使用此音频桥的云端通话。"));
         RadioGroup volumeChoices = new RadioGroup(this);
-        String[] volumeKeys = {"auto", "preserve", "minimum", "minimum_mic_mute"};
+        String[] volumeKeys = {"auto", "preserve", "minimum", "minimum_mic_mute", "vendor_rx"};
         String[] volumeLabels = {
                 "自动适配",
                 "保留通话音量 · 优先远端声音",
                 "降低本机声音 · 最低非零音量",
-                "防回声 · 最低音量并静音本机麦克风"
+                "防回声 · 最低音量并静音本机麦克风",
+                "厂商通话静音 · 仅本机输出（实验）"
         };
         java.util.Map<Integer, String> volumeIDs = new java.util.HashMap<>();
         for (int index = 0; index < volumeKeys.length; index++) {
+            if ("vendor_rx".equals(volumeKeys[index]) && !RuntimeMode.isStandalone(this)) continue;
             RadioButton option = new RadioButton(this);
             option.setId(View.generateViewId()); option.setText(volumeLabels[index]);
             option.setTextColor(TEXT); option.setButtonTintList(ColorStateList.valueOf(PRIMARY));
@@ -905,6 +907,13 @@ public final class MainActivity extends Activity {
             if (choice == null) return;
             String currentChoice = AppConfig.callAudioVolumeSelection(this);
             if (choice.equals(currentChoice)) return;
+            if ("vendor_rx".equals(choice) && !CallRepository.callIDs().isEmpty()) {
+                for (var option : volumeIDs.entrySet()) {
+                    if (currentChoice.equals(option.getValue())) { group.check(option.getKey()); break; }
+                }
+                toast("请在通话结束后开启厂商静音");
+                return;
+            }
             AppConfig.setCallAudioVolumeSelection(this, choice);
             AirSIMInCallService.volumePreferenceChanged(this);
             volumeExplanation.setText(callAudioVolumeExplanation());
@@ -913,6 +922,7 @@ public final class MainActivity extends Activity {
         volumeCard.addView(volumeChoices, matchWithTop(8));
         volumeCard.addView(volumeExplanation, matchWithTop(6));
         if (RuntimeMode.isStandalone(this)) {
+            addAudioCompatibilitySettings(volumeCard);
             Switch handsfree = new Switch(this);
             handsfree.setText("虚拟免提 · 系统音频重定向（实验，最低 Android 13）");
             handsfree.setEnabled(Build.VERSION.SDK_INT >= 33);
@@ -2500,6 +2510,60 @@ public final class MainActivity extends Activity {
         return NetworkSettings.isUsablePort(value) ? value : -1;
     }
 
+    private void addAudioCompatibilitySettings(LinearLayout card) {
+        var settings = new AudioCompatibilitySettings(this);
+        Switch adaptive = new Switch(this);
+        adaptive.setText("自动选择通话音频路径");
+        adaptive.setTextColor(TEXT);
+        adaptive.setMinHeight(dp(48));
+        adaptive.setChecked(settings.enabled());
+        card.addView(adaptive, matchWithTop(10));
+        TextView summary = description(settings.summary());
+        TextView manage = secondaryButton("通话反馈与适配记忆");
+        Runnable refresh = () -> {
+            summary.setText(settings.summary());
+            manage.setEnabled(settings.hasLast());
+            manage.setVisibility(settings.hasLast() ? View.VISIBLE : View.GONE);
+        };
+        refresh.run();
+        adaptive.setOnCheckedChangeListener((button, enabled) -> {
+            if (enabled == settings.enabled()) return;
+            if (!CallRepository.callIDs().isEmpty()) {
+                button.setChecked(settings.enabled());
+                toast("请在通话结束后切换音频路径");
+                return;
+            }
+            settings.enabled(enabled);
+            refresh.run();
+        });
+        manage.setOnClickListener(view -> {
+            if (!CallRepository.callIDs().isEmpty()) {
+                toast("通话结束后可提交听感反馈或清除记忆");
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle("本机音频适配")
+                .setMessage(settings.summary() + "\n\n只保留本机音频路径。听感反馈会调整下一通的选择顺序，不会上传或保存语音。")
+                .setPositiveButton("双向正常", (dialog, which) -> {
+                    if (!CallRepository.callIDs().isEmpty()) return;
+                    settings.feedback(true);
+                    refresh.run();
+                })
+                .setNegativeButton("对方听不到", (dialog, which) -> {
+                    if (!CallRepository.callIDs().isEmpty()) return;
+                    settings.feedback(false);
+                    refresh.run();
+                })
+                .setNeutralButton("清除记忆", (dialog, which) -> {
+                    if (!CallRepository.callIDs().isEmpty()) return;
+                    settings.reset();
+                    refresh.run();
+                    toast("已清除 Shizuku 和 Root 的音频适配记忆");
+                }).show();
+        });
+        card.addView(summary, matchWithTop(2));
+        card.addView(manage, matchWithTop(4));
+    }
+
     private Runnable addMixedUplinkSetting(LinearLayout card, RadioGroup volumeChoices, TextView explanation) {
         if (!AppConfig.supportsMixedUplink(this)) return () -> {};
         Switch mixed = new Switch(this);
@@ -2539,6 +2603,19 @@ public final class MainActivity extends Activity {
         if (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)
             return "兼容上行已开启。关闭后会恢复上方音量设置。";
         String policy = AppConfig.callAudioVolumePolicy(this);
+        if ("vendor_rx".equals(policy)) {
+            var family = VendorCallMute.detect(Build.MANUFACTURER, Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER : "",
+                    Build.HARDWARE, Build.BOARD);
+            String chip = switch (family) {
+                case MTK -> "联发科";
+                case EXYNOS -> "三星 Exynos";
+                case SAMSUNG_QCOM -> "三星高通";
+                case QCOM -> "高通（要求参数可回读）";
+                case UNKNOWN -> "未识别芯片，将降低本机音量";
+            };
+            return chip + "。仅在远端接管且电话已接通后尝试静音听筒和扬声器，保留麦克风与上行。"
+                    + "不支持时尝试最低非零音量。部分系统无法回读，仍可能出声，请先实测。";
+        }
         if ("minimum_with_mic_mute".equals(policy))
             return "远端接管通话后，将安卓通话音量降至最低非零档并静音本机麦克风。通话结束后自动恢复。若对方听不到你说话，请切回「自动适配」。";
         boolean preserve = "preserve_volume".equals(policy);

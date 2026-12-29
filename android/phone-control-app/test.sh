@@ -203,6 +203,9 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
 	"$ROOT"/src/com/airsim/phonecontrol/PrivilegedBridgeProtocol.java \
 	"$ROOT"/src/com/airsim/phonecontrol/PrivilegedBridgeCoordinator.java \
   "$ROOT"/src/com/airsim/phonecontrol/AudioWatchdogSnapshot.java \
+  "$ROOT"/../phone-audio-bridge/src/com/airsim/bridge/AudioRoutePlan.java \
+  "$ROOT"/src/com/airsim/phonecontrol/AudioRouteMemory.java \
+  "$ROOT"/test/com/airsim/phonecontrol/AudioRouteMemoryTests.java \
   "$ROOT"/src/com/airsim/phonecontrol/PCMHealthEvidence.java \
   "$ROOT"/src/com/airsim/phonecontrol/AgentAudioCompatibility.java \
   "$ROOT"/src/com/airsim/phonecontrol/AudioHealthReportCache.java \
@@ -288,6 +291,7 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
 sh "$ROOT/verify-io-api.sh" "$OUT"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.CoreTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.HandsfreeHelloTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.AudioRouteMemoryTests
 sh "$ROOT/test-voble-reconnect.sh"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.SIMSlotObserverTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PairingPeerPolicyTests
@@ -339,6 +343,8 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.BoundedAudioOperationTests
 
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
+  "$ROOT"/src/com/airsim/phonecontrol/VendorCallMute.java \
+  "$ROOT"/test/com/airsim/phonecontrol/VendorCallMuteTests.java \
   "$ROOT"/src/com/airsim/phonecontrol/LocalAudioIsolationController.java \
   "$ROOT"/src/com/airsim/phonecontrol/IsolationRecoveryJournal.java \
   "$ROOT"/src/com/airsim/phonecontrol/IsolationLease.java \
@@ -346,6 +352,7 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
   "$ROOT"/test/com/airsim/phonecontrol/LocalAudioIsolationControllerTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.LocalAudioIsolationControllerTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.IsolationRecoveryJournalTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.VendorCallMuteTests
 
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkRecoveryGate.java \
@@ -361,6 +368,10 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
 
 # Compile the actual executor against Android; replace only the telephony boundary at runtime.
 ANDROID_JAR="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}/platforms/android-35/android.jar"
+"$JAVAC" --release 17 -cp "$OUT:$ANDROID_JAR" -d "$OUT" \
+  "$ROOT"/src/com/airsim/phonecontrol/AudioCompatibilitySettings.java \
+  "$ROOT"/test/com/airsim/phonecontrol/AudioCompatibilitySettingsTests.java
+"$JAVA" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.AudioCompatibilitySettingsTests
 SMS_OUT="$OUT/sms-compat"
 mkdir -p "$SMS_OUT"
 "$JAVAC" --release 17 -cp "$ANDROID_JAR:$DIAGNOSTICS_OUT:$OUT" -d "$SMS_OUT" \

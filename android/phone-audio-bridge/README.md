@@ -8,6 +8,10 @@
 
 当前应用发布基线为 [`v0.9.2`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.2)，AVF Agent 为 [`v0.4.5`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.5)。云端媒体只连接与当前 AirSIM 签名身份匹配的 Relay；维护者地址是 `https://airsim-push.remotepilot.site`，不是 DJOneHub 的 `https://push.remotepilot.site`。
 
+## Standalone 多机型音频适配
+
+[设置、诊断与双机验证](ADAPTIVE_AUDIO.md) 介绍自动选路、厂商通话静音和本机适配记忆。新选路仅用于 Standalone 在本机建立的双向 PCM 会话。下文列出原有的基础格式和兼容模式。
+
 ## 音频方向
 
 - 下行：`AudioRecord.VOICE_DOWNLINK` → Agent / Relay → iPhone 或 Apple Watch

@@ -116,7 +116,8 @@ public final class AirSIMInCallService extends InCallService {
         String policy = AppConfig.callAudioVolumePolicy(this);
         boolean isolateLocal = "isolate_local".equals(policy);
         boolean outputOnly = "output_only".equals(policy);
-        boolean allowDialing = !isolateLocal && !"minimum_with_mic_mute".equals(policy) && (outputOnly
+        boolean vendor = "vendor_rx".equals(policy);
+        boolean allowDialing = !vendor && !isolateLocal && !"minimum_with_mic_mute".equals(policy) && (outputOnly
                 || !"samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER));
         for (Map.Entry<Call, String> item : callStates.entrySet()) {
             if (!"ended".equals(item.getValue())) liveCalls.add(CallRepository.id(item.getKey()));
@@ -125,7 +126,7 @@ public final class AirSIMInCallService extends InCallService {
             // as permission to re-mute while hangup/media cleanup is still asynchronous.
             if (item.getKey().getState() != Call.STATE_DISCONNECTING
                     && ((allowDialing && "dialing".equals(item.getValue())) || "active".equals(item.getValue())
-                    || "held".equals(item.getValue()))) relayingAudio = true;
+                    || (!vendor && "held".equals(item.getValue())))) relayingAudio = true;
         }
         java.util.Collections.sort(liveCalls);
         String transports = RemoteAudioSessionRegistry.diagnostic();
@@ -144,7 +145,7 @@ public final class AirSIMInCallService extends InCallService {
         Call sole = callStates.size() == 1 ? callStates.keySet().iterator().next() : null;
         boolean terminal = sole != null && (sole.getState() == Call.STATE_DISCONNECTING
                 || sole.getState() == Call.STATE_DISCONNECTED);
-        boolean retaining = !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
+        boolean retaining = !vendor && !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
                 terminal, shouldSilence, policyTransport, System.nanoTime() / 1_000_000L);
         if (retaining) {
             shouldSilence = true;
@@ -198,15 +199,16 @@ public final class AirSIMInCallService extends InCallService {
     /** Main-thread settings change. Both operations enqueue work on the same serial bridge worker. */
     static void volumePreferenceChanged(android.content.Context context) {
         AirSIMInCallService active = instance;
-        boolean echo = "minimum_with_mic_mute".equals(AppConfig.callAudioVolumePolicy(context));
-        if (active != null && echo) {
+        String policy = AppConfig.callAudioVolumePolicy(context);
+        boolean answeredOnly = "minimum_with_mic_mute".equals(policy) || "vendor_rx".equals(policy);
+        if (active != null && answeredOnly) {
             // An old dialing or teardown volume request cannot authorize a new microphone mute.
             active.outputTail.clear();
             active.updateLocalAudioPolicy();
         }
         ShizukuBridgeManager.get(context).refreshCallAudioVolumePolicy();
         // On opt-out, install the ordinary policy before requesting e.g. ringing-tone reduction.
-        if (active != null && !echo) active.updateLocalAudioPolicy();
+        if (active != null && !answeredOnly) active.updateLocalAudioPolicy();
     }
 
     public static void refreshAudioPolicy() {

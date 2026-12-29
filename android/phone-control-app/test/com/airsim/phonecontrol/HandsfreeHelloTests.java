@@ -21,6 +21,9 @@ public final class HandsfreeHelloTests {
         return new String(HandsfreeHello.duplex(s,id),StandardCharsets.US_ASCII).equals("AIRSIMPCM1\n");
     }
     public static void main(String[] args) throws Exception {
+        check(PrivilegedBridgeProtocol.daemonVersion(150) != 150);
+        check(PrivilegedBridgeProtocol.daemonVersion(150) != PrivilegedBridgeProtocol.daemonVersion(151));
+        check(PrivilegedBridgeProtocol.daemonVersion(Integer.MAX_VALUE) > 0);
         Peer peer = new Peer();
         check(normal(peer,"id"));
         int[] requests = {0};
@@ -52,6 +55,22 @@ public final class HandsfreeHelloTests {
         }
         byte[] permit = new byte[48];
         java.util.Arrays.fill(permit, (byte) 42);
+        for (var route : new HandsfreeHello.Route[]{HandsfreeHello.Route.ADAPTIVE, HandsfreeHello.Route.ADAPTIVE_REDIRECT}) {
+            HandsfreeHello.install((id,port) -> {
+                check(port == -34567);
+                return java.util.Base64.getEncoder().encodeToString(permit);
+            }, () -> route, () -> 130);
+            byte[] local = HandsfreeHello.duplex(peer,"id");
+            check(local.length == 60 && (local[59] & 255) == 130);
+            check(new String(local,0,11,StandardCharsets.US_ASCII).equals(route.header));
+            check(java.util.Arrays.equals(java.util.Arrays.copyOfRange(local,11,59),permit));
+            peer.local = false;
+            check(normal(peer,"id"));
+            peer.local = true;
+        }
+        HandsfreeHello.install((id,port) -> { throw new IllegalArgumentException("legacy supervisor"); },
+                () -> HandsfreeHello.Route.ADAPTIVE, () -> 1);
+        check(normal(peer, "id"));
         boolean[] mixed = {true};
         HandsfreeHello.install((id,port) -> java.util.Base64.getEncoder().encodeToString(permit),
                 () -> mixed[0] ? HandsfreeHello.Route.MIXED : HandsfreeHello.Route.SYSTEM);

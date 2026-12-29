@@ -4,6 +4,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class PrivilegedBridgeProtocol {
+    static final int SERVICE_REVISION = 18;
+    // A local/debug rebuild often deliberately retains the public Android version code.
+    // The supervisor must also refresh when its private PCM greeting or mute policy changes.
+    static int daemonVersion(int apkBuild) {
+        return apkBuild <= (Integer.MAX_VALUE >>> 8) ? (apkBuild << 8) | SERVICE_REVISION : apkBuild;
+    }
+
     static final String DESCRIPTOR = "com.airsim.phonecontrol.IPrivilegedBridge";
     static final int TRANSACTION_START_BRIDGE = 1;
     static final int TRANSACTION_STATUS = 2;

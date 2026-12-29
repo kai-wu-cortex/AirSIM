@@ -1,6 +1,13 @@
 package android.media;
 public class AudioManager {
     public static final int STREAM_VOICE_CALL = 0, ADJUST_MUTE = -100, ADJUST_UNMUTE = 100;
+    public String vendorRx = "";
+    public final java.util.List<String> vendorWrites = new java.util.ArrayList<>();
+    public String getParameters(String key) { return vendorRx; }
+    public void setParameters(String command) {
+        vendorWrites.add(command);
+        if (!vendorRx.isEmpty()) vendorRx = command;
+    }
     public int volume = 5, writes;
     public boolean muted, rejectWrites, microphone;
     public int mode = 2;

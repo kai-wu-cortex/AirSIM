@@ -4,13 +4,14 @@ import java.io.IOException;
 
 /** One remote-call mute cycle; the backend runs with Shizuku shell/root identity. */
 final class LocalOutputMuteController {
-    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, MINIMUM_WITH_MIC_MUTE, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
+    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, MINIMUM_WITH_MIC_MUTE, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY, VENDOR_RX }
     static String normalizeSelection(String value) {
-        return "preserve".equals(value) || "minimum".equals(value) || "minimum_mic_mute".equals(value) ? value : "auto";
+        return "vendor_rx".equals(value) || "preserve".equals(value) || "minimum".equals(value) || "minimum_mic_mute".equals(value) ? value : "auto";
     }
 
     static Strategy configuredStrategy(String selection, String manufacturer, String model) {
         String choice = normalizeSelection(selection);
+        if ("vendor_rx".equals(choice)) return Strategy.VENDOR_RX;
         if ("preserve".equals(choice)) return Strategy.PRESERVE_VOLUME;
         if ("minimum".equals(choice)) return Strategy.MINIMUM_NONZERO_VOLUME;
         if ("minimum_mic_mute".equals(choice)) return Strategy.MINIMUM_WITH_MIC_MUTE;
@@ -25,6 +26,7 @@ final class LocalOutputMuteController {
     }
 
     static Strategy wireStrategy(String policy) throws IOException {
+        if ("vendor_rx".equals(policy)) return Strategy.VENDOR_RX;
         if ("output_only".equals(policy)) return Strategy.OUTPUT_ONLY;
         if ("isolate_local".equals(policy)) return Strategy.ISOLATE_LOCAL;
         if ("preserve_volume".equals(policy)) return Strategy.PRESERVE_VOLUME;
@@ -88,6 +90,7 @@ final class LocalOutputMuteController {
     }
     static String policyName(Strategy strategy) {
         return switch (strategy) {
+            case VENDOR_RX -> "vendor_rx";
             case OUTPUT_ONLY -> "output_only";
             case ISOLATE_LOCAL -> "isolate_local";
             case PRESERVE_VOLUME -> "preserve_volume";
@@ -109,7 +112,7 @@ final class LocalOutputMuteController {
     }
 
     String setMuted(boolean muted) throws Exception {
-        if (strategy == Strategy.ISOLATE_LOCAL || strategy == Strategy.OUTPUT_ONLY)
+        if (strategy == Strategy.ISOLATE_LOCAL || strategy == Strategy.OUTPUT_ONLY || strategy == Strategy.VENDOR_RX)
             throw new IOException("independent audio isolation requires its dedicated controller");
         if (strategy == Strategy.PRESERVE_VOLUME) {
             started = muted;

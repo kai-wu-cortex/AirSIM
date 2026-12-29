@@ -70,7 +70,7 @@ final class PrivilegedBridgeCoordinator {
     }
 
     synchronized void setOutputPolicy(String policy) throws Exception {
-        if (!"output_only".equals(policy) && !"isolate_local".equals(policy) && !"preserve_volume".equals(policy)
+        if (!"vendor_rx".equals(policy) && !"output_only".equals(policy) && !"isolate_local".equals(policy) && !"preserve_volume".equals(policy)
                 && !"minimum_nonzero_volume".equals(policy) && !"minimum_with_mic_mute".equals(policy))
             throw new java.io.IOException("unsupported audio volume policy");
         outputPolicy = policy;
@@ -88,7 +88,7 @@ final class PrivilegedBridgeCoordinator {
         synchronized (this) {
             current = transport;
             renew = desiredMuted && hasMuteIntent && ("isolate_local".equals(outputPolicy)
-                    || "output_only".equals(outputPolicy) || "minimum_with_mic_mute".equals(outputPolicy));
+                    || "vendor_rx".equals(outputPolicy) || "output_only".equals(outputPolicy) || "minimum_with_mic_mute".equals(outputPolicy));
         }
         if (current == null) throw new java.io.IOException("privileged transport disconnected");
         if (renew) current.renewIsolationLease();

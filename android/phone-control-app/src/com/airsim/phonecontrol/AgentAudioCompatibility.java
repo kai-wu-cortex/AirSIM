@@ -29,17 +29,14 @@ final class AgentAudioCompatibility {
         String tx = fields.getOrDefault("pcm_cap_tx", "unknown");
         boolean redirected = "call_redirect".equals(fields.get("pcm_profile"));
         boolean mixed = "redirect_rx_standard_tx".equals(fields.get("pcm_profile"));
-        // A startup query can predate the carrier call. Only live route evidence
-        // can supersede it for mixed uplink, which still needs a real phone Tx.
-        boolean liveMixedTx = mixed && carrierActive && "true".equals(fields.get("pcm_initialized"))
+        long path = number(fields, "pcm_path_id");
+        boolean adaptive = path > 0 && path < 128 && AudioRouteMemory.valid((int) path);
+        // A startup query can predate the carrier call. Only current verified telephony
+        // evidence can supersede it when an adaptive or mixed uplink is running.
+        boolean livePhoneTx = (mixed || adaptive) && carrierActive && "true".equals(fields.get("pcm_initialized"))
             && "verified".equals(fields.get("pcm_route")) && "telephony".equals(fields.get("pcm_route_observed"))
             && number(fields, "pcm_up_bytes") > 0 && number(fields, "pcm_stats_age_ms") >= 0
             && number(fields, "pcm_stats_age_ms") <= 4000;
-        if (!redirected && !liveMixedTx && "ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
-            return result(Level.INCOMPATIBLE, "当前设备暂不兼容 AirSIM · 需要适配",
-                "待适配：通话音频上行注入。特权查询未发现 Telephony Tx，也没有三星 VOICE_TX 接口。",
-                "配对与短信不受此检测限制；需要为当前系统提供可用的通话发送后端。");
-        }
         if (!"running".equals(fields.get("pcm"))) return result(Level.ATTENTION, "PCM 音频桥尚未运行",
             "先检查权限通道、用户服务和本机 PCM 监听启动情况。", "进程未启动不能直接判断为芯片不兼容。");
 
@@ -59,7 +56,27 @@ final class AgentAudioCompatibility {
             points.add("这是最近一次会话的故障记录；需要结合权限、通话状态和设备路由判断，不能只按芯片型号定性。");
             return new Result(Level.ATTENTION, "音频桥异常 · 待排查或适配", List.copyOf(points));
         }
-        if ("true".equals(fields.get("pcm_initialized")) && "tx_route".equals(fields.get("pcm_handsfree"))) {
+        // A live startup failure (including a rejected endpoint) is more specific
+        // than a capability snapshot taken before Telephony exposed the call route.
+        if (!redirected && !livePhoneTx && "ok".equals(fields.get("pcm_cap_query")) && "missing".equals(tx)) {
+            return result(Level.INCOMPATIBLE, "当前设备暂不兼容 AirSIM · 需要适配",
+                "待适配：通话音频上行注入。特权查询未发现 Telephony Tx，也没有三星 VOICE_TX 接口。",
+                "配对与短信不受此检测限制；需要为当前系统提供可用的通话发送后端。");
+        }
+        if ("vendor_rx".equals(fields.get("output_policy"))) {
+            if ("requested".equals(fields.get("vendor_result")))
+                points.add("已请求厂商静音，系统无法回读，请实际检查安卓听筒和扬声器。");
+            else if ("lost".equals(fields.get("vendor_result")))
+                points.add("系统重置了静音参数，请检查本机声音。");
+            else if ("readback".equals(fields.get("vendor_result")))
+                points.add("厂商静音参数已回读，请实际确认本机音量和对端听感。");
+        } else if ("true".equals(fields.get("output_fallback"))) {
+            points.add("本机静音未生效，已改用最低非零通话音量。");
+        }
+        if (adaptive && "true".equals(fields.get("pcm_initialized"))) {
+            points.add("本次上行 · " + AudioRouteMemory.label((int) path)
+                    + ("stable".equals(fields.get("pcm_path_status")) ? "，已观察到稳定的双向音频数据。" : "，请确认对方能听到声音。"));
+        } else if ("true".equals(fields.get("pcm_initialized")) && "tx_route".equals(fields.get("pcm_handsfree"))) {
             points.add("兼容上行未能绑定电话发送端口，已回退到普通 PCM。");
         } else if (mixed) {
             if ("true".equals(fields.get("pcm_initialized")))
@@ -98,7 +115,11 @@ final class AgentAudioCompatibility {
             points.add("待适配：下行实际输入不是通话接收端口，不应以手机麦克风或外放回录代替通话声音。");
             return new Result(Level.ATTENTION, "通话下行路由异常", List.copyOf(points));
         }
-        if ("other".equals(fields.get("pcm_route_observed")) && !tx.equals("samsung_tag")) {
+        if ("exhausted".equals(fields.get("pcm_tx_recovery")) || "failed".equals(fields.get("pcm_path_status"))) {
+            points.add("音轨恢复已达上限，保留下行。请检查通话流程 N7、N8 的收包、写入和路由。");
+            return new Result(Level.ATTENTION, "上行发送端恢复失败", List.copyOf(points));
+        }
+        if ("other".equals(fields.get("pcm_route_observed"))) {
             points.add("待适配：上行实际播放设备不是通话发送端口，远端声音可能未注入蜂窝通话。请结束测试并检查系统路由适配。");
             return new Result(Level.ATTENTION, "通话上行路由异常 · 需要适配", List.copyOf(points));
         }
@@ -128,6 +149,10 @@ final class AgentAudioCompatibility {
             points.add("Redmi 9 试验性适配尚未确认实际下行路由；不能把初始化成功视为 iPhone 已能听到声音。");
             return new Result(Level.PENDING, "Redmi 9 下行路由待验证", List.copyOf(points));
         }
+        if (number(fields, "pcm_up_silent_ms") >= 4000) {
+            points.add("上行仍在写入，最近仅有全零帧。可能处于静音或安静环境，请先确认 iPhone 麦克风和静音状态。");
+            return new Result(Level.PENDING, "上行声音待人工验证", List.copyOf(points));
+        }
         if (number(fields, "pcm_down_peak") <= 1 || number(fields, "pcm_up_peak") <= 1) {
             points.add("双向数据和发送端路由已观察到，但有一侧尚未观察到明显声音。静音、无人说话也会如此；请双方轮流讲话验证。");
             return new Result(Level.PENDING, "音频内容待人工验证", List.copyOf(points));
@@ -144,7 +169,9 @@ final class AgentAudioCompatibility {
 
     private static String failurePoint(String code, String event) {
         if (code.startsWith("capture_") || event.equals("downlink_error")) return "待排查 / 适配：通话下行采集源、采样格式及系统 AudioRecord 读取。";
-        if (code.startsWith("playback_") || code.equals("telephony_tx_rejected") || event.equals("uplink_error"))
+        if (code.equals("telephony_tx_rejected"))
+            return "已发现通话发送端口，但系统未接受当前上行路径。请检查音频格式和通话路由。";
+        if (code.startsWith("playback_") || event.equals("uplink_error"))
             return "待排查 / 适配：Telephony Tx 上行注入、采样率 / 声道转换及 AudioTrack 写入。";
         if (code.startsWith("telephony_query")) return "待排查 / 适配：特权音频端口查询接口及访问权限。";
         if (code.startsWith("handshake")) return "待排查：PCM 握手或连接中断；检查权限服务和传输链路，不直接判定为音频硬件不兼容。";

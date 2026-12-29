@@ -12,6 +12,8 @@ final class AudioWatchdogReport {
                 + "\nRepairs: obey the selected output policy. preserve_volume never changes user volume/mute; minimum_nonzero_volume maintains the lowest nonzero unmuted index. Recover privileged transport when unavailable."
                 + "\nLimits: 3 attempts/session, 15s cooldown; no audio-service restart, PCM restart or automatic hangup."
                 + "\nverified_muted reports OS stream flags only; acoustic_check=unavailable."
+                + "\npcm_path_id identifies the current local candidate. pcm_path_status=stable requires fresh bidirectional signal and a verified telephony sink. It cannot verify remote audibility."
+                + "\nvendor_rx requests only output muting. vendor_result=requested means no readback. readback confirms the setting only. output_fallback=true means the phone may remain audible."
                 + "\nminimum_with_mic_mute additionally checks the Android microphone mute flag. The call stream stays unmuted at the lowest positive volume."
                 + "\noutput_only checks native earpiece/speaker indices without changing microphone or PCM gain. output_fallback=true means local sound may remain."
                 + "\nisolate_local verifies microphone mute plus zero native earpiece/speaker indices; framework stream mute and PCM gain are unchanged. Hardware acceptance is required per device."
