@@ -823,9 +823,18 @@ public final class ShizukuBridgeUserService extends Binder {
         }
     }
 
-    private boolean keyguardLocked() {
-        android.app.KeyguardManager guard = serviceContext.getSystemService(android.app.KeyguardManager.class);
-        return guard != null && guard.isKeyguardLocked();
+    private boolean keyguardLocked() throws ReflectiveOperationException {
+        try {
+            android.app.KeyguardManager guard = serviceContext.getSystemService(android.app.KeyguardManager.class);
+            return guard != null && guard.isKeyguardLocked();
+        } catch (IllegalStateException unavailable) {
+            // LineageOS 24 can reject KeyguardManager in the headless root app_process.
+            // Ask the same window service directly. Never infer "locked" from a failure.
+            Object window = Class.forName("android.view.WindowManagerGlobal")
+                    .getMethod("getWindowManagerService").invoke(null);
+            return window != null && Boolean.TRUE.equals(Class.forName("android.view.IWindowManager")
+                    .getMethod("isKeyguardLocked").invoke(window));
+        }
     }
 
     private static String sleepError(Throwable error) {

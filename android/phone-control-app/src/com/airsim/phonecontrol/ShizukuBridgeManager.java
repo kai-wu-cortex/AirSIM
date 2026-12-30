@@ -663,6 +663,23 @@ final class ShizukuBridgeManager {
         requestLockedSleep(() -> RemoteScreen.valid(app, id));
     }
 
+    void testLockedSleep() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        requestLockedSleep(() -> {
+            if ((app.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+                    || !BackgroundCalls.sleep(app) || BackgroundCalls.defaultDialer(app)
+                    || !CallRepository.callIDs().isEmpty() || RemoteAudioSessionRegistry.active()
+                    || app.getSystemService(android.telecom.TelecomManager.class).isInCall()
+                    || !app.getSystemService(android.app.KeyguardManager.class).isKeyguardLocked()
+                    || !app.getSystemService(android.os.PowerManager.class).isInteractive()
+                    || android.os.SystemClock.elapsedRealtime() - now > 500) {
+                BridgeLog.info("remote_screen_test skipped");
+                return false;
+            }
+            return true;
+        });
+    }
+
     private void requestLockedSleep(java.util.function.BooleanSupplier valid) {
         RootBridgeTransport root = rootTransport;
         if (root == null) {

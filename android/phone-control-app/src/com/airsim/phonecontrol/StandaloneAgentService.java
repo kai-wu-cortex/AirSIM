@@ -147,6 +147,11 @@ public final class StandaloneAgentService extends Service {
             registrationRecovery.onFailure(new RelayHTTPException(401, "simulated by dumpsys"), now);
         }
         writer.println("relay_recovery " + registrationRecovery.describe(now));
+        if (args != null && Arrays.asList(args).contains("test-locked-screen")
+                && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            ShizukuBridgeManager.get(this).testLockedSleep();
+            writer.println("remote_screen_test queued");
+        }
         if (args != null && Arrays.asList(args).contains("sms-preflight")) {
             writer.println("sms_preflight " + ShizukuBridgeManager.get(this).smsPreflight());
         }
