@@ -206,6 +206,9 @@ public final class RootBridgeMain {
                 case "audio_snapshot" -> code = PrivilegedBridgeProtocol.TRANSACTION_AUDIO_SNAPSHOT;
                 case "renew_isolation" -> code = PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE;
                 case "ensure_dialer_role" -> code = PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE;
+                case "sleep_locked_screen" -> {
+                    return service.sleepLockedScreen(request.getLong("uptime"));
+                }
                 case "recent_sms" -> {
                     code = PrivilegedBridgeProtocol.TRANSACTION_RECENT_SMS;
                     data.writeLong(request.getLong("after_id"));

@@ -24,6 +24,7 @@ mkdir -p "$OUT"
   "$ROOT"/test/privileged-sms/org/json/*.java \
   "$ROOT"/test/privileged-sms/com/airsim/phonecontrol/*.java
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.AudioVolumePolicyServiceTests
+"$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.RootScreenTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.IsolationRecoveryServiceTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSMSTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.ShellProviderQueryTests

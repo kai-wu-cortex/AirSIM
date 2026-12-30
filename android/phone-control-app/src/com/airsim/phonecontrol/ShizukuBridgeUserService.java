@@ -793,6 +793,62 @@ public final class ShizukuBridgeUserService extends Binder {
         return audio;
     }
 
+    // Root loopback only. Never send a power-key event (it can terminate a call).
+    String sleepLockedScreen(long requestedAt) {
+        return sleepLockedScreen(requestedAt, ShizukuBridgeUserService::powerSleep);
+    }
+
+    String sleepLockedScreen(long requestedAt, java.util.concurrent.Callable<String> fallback) {
+        if (Process.myUid() != 0 || !standalonePCM || serviceContext == null) return "unavailable";
+        String stage = "power";
+        try {
+            android.os.PowerManager power = serviceContext.getSystemService(android.os.PowerManager.class);
+            if (power == null || !power.isInteractive()) return "skipped";
+            stage = "keyguard";
+            if (!keyguardLocked()) return "skipped";
+            if (!freshSleepRequest(requestedAt)) return "expired";
+            stage = "sleep";
+            try {
+                android.os.PowerManager.class.getMethod("goToSleep", long.class).invoke(power, requestedAt);
+                return "requested";
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                // Hidden APIs vary by ROM. Only fall back on failure, never on a later re-wake.
+                stage = "cmd";
+                if (!power.isInteractive() || !keyguardLocked()) return "skipped";
+                if (!freshSleepRequest(requestedAt)) return "expired";
+                return fallback.call() + " api_error=" + sleepError(error);
+            }
+        } catch (Exception | LinkageError error) {
+            return "failed stage=" + stage + " type=" + sleepError(error);
+        }
+    }
+
+    private boolean keyguardLocked() {
+        android.app.KeyguardManager guard = serviceContext.getSystemService(android.app.KeyguardManager.class);
+        return guard != null && guard.isKeyguardLocked();
+    }
+
+    private static String sleepError(Throwable error) {
+        Throwable cause = error.getCause();
+        return (cause == null ? error : cause).getClass().getSimpleName();
+    }
+
+    private static boolean freshSleepRequest(long requestedAt) {
+        long now = android.os.SystemClock.uptimeMillis();
+        return requestedAt > 0 && requestedAt <= now && now - requestedAt <= 500;
+    }
+
+    private static String powerSleep() throws Exception {
+        java.lang.Process command = new ProcessBuilder("/system/bin/cmd", "power", "sleep")
+                .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
+        try {
+            if (!command.waitFor(400, TimeUnit.MILLISECONDS)) return "failed stage=cmd timeout";
+            return command.exitValue() == 0 ? "requested via=cmd" : "failed stage=cmd exit=" + command.exitValue();
+        } finally {
+            if (command.isAlive()) command.destroyForcibly();
+        }
+    }
+
     private String ensureDialerRole() throws Exception {
         verifyIdentity();
         if (packageName.isEmpty()) throw new IOException("application package unavailable");
