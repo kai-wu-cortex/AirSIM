@@ -1,8 +1,8 @@
 # AirSIM AVF Agent Debian 发布
 
-AirSIM 对 Android AVF Linux 来宾只发布一个 `arm64` Debian 包：
+本流程只生成 AVF Linux 来宾的 `arm64` Debian 包。它与 [Android Standalone APK](../../android-standalone/README.md) 和 [Docker 自建 Relay](../../push-relay-worker/self-hosted/PRIVATE-RELAY.md) 各自构建与更新。扫码接入无需发布或升级 Debian 包，`./start.sh update` 也不会更新 AVF Agent。
 
-当前 Agent 发布为 [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（包版本 `0.4.7-1`）；Android/iOS 应用的独立发布版本是 [`v0.9.8.10`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.8.10)。不要用应用版本号覆盖 Debian 包版本。
+AVF 发布基线为 [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（包版本 `0.4.7-1`）。不要用 [Android/iOS 应用版本](https://github.com/kai-wu-cortex/AirSIM/releases)覆盖 Debian 包版本。产物名称如下。
 
 ```text
 airsim-avf-agent_<version>-<release>_arm64.deb

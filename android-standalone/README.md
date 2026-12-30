@@ -1,9 +1,13 @@
 # AirSIM Android Standalone
 
-## 当前源码中的改动（尚未发布）
+[首次配置](#安装与首次配置) · [自建 Relay 与熄屏检查](#自建-relay-与熄屏检查) · [构建与测试](#构建与测试) · [通话诊断](../docs/android-agent-audio-detection.md)
+
+这是 `tether` 开发分支的 Standalone 说明。需要自建 Relay 扫码时，请从同一提交构建安卓、iPhone 和服务器。已发布 APK 的功能以[发布说明](https://github.com/kai-wu-cortex/AirSIM/releases)为准。
+
+## 当前源码中的改动
 
 - **Android 17 通话**　修复部分手机在虚拟免提不可用、回到普通 PCM 时卡在 N4 媒体握手的问题。Android 14 起，播放端会核对音轨所属的进程和软件包。较早的系统沿用原来的播放方式。
-- **防回声（默认关闭）**　在「设置 → 远端通话音量与本机声音」手动选择「防回声 · 最低音量并静音本机麦克风」。iPhone 接管已接通的电话后，安卓将通话音量降至最低非零档，并检查本机麦克风是否已静音。最低档仍可能有听筒声。若对方听不到你说话，请切回「自动适配」。挂断、远端连接中断或切换策略后恢复原来的麦克风和音量状态。
+- **防回声（默认关闭）**　在「设置 → 音频与权限 → 音频兼容性」手动选择「防回声 · 最低音量并静音本机麦克风」。iPhone 接管已接通的电话后，安卓将通话音量降至最低非零档，并检查本机麦克风是否已静音。最低档仍可能有听筒声。若对方听不到你说话，请切回「自动适配」。挂断、远端连接中断或切换策略后恢复原来的麦克风和音量状态。
 - **VoWLAN 配对**　两台手机接入同一 Wi-Fi，或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 打开「自动发现配对」。[靠近配对](../docs/nearby-pairing.md)用蓝牙发现附近设备，核对两端六位数字后分别确认，通话仍走 VoWLAN。蓝牙不可用时可改用[局域网发现](../docs/private-wlan-discovery.md)或手动输入地址、端口和一次性配对码。
 - **双卡短信**　接收时核对系统提供的订阅、卡槽和收件本机号码。信息冲突时保留短信并将接收卡标为未知，不按默认卡或发件人推断。发送时若指定的卡已失效或无法唯一匹配，会提示重新选卡，避免从另一张卡发出。
 - **Shizuku 重启**　服务断开后，旧音频桥会等到系统通话和 PCM 会话都空闲再释放资源，方便新服务接手。若重启后仍提示音频桥被占用，请等本次通话结束，再检查 Shizuku 授权并重试启动音频桥。
@@ -33,6 +37,25 @@ AirSIM 是统一的安卓应用，不区分三星版、Redmi 版或其他厂商�
 | 设置 | 在「连接与服务」查看自建 Relay 和蓝牙认证，在「电话与短信」选择默认应用和通话卡，在「音频与权限」管理音频桥、后台运行和音频兼容性。 |
 
 「已配对」表示保留了配对信息。「VoWLAN 已就绪」只代表本机服务满足使用条件。通话期间可在「调试」查看实际媒体通道及上下行结果。详见[检测规则与实机验收清单](../docs/android-agent-audio-detection.md)。
+
+## 自建 Relay 与熄屏检查
+
+1. 按 [Docker 自建指南](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)启动服务器。二维码由 **iPhone** 在「云端 Relay」扫描，安卓使用已配对的本地连接接收配置，无需手填设备 ID、Apple 凭据或短信密钥。
+2. 两端连同一 Wi-Fi，打开 Standalone 并让本地网关可达。已有支持云端的配对时，在 iPhone 确认同步。尚未配对时，先在 iPhone 确认配置，再从安卓「状态」开启一次性配对，在 iPhone 添加设备并允许云端连接。
+3. 在安卓「状态 → 云端 Relay」或「设置 → 连接与服务 → 云端 Relay」看实时状态。iPhone 上显示「安卓回执未确认」时，保持同网并在 iPhone 点「重试同步到安卓」。若缺少收件加密密钥，自建模式暂停上传，不能靠修改默认 SIM 解决。
+4. 验证云端时先在 iPhone 选择「云端」，避免同网时自动走 VoWLAN。正常接通后再让安卓熄屏超过 3 分钟，使用 iPhone 前台观察不同时间点的心跳，重复测试来电和短信。最后单独验证 iPhone 锁屏提醒。
+
+| 观察结果 | 下一步 |
+| --- | --- |
+| 最近心跳超过 150 秒，亮屏又恢复 | 新版 Standalone 亮屏约每 120 秒、熄屏约每 60 秒尝试上报。在「设置 → 音频与权限 → 后台运行」检查系统的自启动、后台联网和电池限制。部分机型可单独给 AirSIM 设为无限制，可能增加耗电 |
+| 心跳正常但接听或挂断延迟 | 查看「控制指令」和「诊断详情」。自建服务可通过已认证的命令连接发待机探测，探测不会刷新安卓的实际心跳 |
+| 能接通但单向无声 | 对照「调试 → 当前通话 / 上一通」的 N4 媒体握手、N5/N6 下行、N7/N8 上行，检查音频桥和通话权限。可导出脱敏流程与诊断日志 |
+| iPhone 前台收信，锁屏没提醒 | 扫码版默认前台收取。到 [iPhone 端](../iOS/README.md#自建-relay-与官方唤醒)核对官方唤醒、通知权限及网关授权。安卓上的模拟开关不修改真实配置 |
+
+切回原服务器前，保持两台手机同网，在 iPhone 选择「恢复原来的 Relay」。多台安卓要分别核对心跳和恢复回执。完整 APNs 服务的注册恢复步骤见下文，扫码模式无需进入 Dashboard 操作。
+
+<details>
+<summary>较早的发布与候选记录（保留当时的版本和验证范围）</summary>
 
 2026-10-31 发布准备：[Apps v0.9.8.20](../docs/releases/0.9.8.20.md)，Android `0.9.8.20 (125)`，配套 iPhone build 152。包含认证网关 Push POST 允许规则修正；正式包沿用原签名，后台接听与 OEM 音频仍需真机验证。下文旧候选说明保留历史追溯。
 
@@ -68,9 +91,11 @@ AirSIM Android Standalone 是推荐的 Android 端部署方式：它把原本运
 
 Standalone 复用 [`android/phone-control-app`](../android/phone-control-app/README.md) 的 Telecom、短信、VoWLAN、配对与 Shizuku 管理代码，以及 [`android/phone-audio-bridge`](../android/phone-audio-bridge/README.md) 的通话 PCM 桥。独立 Manifest 使用包名 `com.airsim.phonecontrol.standalone`，因此可与旧 AVF 版并存安装；但同一时间只能有一个 App 持有默认电话角色和 Shizuku PCM 会话。
 
+</details>
+
 ## 内置能力
 
-- Relay 设备注册、30 秒心跳、WebSocket 云端命令与 HTTP 补漏；
+- Relay 设备注册、按屏幕状态调度心跳、WebSocket 云端命令与 HTTP 补漏。
 - Android Telecom 拨号、接听、拒接、挂断、DTMF 和系统短信发送；
 - 来电 Push、通话生命周期以及单路云端 PCM 媒体编排；
 - 云端 PCM 抖动优化将采集/收发解耦，限制旧语音积压，并在 WebSocket 重连后重新启动媒体；策略与真机验收边界见[云端 PCM 抖动处理](../docs/cloud-pcm-resilience.md)；
@@ -84,6 +109,8 @@ Standalone 复用 [`android/phone-control-app`](../android/phone-control-app/REA
 VoWLAN 的 `/api/calls/answer`、`/api/calls/reject`、`/api/calls/hangup` 接受可选 JSON `call_id`，值应为 `/api/calls/status` 中当前通话的 `id`。携带 ID 时只操作该通话；ID 过期或不匹配时拒绝执行，不会改选另一通。未携带 ID 的旧客户端保留当前通话兼容路径。
 
 ## Relay 设备记录被删除后的自动恢复
+
+本节讲完整 APNs 部署。扫码版不公开 Dashboard，恢复入口在 iPhone 的「云端 Relay」。
 
 Relay 上的设备记录可能被删除（Dashboard「删除设备记录」、批量清理或每日清理离线设备）。之后心跳、命令拉取或命令通道收到 HTTP 401 时，内置 Agent 会在下一轮重新提交同一份注册（`/v1/devices/register`），不需要重启 App 或重新配对：
 
@@ -122,11 +149,13 @@ adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim
 
 ## 云端短信上传与重试
 
-注册和心跳正常时，单条短信仍可能推送失败。在「状态 → 当前连接模式」查看本次连接的上传结果，点「Push / Relay」可重新检查。只要还有失败项，就优先显示待重试条数，其他短信成功不会清掉提示。
+扫码版先将加密短信交给自建收件箱。提交成功只代表中继已接收。iPhone 前台确认或通过官方唤醒收到提醒是后续步骤。下文关于 APNs 回执和密钥的排查适用于自行运营推送的完整部署。
+
+注册和心跳正常时，单条短信仍可能推送失败。新版在「状态」查看「云端短信」结果，点「云端 Relay → 诊断详情」查看连接信息。只要还有失败项，就优先显示待重试条数，其他短信成功不会清掉提示。
 
 - Relay 返回 HTTP 202 和 `pushed: true` 时显示「APNs 已接受」。同一条重试后得到该回执时显示「重试成功」。这两种结果都不能证明 iPhone 已收到或解密。
 - `duplicate: true` 表示 Relay 确认重复，本次没有新推送。旧版成功回包为空或没有明确回执时显示「推送结果未知」。无法解析的回包仍按原规则重试。
-- 只有 Relay 明确返回 502 和 `APNs delivery failed` 时才提示推送失败。其他 502 也可能来自代理。自建时核对推送密钥对当前 App 的授权、通知权限、APNs 环境和主题。更换 App 标识后重新建立云端配对。验证时让两端保持联网，断开局域网和蓝牙直连，再用新短信分别检查回执和手机上的实际显示。
+- 只有 Relay 明确返回 502 和 `APNs delivery failed` 时才提示推送失败。其他 502 也可能来自代理。完整 APNs 部署需核对推送密钥对当前 App 的授权、通知权限、APNs 环境和主题。更换 App 标识后重新建立云端配对。验证时让两端保持联网，断开局域网和蓝牙直连，再用新短信分别检查回执和手机上的实际显示。
 
 内置 Agent 将短信提交给 Relay（`/v1/events/sms`），优先处理未失败的短信。队列不因断网时长主动丢弃，但本地最多保留 512 条，不能保证无限积压不丢失：
 
@@ -143,7 +172,7 @@ adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim
 
 ```text
 iPhone / Apple Watch
-        │  VoWLAN、VoBLE 或 Cloudflare Relay
+        │  VoWLAN、VoBLE 或云端 Relay
         ▼
 AirSIM Android Standalone APK
         ├─ 内置 Agent：身份、心跳、命令和媒体编排
@@ -194,12 +223,12 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
    `读取手机状态/号码` 权限用于把 SIM 号码显示在 iPhone 的已配对 Agent 列表；运营商未写入本机号码或拒绝号码权限时，iPhone 会显示“号码未提供”。指定默认通话卡需要电话状态权限。
 3. 小米 HyperOS 无法弹出默认电话选择页时，先在 Shizuku 中授权 AirSIM，再让 App 自动执行系统角色设置；无需手动运行 ADB 命令。
 4. **Shizuku 13.6.0 在 HyperOS 3 上存在 PCM 启动回归**：PCM 子进程会反复启动即退出，必须使用 Shizuku 13.5.4 或等待上游修复。详见 [Shizuku 13.6.0 PCM 回归](../docs/shizuku-13.6.0-pcm-regression.md)。
-5. 在 Android 页面填写自己的 Relay 地址、设备标识与配对资料；使用自己的 Apple Bundle ID 时，Relay 的 `ALLOWED_BUNDLE_ID` 和 APNs topic 必须一致。
+5. 仅使用本地直连可跳过云端配置。扫码版按照[自建 Relay 与熄屏检查](#自建-relay-与熄屏检查)操作。完整 APNs 部署在 iPhone 保存 Relay 地址后同步，需核对主 App 标识和服务端推送配置。
 6. iPhone 与 Android 在同一热点或局域网时优先验证 VoWLAN；随后再验证 Relay 远程模式。
 
 ### 默认通话卡（双卡 / 多卡）
 
-在 Android AirSIM「设置 → 默认通话卡」中选择「跟随系统默认」或一张已启用的 SIM/eSIM。卡槽与运营商由系统提供；号码仅在已授权且运营商提供时显示。选项本地保存，重启或覆盖安装后保留。BLE、VoWLAN、Relay 和 Android 本机拨号均使用此设置，无需联网选卡。
+在 Android AirSIM「设置 → 电话与短信 → 默认通话卡」中选择「跟随系统默认」或一张已启用的 SIM/eSIM。卡槽与运营商由系统提供；号码仅在已授权且运营商提供时显示。选项本地保存，重启或覆盖安装后保留。BLE、VoWLAN、Relay 和 Android 本机拨号均使用此设置，无需联网选卡。
 
 AirSIM 使用系统 Telecom 的 `EXTRA_PHONE_ACCOUNT_HANDLE` 指定卡，不修改系统默认通话卡，也不修改默认短信卡。每次拨号重新检查账户；指定卡被停用、移除或电话状态权限被撤销时，明确报错，不自动改用其他卡。紧急呼叫仍由系统的安全路由决定，不保证使用此选项。
 
@@ -207,7 +236,7 @@ AirSIM 使用系统 Telecom 的 `EXTRA_PHONE_ACCOUNT_HANDLE` 指定卡，不修�
 
 Android 13 及以上的 Standalone 支持尝试虚拟免提。「兼容上行（实验）」默认关闭，目前仅在真我 GT5 Pro（RMX3888）和调试版三星 SM-F766U 上提供。Android 12 的 Redmi 9 仍使用原 PCM 音频桥。
 
-1. 先在原设置下测试一通远端电话。挂断后，进入「设置 → 远端通话音量与本机声音」，先打开「虚拟免提」，再打开「兼容上行（实验）」。
+1. 先在原设置下测试一通远端电话。挂断后，进入「设置 → 音频与权限 → 音频兼容性」，先打开「虚拟免提」，再打开「兼容上行（实验）」。
 2. 再次接通远端电话后，系统重定向负责接收声音，普通电话通道负责发送声音。此时会尝试静音安卓本机。请分别确认双方能听到对方、安卓本机是否仍出声，以及挂断后本机声音是否恢复。
 3. 在「状态 → Agent 自动检测」查看上一通的 N4（实际音频路径或回退）和 N8（上行写入与路由）。即使写入成功，仍需对方确认实际可听。出现单向无声时，挂断后关闭兼容上行。关闭虚拟免提也会清除此选项。
 
@@ -285,6 +314,6 @@ adb install -r android-standalone/build/android/AirSIM-Android-Standalone-debug.
 
 配对 iPhone 可在拨号页选择**本次通话**使用的 SIM/PhoneAccount：BLE `device_info` 与 VoWLAN `/v1/health` 新增 `sim_slots`（id/label/number/default），BLE `dial` 与 VoWLAN `/api/calls/dial` 接受 `sim_account`。安卓通过 `DefaultCallAccount.dialExtras(context, simAccount)` 只覆盖本次 `placeCall`，不修改 App 的全局默认通话卡；卡槽 ID 只用于匹配 Telecom handle，号码不写入日志。只有多于一个 call-capable 账号时 iPhone 才显示选择按钮。当前三星仅一个 SIM 账号，真机未显示该按钮；AVF Go Agent 与 Cloud Relay 命令尚未透传 `sim_account`，会回退默认卡。
 
-# 未发布：Relay 命令路由
+## Relay 命令路由
 
-工作区新增 Agent 定向云端命令、稳定连接后才重置的退避，以及 WSS / HTTP 共用冷却；不改变正常心跳或本地通路。[协议与升级顺序](../docs/relay-agent-routing.md)。未安装或发布本轮构建。
+多台安卓按 Agent 定向收取云端命令。连接稳定后重置退避，WSS 与 HTTP 补漏共用冷却时间。见[协议与升级顺序](../docs/relay-agent-routing.md)。

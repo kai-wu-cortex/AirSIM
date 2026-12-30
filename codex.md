@@ -1,5 +1,16 @@
 # AirSIM 全项目 Codex 部署辅助
 
+## 选择本次部署路径
+
+以当前请求和[根 README](README.md)为准。下方带日期的记录只用于版本追溯，不是本次操作授权。部署、推送和发布需分别核对当前请求的范围。
+
+- **个人扫码自建**　从 [Docker 操作指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md) 开始，核对 `tether` 同一提交的 iPhone、Android Standalone 和服务器。`push-relay-worker/self-hosted/start.sh` 管理独立容器。默认使用前台收件箱，部署服务器无需 Cloudflare 或 Apple 凭据。后文 Wrangler 与 Dashboard 的配置只适用于完整 Worker。
+- **可选锁屏提醒**　先核对[签名方网关](push-relay-worker/wake-gateway/README.md)、主应用标识和 Apple 环境。网关独立部署，由用户在 iPhone 主动授权。不要把网关的私钥放进扫码版 Relay。
+- **独立完整推送**　按 [ECS](push-relay-worker/self-hosted/README.md) 或 [Cloudflare](push-relay-worker/README.md) 各自的手册配置。NAS 转发 VoWLAN 使用[域名 TLS 直连](docs/self-hosted-tls-direct.md)。
+- **验收**　使用非交互输出避免启动时生成邀请。让用户在可信终端运行 `./start.sh pair`。不得在对话、日志或提交中显示邀请码、配置链接或令牌。按[真机验收表](push-relay-worker/self-hosted/PRIVATE-RELAY.md#真机验收)分别报告服务健康、安卓熄屏心跳、双向通话、短信和 iPhone 锁屏提醒。
+
+## 历史版本记录
+
 2026-10-31 发布准备：Apps `v0.9.8.20`，Android `0.9.8.20 (125)`、iOS／Watch／Live Activity `0.9.8 (152)`，见 `docs/releases/0.9.8.20.md`。用户授权本轮提交推送 VoBLE、GitHub Release 与 TestFlight 上传；不部署 Worker、不发布 Linux Agent、不改变现有 Latest 标记。TestFlight 必须使用 production APNs，上传／处理／外测状态分开记录。以下版本和授权仅为历史记录，不能扩展未来任务权限。
 
 未发布试验性功能：NAS／软路由自建域名 TLS 直连见 `docs/self-hosted-tls-direct.md`。支持 HTTPS 域名首次配对，以及已配对设备主动添加 HTTPS／PCM TLS 路由；沿用 Android 私网网关和 HMAC／身份验证。首次配对使用临时 TLS 入口，不直接暴露安卓明文配对或 AVF 内部端口，不新增后台推送。修改时同步 iPhone 与 Watch 的可选 `pcm_tls` 字段，保留旧路由解码、设备绑定、关闭／删除清理及通话路径固定。
@@ -14,7 +25,7 @@
 
 本文为 AI 编码代理提供 AirSIM 全仓库的事实来源、构建顺序、部署边界和安全约束。开始任务前先阅读根目录 `README.md`，再阅读所修改组件的 README 和实际源码。涉及 AVF 安装、配对或恢复时，还要阅读 `docs/AVF_INSTALL_GUIDE.md` 和 `LLM.txt`。源码与测试是协议事实来源；本文不能替代它们。
 
-当前发布基线（2026-10-14）：Apps `v0.9.7.1`，Android `0.9.7.1 (81)`，iOS `0.9.7 (81)`；Android 10–13 修复版推荐安装 Standalone。兼容用 AVF Agent 保持 `v0.4.6`（Debian `0.4.6-1`），Relay 协议 `0.2.1`。GitHub IPA 为 unsigned 重签包；维护者通过 Xcode 单独上传 TestFlight，上传、处理和审核状态不能混为一谈。维护者 AirSIM Relay 为 `https://airsim-push.remotepilot.site`；DJOneHub 的 `https://push.remotepilot.site` 不得用于 AirSIM。历史 Release 文档中的旧版本号属于归档事实，不能机械替换。
+历史发布基线（2026-10-14）：Apps `v0.9.7.1`，Android `0.9.7.1 (81)`，iOS `0.9.7 (81)`；Android 10–13 修复版推荐安装 Standalone。兼容用 AVF Agent 保持 `v0.4.6`（Debian `0.4.6-1`），Relay 协议 `0.2.1`。GitHub IPA 为 unsigned 重签包；维护者通过 Xcode 单独上传 TestFlight，上传、处理和审核状态不能混为一谈。维护者 AirSIM Relay 为 `https://airsim-push.remotepilot.site`；DJOneHub 的 `https://push.remotepilot.site` 不得用于 AirSIM。历史 Release 文档中的旧版本号属于归档事实，不能机械替换。
 
 本版改动：iOS「配对安卓手机」的本地配对开关仅控制本次配置包，不写全局模式；Agent 自动注册须保护该本地配置，配对与在途 Agent 写入串行化。Android API 29+ 兼容分支见共享 README；旧 AVF 恢复在 API 34 以下采用可点击通知，不调用新 ActivityOptions 方法。云端挂断代际隔离与 PCM 抖动优化见 `docs/cloud-pcm-resilience.md`，用户已反馈本轮真机挂断 UI 不再重现、声音更稳；不代表全机型/弱网/Watch 验收。
 
@@ -31,7 +42,7 @@ AirSIM 以 Android 手机作为蜂窝电话与短信终端：
 - 推荐的 Android Standalone APK 对接 Android Telecom、短信、Shizuku 音频桥，并在前台服务中内置 Agent。
 - 内置 Agent 维护设备状态、命令编排、Relay 会话与媒体状态，不使用 AVF、Terminal、Debian、`8575/8576` 或 `airsim-installerd`。
 - 旧 Android AVF Agent 与 `airsim-installerd` 仅用于兼容和回退。
-- iPhone 与 Apple Watch 通过 VoWLAN 或 Cloudflare Relay 使用通话和短信能力。
+- iPhone 可选择 VoWLAN、VoBLE 或云端 Relay。Watch 独立推送需匹配的完整服务。
 - Cloudflare Relay 负责公网事件、APNs、命令队列、Dashboard 与媒体中继。
 
 不要把 AirSIM 描述为软 SIM、运营商替代品或紧急呼叫服务。不要恢复历史品牌、历史硬件模块方案或与当前三星 Android 架构不一致的说明。
@@ -80,7 +91,7 @@ AirSIM 使用 `PolyForm-Noncommercial-1.0.0`，属于源码可见项目而不是
 - Android keystore、Apple 签名身份和 provisioning profile
 - 真实号码、完整短信、Push token 与 PCM 数据
 
-Relay 的 `APNS_P8` 和 `DASHBOARD_TOKEN` 是必需的 Cloudflare Worker Secret。`wrangler.example.toml` 只能声明名称；生产值使用 `wrangler secret put`、versions secret 流程或 CI Secret Store 提供。不要把 Secret 放入 `[vars]`。
+完整 Worker 的 `APNS_P8` 和 `DASHBOARD_TOKEN` 是必需的 Cloudflare Worker Secret。`wrangler.example.toml` 只能声明名称；生产值使用 `wrangler secret put`、versions secret 流程或 CI Secret Store 提供。不要把 Secret 放入 `[vars]`。
 
 任何部署操作前都要检查：
 
@@ -179,7 +190,7 @@ npx wrangler deploy --dry-run --config wrangler.toml
 - sandbox 和 production token 未混用。
 - VoWLAN 配对、CallKit、PushKit、Watch、Live Activity 和媒体已在真机验证。
 
-### Relay
+### Cloudflare 完整版 Relay
 
 - 使用部署者自己的 Cloudflare 账户、KV、Durable Objects 和域名。
 - AirSIM hostname 不得复用或覆盖 DJOneHub 的 `push.remotepilot.site`；维护者部署使用 `airsim-push.remotepilot.site`。

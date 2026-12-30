@@ -1,5 +1,7 @@
 # AirSIM iOS 与 watchOS
 
+[首次配置](#首次配置) · [自建 Relay 与官方唤醒](#自建-relay-与官方唤醒) · [短信加密](#端到端加密云端短信) · [构建与测试](#构建与测试) · [签名与推送](#签名与推送)
+
 ## 当前源码中的 iPhone 功能
 
 以下说明适用于当前源码。已发布安装包的功能范围请查看[对应版本说明](https://github.com/kai-wu-cortex/AirSIM/releases)。
@@ -9,6 +11,24 @@
 - **暗色外观**　主界面、通话页和新功能介绍页改用纯黑背景。浅色外观保持原样。
 - **最近与短信**　切换这两个标签时，仅顶部按钮做过渡。「最近」右上角的信封可将全部未接来电标为已读，勾号用于选择通话记录。在「短信」点左上角「… → 选择会话」。选中项目后，可在底部标为已读或删除。
 - **多卡短信**　同一发件人的短信按来源设备和本机线路分开。优先按本机号码区分，缺少号码时再用订阅标识或卡槽。会话列表按实际记录显示卡槽、运营商、本机号码及设备名，换卡后不会用新卡号码补写旧短信。回复时优先匹配原设备上的原卡，无法唯一确认时点「选择回复线路」手动指定。
+
+## 自建 Relay 与官方唤醒
+
+使用 `tether` 同一提交的 iPhone、[Android Standalone](../android-standalone/README.md#自建-relay-与熄屏检查) 和[扫码版服务器](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)。从「设置 → 设备 → 云端 Relay」进入，部分布局显示为「连接与设备」。以下操作请在通话结束、允许云端连接时进行。
+
+1. **准备服务器**　「AI 一键部署自建 Relay」提供可展开、可复制的部署提示词。它不会自动操作服务器，也不读取本机的配对凭据。若已经部署，直接使用服务器可信终端的 `./start.sh pair`。
+2. **扫描并核对**　点「扫描自建 Relay 二维码」，检查「将连接到」中的 HTTPS 主机与端口。相机不可用时，用 `./start.sh pair --uri` 生成配置链接，选择「粘贴配置链接 → 检查配置」。邀请有效期 5 分钟，只可领取一次。不要把链接发到聊天里。
+3. **同步设备**　已有配对时，两端连到同一 Wi-Fi，保持安卓本地网关在线，点「确认并同步」或「开启自建 Relay 并同步」。尚未配对时点「确认配置，稍后添加设备」，再按[首次配置](#首次配置)添加安卓，允许该次配对写入云端。原来仅本地使用的手机不会因此自动取得云端能力。
+4. **验证**　在实时状态中分别检查安卓的最近心跳、控制指令、iPhone 前台收件箱和官方唤醒。运行「云端连接自检」，选对设备和卡槽。将通话连接方式暂时选为「云端」，用另一部测试手机实际收发短信并接听。通话期间检查上下行，模拟情景只供预览。
+
+| 使用情景 | 行为与处理 |
+| --- | --- |
+| 官方唤醒关闭（默认） | 前台从自建收件箱收取。锁屏来电不保证响铃，重新打开 App 可补收仍在队列中的短信 |
+| 需要锁屏提醒 | 由签名方配置[独立唤醒网关](../push-relay-worker/wake-gateway/README.md)。构建中的 `AIRSIM_WAKE_GATEWAY_URL` 必须与服务端 `WAKE_GATEWAY_URL` 一致。允许系统通知后手动打开「官方唤醒」，在真机上验证锁屏来电和普通短信。声音与指令仍走自建服务器 |
+| 安卓回执未确认 | 确认对应手机在线并已配对，回到同一 Wi-Fi 点「重试同步到安卓」。若自建连接被停用，可点「恢复自建 Relay 连接」 |
+| 要回到原服务器 | 先补收重要短信，确保各安卓本地可达。点「恢复原来的 Relay → 恢复原配置」。若有回执丢失，点「重试恢复原来的 Relay」。网关撤销未完成时按提示重试撤销，切勿先删除旧服务器 |
+
+完整版 Cloudflare 或 ECS 使用「保存 Relay 地址」。扫码前台模式无需在服务器保存 Apple 私钥。可选唤醒只覆盖 iPhone，不含独立 Watch 推送或远程启动 Live Activity。详见[真机验收](../push-relay-worker/self-hosted/PRIVATE-RELAY.md#真机验收)。
 
 ## iPhone 本机通话录音
 
@@ -21,6 +41,9 @@
 - 运行 `iOS/scripts/test-call-recording.sh` 可用合成音频验证混音、保存、解码、导出与批量删除，无需拨打电话。
 
 「设置 → 来电与短信 → 最近通话 → 隐藏未知 SIM 提示」默认开启。列表只显示已知的卡槽、对应号码及来源信息，未记录卡槽时可在通话详情里查看当前可用卡片。关闭开关后恢复完整列表提示。
+
+<details>
+<summary>旧版发布记录与验证范围</summary>
 
 2026-11-08：[Apps v0.9.8.24](../docs/releases/0.9.8.24.md)，iOS／Watch／Widget `0.9.8（175）`。包含云端音频缓冲、兼容端短信加密、SIM 与未接通知和运营商语音开关；AVF Linux Agent 未更新，不能仅通过更新 Bridge 获得新媒体能力。发布及实机验证范围见说明；以下旧版本记录保留追溯。
 
@@ -38,12 +61,14 @@
 
 本轮应用版本为 [0.9.8（92）](../docs/releases/0.9.8.md)：本地双通道／多安卓归属、配对与 Verbose 改进、云端 Android 挂断回执兼容及设置顶部的派生本地模式开关。公开 full／sideload IPA 均须重签；TestFlight 上传状态单独核对。后文 91 及更早版本为历史记录。最新真机验收尚未全部完成，详见发布说明。
 
-## 未发布功能：端到端加密云端短信
+</details>
 
-见 [issue #24](https://github.com/kai-wu-cortex/AirSIM/issues/24) 第一阶段：Standalone 收到的短信经 Relay 推给 iPhone 时，Relay 和 APNs 只看到密文。需要 Relay（[#25](https://github.com/kai-wu-cortex/AirSIM/pull/25)，已合并，部署后生效）与安卓 Standalone（[#27](https://github.com/kai-wu-cortex/AirSIM/pull/27)）也支持；任何一端是旧版本时照旧明文。
+## 端到端加密云端短信
+
+[issue #24](https://github.com/kai-wu-cortex/AirSIM/issues/24) 对应安卓收到短信后转发给 iPhone 的路径。扫码版为每台安卓同步独立密钥，缺少密钥时暂停上传。短信密钥无法从 Relay 恢复。外发短信指令和通话音频由中继处理，不在这项加密的范围内。以下协商和旧版兼容说明针对传统云端配对。
 
 - **何时启用**：云端（非「本地模式配对」）配对时，Relay 的 `/healthz` 声明 `capabilities.e2e_sms: 1`、安卓在 Bonjour TXT（`e2e=1`）或 `/pair/v1/info` 中声明支持、且共享钥匙串组可写，iPhone 才为这次配对生成 32 字节钥匙，只放进六位码加密的配对包（`e2e_key`）。注册信息本身、之后的 `/api/push/register` 和 Relay 注册都不含它。已在用云端的用户需要在同一 Wi-Fi 下重新配对一次；成功提示带「云端短信已加密」。
-- **钥匙保存**：配对回执未经认证，钥匙与 VoWLAN 密钥一起暂存，安卓通过身份验证（手动地址或 HTTPS 域名配对的端口证明，或签名健康检查）后才按 agentID 写入钥匙串组 `$(AppIdentifierPrefix)airsim.e2e-sms`，首次解锁后可读，不同步、不随备份迁到其他设备。每次云端配对换新钥匙；不带钥匙的云端配对删除旧钥匙；本地模式配对不改动；删除已配对设备不删除钥匙（下一次云端配对会替换或删除它）。
+- **钥匙保存**　通过受认证的配对事务回执或完成本地网关的身份验证后，按 agentID 存入共享钥匙串组 `$(AppIdentifierPrefix)airsim.e2e-sms`，首次解锁后可读。密钥不会通过 Relay 同步到其他 iPhone。本地模式配对不改动云端密钥。
 - **通知**：Relay 推送占位文案「AirSIM／新短信」并带 `mutable-content`。`AirSIMNotificationService` 解密后换成真实发件人、正文和会话分组，副标题与明文推送一样显示「接收于 SIM n」或「SIM 未知」；无法解密时显示「这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。」，重启后首次解锁前显示「解锁 iPhone 后，在 AirSIM 中查看这条短信」。
 - **短信密钥连续性**：重新配对时最多保留三份旧密钥，七天内可解密延迟到达的旧推送。新 Android 的注册确认回执绑定完整配对事务，iPhone 验证后即可保存短信密钥，PCM 未就绪不再阻塞短信密钥确认。仍需单独验证通话端点；已有密钥丢失不能从 Relay 密文恢复，需要两端更新后重新进行一次云端配对。
 - **历史与防伪**　App 收到推送时同样解密后再写历史，截断标记的处理与明文推送的 `content_truncated` 相同。接收卡槽（`sim_slot`）只取密文里的值，不采用推送里另带的明文字段。对已有钥匙的安卓，明文短信推送不写历史。推送若经过扩展，通知改为「收到一条未加密的短信推送，已忽略」。
@@ -51,11 +76,11 @@
 已知限制：
 
 - 防伪按安卓设备区分：Relay 仍可用一台没有钥匙（或不存在）的安卓编号推送明文；不带 `mutable-content` 的推送不经过扩展，横幅显示 Relay 发来的原文（但不写入历史）。
-- 钥匙跟随 Relay：在 iPhone 上更换 Relay 地址会清除短信钥匙，云端短信回到明文，需在新 Relay 下重新配对才能再次加密。安卓在 Standalone 与 AVF 之间切换后也要重新配对；在此之前，这台安卓发来的明文短信不会写入历史（通知仍会显示）。
-- 自动发现配对在通话网关身份验证完成前只把钥匙暂存在内存；此时退出 AirSIM，之后的云端短信会提示无法解密，需要重新配对。重新配对时 Relay 不可达（已重试三次）或不支持，会关闭原有加密，成功提示会写明「云端短信加密已关闭」。
+- 手动切换完整版的 Relay 地址前，确认能在同一 Wi-Fi 下重新配对并检查加密状态。扫码切换时保留原配置用于恢复。安卓在 Standalone 和 AVF 间切换后需重新验证配对。
+- 若未收到有效配对回执、网关身份也未验证完成，请等配对结果明确显示短信加密状态后再离开页面。若密钥已丢失，请在两端更新后同网重新配对。
 - 云端推送的短信不会自动复制验证码，与加密前相同；只有局域网和蓝牙路径会复制。
-- 签名构建必须为主 App 和扩展开启同一个 Keychain Sharing 组。未开启时（包括未签名构建和重签时漏掉 entitlements）App 不会下发钥匙，云端短信保持明文。
-- 只在 GitHub Actions 的 Xcode 27 模拟器上完成未签名构建和 XCTest；尚未在真机上验证钥匙串共享、APNs、通知扩展和 Apple Watch 上的镜像通知。
+- 主 App 和通知扩展需要相同的 Keychain Sharing 组。漏签会影响密钥共享和通知解密，应修复签名并重新验证加密状态。
+- 未签名模拟器测试不覆盖真机钥匙串共享、APNs、通知扩展和 Watch 镜像通知，发布前需单独验证。
 
 ## 未发布修复：短信会话与 Tab 栏转场
 
@@ -86,7 +111,9 @@ iPhone 在 CallKit 生命周期进入 `active` 或终止状态时，经 WatchCon
 
 批量删除仍只删除此 iPhone 的 AirSIM 记录，沿用持久化删除标记防止旧同步回流；写入失败保留消息与选择。分享仅包含选中正文，按会话顺序作为独立文本项目交给系统分享面板，不默认附加号码或设备标识，关闭面板后保留选择。未部署 Relay、未改跨端协议、未发布或上传 TestFlight。
 
-## 未发布修复：云端后台待机状态
+## 云端后台待机状态
+
+扫码版的前台收件箱、实时状态和锁屏唤醒各自独立。打开「云端 Relay」时，状态卡会定期查询对应设备。以下说明指后台待机和旧版拨号页的最近状态快照，详见[分端检查](../docs/ios-standby-recovery.md)。
 
 云端查询调度与结果接收时间分开记录，切后台重新允许事件触发查询时，不再把已收到的云端在线结果当成过期。本地 HTTP 链路不可达不会覆盖最近确认的云端待机状态；空闲后台／锁屏保留最近一次查询结果，不增加 Relay 定时请求，也不代表持续实时探测。回到前台、云端拨号前及已有的通话事件查询仍核对新状态；新结果离线、自检刷新失败或关闭云端模式时不会继续保留在线缓存。候选包已保留数据覆盖安装到 iPhone Air 并启动，270 项 XCTest 复跑通过；用户暂不方便测试，灵动岛与锁屏真机显示仍待复验。此修复尚未提交、推送或发布。
 
@@ -134,9 +161,7 @@ build 84 新增短信单条、会话及多选删除，仅删除 iOS AirSIM 本�
 
 build 83 新增[手动 IP＋配对端口](../docs/manual-ip-pairing.md)，可绕过 Bonjour 发现，支持局域网 IPv4 及 Tailscale `100.64.0.0/10`。两端 App 都需更新；不需要修改 Linux Agent 或 Relay。真实 Tailscale 两端配对、短信、通话音频仍待真机验收。
 
-该目录包含面向三星 Android 电话端的 iPhone、Apple Watch、Live Activity 与共享模型。客户端可通过 VoWLAN 或 VoBLE 直连三星手机，也可通过独立 Cloudflare Relay 使用远程通话与短信。
-
-当前应用构建为 `0.9.7 (81)`，随 [Apps v0.9.7.1](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.7.1) 提供 unsigned IPA；维护者另行通过 Xcode 上传 production 构建至 TestFlight，上传/处理/审核状态需分别核对。配套 AVF Agent 为 [`v0.4.6`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.6)。维护者 `com.eric3u.airsim` 构建使用 `https://airsim-push.remotepilot.site`；自行更换 Bundle ID 后必须使用自己的 Relay 和 APNs 凭据。
+客户端支持 VoWLAN、VoBLE 和云端 Relay。构建版本以当前 Xcode 工程为准，已发布的 IPA 和配套版本见 [GitHub Releases](https://github.com/kai-wu-cortex/AirSIM/releases)。
 
 ## Xcode 工程
 
@@ -188,7 +213,7 @@ Standalone 的本地 Gateway 与云端通话描述仍分别生成后端 ID；两
 
 ### 短信收发与推送
 
-AirSIM 与 DJOneHub 采用相同的通道分工，但使用各自独立的 Relay 和 APNs topic：iPhone 发短信时，VoWLAN 就绪则直接调用 Agent；离线且云端模式开启时，向 Relay 提交经设备鉴权的 `send_sms` 命令，由 AVF Agent 执行并回传结果。Agent 收到短信后，把带 `delivery_id` 的事件送到 Relay；Relay 使用主 App topic 的普通 APNs `alert` 通知 iPhone，App 保存本地历史并按 `delivery_id` 与下次 Agent 同步去重。点开通知会进入发件人会话，冷启动时也会保留这一导航请求。启用端到端加密后，Relay 推送里只有密文，由通知扩展和 App 各自解密，见上文「端到端加密云端短信」。
+iPhone 发短信时可通过本地 Agent 或 Relay 的 `send_sms` 命令交给选定的安卓和 SIM。收信时，扫码版通过自建收件箱补收，按需交给官方唤醒网关。完整版使用主 App 的普通 APNs 通知。通知和同步使用消息身份去重，点开通知进入来源会话。加密短信由通知扩展和 App 各自解密，见[端到端加密云端短信](#端到端加密云端短信)。
 
 PushKit VoIP push 仅用于真实来电并交给 CallKit，不能拿它承载短信正文或唤醒发信任务。短信通知需要用户允许普通通知、iPhone 已取得 alert token，且 Relay、Agent 注册与心跳正常。普通 APNs 的送达及后台执行由 iOS 决定；正式验收必须分别测试前台、锁屏、冷启动和云端发信，不应把控制面自检通过等同于短信实测通过。
 
@@ -202,7 +227,7 @@ PushKit VoIP push 仅用于真实来电并交给 CallKit，不能拿它承载短
 3. 提交 VoWLAN 配对前，可展开「本次配对的云端通知」。开启「仅本次配对不写入云端」只写入 VoWLAN 密钥，关闭后还会写入 Relay 和推送配置。该选项不改变通话连接方式。
 4. 在「配对结果」分别检查设备保存状态、云端短信加密和 VoWLAN 通话网关。若要通话，还要确认安卓 PCM 音频桥就绪。可在「连接与设备 → 通话连接方式」选择偏好的通话链路。
 
-如需云端功能，先在「设置 → 连接与设备 → 云端 Relay」确认服务器地址与签名身份匹配。自行更换 Bundle ID 的构建须配置独立 Relay。在「来电与短信」检查「云端通知」。配对后可在「云端 Relay」页运行「云端连接自检」，自检不会拨号或发短信。开启「纯本地模式」后，自动模式只尝试本地链路，云端通知和云端自检会停用。
+如需扫码配置，见[自建 Relay 与官方唤醒](#自建-relay-与官方唤醒)。使用完整 APNs 部署时，先在「设置 → 连接与设备 → 云端 Relay」确认服务器地址与签名身份匹配。自行更换 Bundle ID 的构建须配置独立 Relay。在「来电与短信」检查「云端通知」。配对后可在「云端 Relay」页运行「云端连接自检」，自检不会拨号或发短信。开启「纯本地模式」后，自动模式只尝试本地链路，云端通知和云端自检会停用。
 
 ### 管理已配对 Android 设备
 
@@ -217,6 +242,14 @@ PushKit VoIP push 仅用于真实来电并交给 CallKit，不能拿它承载短
 在「设置 → 连接与设备 → 添加设备 → 公网域名配对」填写域名和端口，通过临时 HTTPS 入口完成首次配对。NAS 终止 TLS 并转发到现有安卓私网网关。保存前会验证证书和该设备的 nonce 绑定身份签名。连接时优先使用局域网，通话中不换地址。此功能不新增后台推送。网关示例、Watch 兼容和验收边界见 [自建域名 TLS 直连](../docs/self-hosted-tls-direct.md)。
 
 ## 构建与测试
+
+以下命令从仓库根目录运行。先验证自建配置、扫码、撤销与恢复、短信通知归属和云端 SIM 列表，再做 Xcode 测试。
+
+```sh
+./iOS/scripts/test-private-relay.sh
+sh iOS/scripts/test-notification-ownership.sh
+sh iOS/scripts/test-cloud-sim-roster.sh
+```
 
 ```sh
 xcodebuild -project iOS/AirSIM.xcodeproj \
@@ -251,13 +284,13 @@ xcodebuild -project iOS/AirSIM.xcodeproj \
 
 只替换签名证书而保留其他人的 Bundle ID 不会获得对应 App ID/APNs topic 的权限。主 App、Watch、Live Activity、Notification Service Extension、provisioning profile 与 Relay 必须使用同一套标识关系。
 
-Relay 地址通过 `AIRSIM_PUSH_RELAY_URL` 注入，APNs 环境通过 `AIRSIM_APNS_ENVIRONMENT` 配置。Debug 开发签名对应 APNs `sandbox`，Release/TestFlight 对应 `production`。
+完整 APNs 部署的默认 Relay 地址通过 `AIRSIM_PUSH_RELAY_URL` 注入，APNs 环境通过 `AIRSIM_APNS_ENVIRONMENT` 配置。Debug 开发签名对应 APNs `sandbox`，Release/TestFlight 对应 `production`。
 
-不要把 DJOneHub 的 `https://push.remotepilot.site` 填入 AirSIM。该地址只允许 DJOneHub Bundle ID；AirSIM 与 DJOneHub 的设备注册、命令队列、媒体会话和 Dashboard 相互隔离。维护者 AirSIM 地址也只接受 `com.eric3u.airsim`，开源使用者更换 Bundle ID 后必须同步更换 Relay `ALLOWED_BUNDLE_ID` 和 APNs 凭据。
+不要把 DJOneHub 的 `https://push.remotepilot.site` 填入 AirSIM。该地址只允许 DJOneHub Bundle ID；AirSIM 与 DJOneHub 的设备注册、命令队列、媒体会话和 Dashboard 相互隔离。维护者 AirSIM 地址也只接受 `com.eric3u.airsim`，自行签名时必须让服务器的 `ALLOWED_BUNDLE_ID` 匹配主 App。完整 APNs 部署另需匹配的 Apple 推送凭据。
 
-新安装需要重新完成三星配对、通知授权、CallKit/PushKit 注册和 Watch 配套安装。
+新安装需要重新完成安卓配对、通知授权、CallKit/PushKit 注册和 Watch 配套安装。
 
-GitHub Release 中的 `AirSIM-iOS-<version>-unsigned.ipa` 是供重签的 arm64 构建产物，不包含 `_CodeSignature` 或 `embedded.mobileprovision`，不能直接安装。不能只签主 App：必须同步替换并签署 Watch App、Live Activity Extension 与 Notification Service Extension 的 Bundle ID、entitlements 和 provisioning profile。重签时若丢掉共享钥匙串组，App 不会下发短信钥匙，云端短信保持明文。公开 Release 不应上传包含开发设备 UDID 的 development/ad hoc IPA。
+GitHub Release 中的 `AirSIM-iOS-<version>-unsigned.ipa` 是供重签的 arm64 构建产物，不包含 `_CodeSignature` 或 `embedded.mobileprovision`，不能直接安装。不能只签主 App：必须同步替换并签署 Watch App、Live Activity Extension 与 Notification Service Extension 的 Bundle ID、entitlements 和 provisioning profile。重签时若丢掉共享钥匙串组，可能无法同步短信密钥或解密通知。公开 Release 不应上传包含开发设备 UDID 的 development/ad hoc IPA。
 
 ### 干净打包与侧载候选包
 
@@ -288,12 +321,12 @@ sh iOS/scripts/test-package-unsigned.sh
 - VoWLAN Secret 保存在 Keychain，不写入 UserDefaults 或日志。
 - 配对使用 X25519、HKDF-SHA256 与 AES-256-GCM。
 - 控制请求使用 HMAC-SHA256、时间窗口和 nonce 防重放。
-- 通话 PCM 仅在内存和网络流中处理，不落盘。
+- 日常通话按流处理 PCM。手动开启[通话录音](#iphone-本机通话录音)时，iPhone 会在本机保存录音文件。
 - 日志与错误界面不得显示设备 Secret、HMAC、Push token 或完整媒体地址。
 
 ## 当前状态
 
-模拟器构建与测试已覆盖主要协议和传输选择。正式发布前仍需完成 Apple 签名、实体 iPhone/Apple Watch 安装、三星实机拨号接听、双向语音、短信与后台推送验收。
+模拟器构建与测试已覆盖主要协议和传输选择。正式发布前仍需完成 Apple 签名、实体 iPhone/Apple Watch 安装、安卓实机拨号接听、双向语音、短信与后台推送验收。
 
 ### 可变尺寸窗口与 iPhone Duo
 

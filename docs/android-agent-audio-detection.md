@@ -1,6 +1,8 @@
 # Android Agent 音频自动检测
 
-状态：2026-11-03，VoBLE 工作树中的未发布改动。适用于共用 Android Bridge 界面的 Standalone / AVF Bridge；检测对象是安卓端的特权 PCM 音频桥，不是 Linux Agent 的在线状态。
+当前 Standalone 可按节点排查 VoWLAN、VoBLE 和云端通话。AVF Bridge 保留原检测入口。这里检查安卓 PCM 桥和通话过程，Linux Agent 在线、Relay 心跳新鲜或唤醒已授权都不能单独证明双方听得到声音。
+
+使用[自建 Relay](../push-relay-worker/self-hosted/PRIVATE-RELAY.md#真机验收)时，先在 iPhone 将通话连接方式选为「云端」，再核对安卓、控制指令和媒体路径。安卓熄屏后收不到接听指令时，先看[心跳与待机探测](relay-agent-routing.md#区分心跳命令和媒体)。
 
 ## 用户入口
 

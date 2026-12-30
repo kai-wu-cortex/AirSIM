@@ -1,6 +1,13 @@
-# AirSIM 三星 Android 控制 App
+# AirSIM Android 控制 App
 
-本目录是 AVF Bridge 和 [Standalone](../../android-standalone/README.md) 共用的 Android 控制端源码。新安装推荐 Standalone。以下配对发现、双卡短信识别和 Shizuku 音频桥恢复改动尚未发布。
+本目录是 AVF Bridge 和 [Standalone](../../android-standalone/README.md) 共用的 Android 控制端源码。新安装推荐 Standalone。
+
+| 安装包 | 配对与云端入口 | 诊断 |
+| --- | --- | --- |
+| Standalone | 从「状态」配对 iPhone。使用 [Docker 扫码版 Relay](../../push-relay-worker/self-hosted/PRIVATE-RELAY.md) 时由 iPhone 扫码，再通过已验证的同网连接同步到安卓 | 「设置 → 连接与服务 → 云端 Relay」查看实时状态。「调试」查看当前通话或上一通 |
+| AVF Bridge | 先按 [AVF 指南](../../docs/AVF_INSTALL_GUIDE.md)完成本机 Agent 配对。需要云端时使用兼容的完整 Relay 与原注册流程 | 分别核对 Linux Agent、安装服务、安卓 PCM 桥与云端心跳 |
+
+同一事件的心跳、控制连接和媒体帧分别判断。排查熄屏超时或锁屏不响，请先看[分端验收](../../android-standalone/README.md#自建-relay-与熄屏检查)。不要把 Relay 邀请链接填入 AVF 控制令牌框。
 
 [VoWLAN 靠近配对使用与排查](../../docs/nearby-pairing.md) · [Wi-Fi 与热点发现](../../docs/private-wlan-discovery.md) · [已发布安装包](https://github.com/kai-wu-cortex/AirSIM/releases)
 

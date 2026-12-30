@@ -1,16 +1,17 @@
 # AirSIM Cloudflare Relay 部署手册
 
-个人用户可先看 [Docker 自建 Relay 与扫码配置](self-hosted/PRIVATE-RELAY.md)。此模式默认只使用自建服务器，支持前台来电与离线短信补收。可选的 [官方唤醒网关](wake-gateway/README.md) 由客户端签名方运营。下面的 Cloudflare 完整部署仍使用原来的注册和推送配置。
+## 先选部署方式
 
-> ECS / VPS 第二种部署方式：见 [独立 Relay 部署说明](self-hosted/README.md)。复用本目录业务代码，独立存储与域名；公网启用需另行验证 HTTPS/WSS、备案和推送。
+| 方案 | 用户入口 | Apple 推送与存储 |
+| --- | --- | --- |
+| [Docker 扫码版](self-hosted/PRIVATE-RELAY.md) | iPhone「扫描自建 Relay 二维码」 | 服务器端无需 Apple 凭据，使用独立 `private_state` 卷。默认前台收取，可选官方唤醒 |
+| [ECS / VPS 完整版](self-hosted/README.md) | iPhone「保存 Relay 地址」 | 自己管理 APNs、Dashboard 和本地 workerd 数据 |
+| 本文的 Cloudflare 完整版 | iPhone「保存 Relay 地址」 | 自己管理 APNs、Worker、KV、Durable Objects 与域名 |
+| [官方唤醒网关](wake-gateway/README.md) | 在扫码版上手动开启「官方唤醒」 | 由签名方单独部署，向 Apple 投递通知。通话音频和指令仍通过自建 Relay |
 
-2026-10-29 未部署候选：[反馈仅允许手动上传](../docs/manual-feedback-policy.md)。`/v1/feedback` 仅接受 `trigger=manual`，其他触发类型在写入 Notion 前拒绝；线上需部署后生效，不改变 APNs、心跳或通话媒体。
+先从外部网络访问实际域名的 `/healthz`。扫码版会返回 `capabilities.private_relay: 1`、`origin`、`private_bundle_id` 和 `wake_gateway`。传统部署没有扫码能力。仅看 `version`、`e2e_sms` 或 HTTP 200 不能选定配置方式。切换部署前，按[恢复步骤](self-hosted/PRIVATE-RELAY.md#5-日常操作与撤销)先同步恢复原配置，不要在通话中切换或混用两套注册信息。
 
-未发布的 v2 定向命令协议、v1 安全兼容与上线顺序见 [多安卓路由说明](../docs/relay-agent-routing.md)。本轮未部署生产；媒体连接路径及存储 namespace 不变。
-
-`push-relay-worker/` 中已经包含可部署的 Relay 后端，而不是域名占位文件。它负责 AirSIM iPhone、Apple Watch、Live Activity 与 Android Standalone 内置 Agent（或旧 AVF Agent）之间的公网控制、APNs 推送、状态同步、命令队列和通话媒体中继。AirSIM 与 DJOneHub 应使用相互隔离的 Worker、KV、Durable Objects 和域名；本项目维护者的 AirSIM 生产域名是 `https://airsim-push.remotepilot.site`，其他部署者应换成自己控制的 Cloudflare 自定义域名。
-
-> 本文中的域名、Cloudflare 资源、Apple Team ID 和密钥都必须替换成部署者自己的值。不要复用其他 AirSIM 环境的 KV、Durable Objects、Dashboard token、设备 Secret 或 APNs 私钥。
+以下章节只适用于完整 Cloudflare 部署。多安卓命令的设备归属和升级顺序见[定向路由](../docs/relay-agent-routing.md)。[反馈](../docs/manual-feedback-policy.md)只允许用户手动提交。示例中的域名、Cloudflare 资源、Apple Team ID 和密钥均需替换。测试资源与生产环境、DJOneHub 及其他 AirSIM 实例分别隔离，不能复用设备密钥、授权令牌或数据存储。旧部署记录仅用来追溯版本。
 
 ## 维护者部署状态（2026-10-09）
 
@@ -311,6 +312,8 @@ curl --fail --show-error \
 
 ## 6. 配置 iOS App
 
+使用完整 Cloudflare Relay 时，在 iPhone「设置 → 设备 → 云端 Relay」保存自己的 HTTPS 地址，随后在同一 Wi-Fi 同步到安卓。运行云端自检，选定具体设备和卡槽。验证时暂时选择「云端」并实际发起通话和收发短信，避免把同网直连误认为云端测试成功。
+
 主 App 的 `Info.plist` 从构建设置读取：
 
 - `AIRSIM_PUSH_RELAY_URL`：例如 `https://airsim-push.remotepilot.site`，不要带尾部路径。
@@ -428,7 +431,7 @@ Worker 和 ECS 自建版共用 `CallMediaSession`。按通话 UUID 前 8 位 `ca
 - Secret 只通过 Wrangler Secret/CI Secret 管理；密钥疑似泄露时立即在 Apple/Cloudflare 轮换并撤销旧值。
 - Dashboard token 与设备 Secret 分离，设备不能调用 Dashboard 管理 API。
 - Worker 只保存设备 Secret 哈希；媒体连接还会校验 call UUID、角色、generation 和单次 call secret。
-- APNs payload 在本实现中统一限制为 4096 字节。短信正文在推送里出现两次（`aps.alert.body` 与 `content`），超长时截到仍能放进 4096 字节的最长前缀（最多 700 个码点，末尾加「…」），并标记 `content_truncated: true`；中文大约 600 字以上就会被截断。
+- APNs payload 在本实现中统一限制为 4096 字节。旧版明文路径的短信正文在推送里出现两次（`aps.alert.body` 与 `content`），超长时截到仍能放进 4096 字节的最长前缀（最多 700 个码点，末尾加「…」），并标记 `content_truncated: true`；中文大约 600 字以上就会被截断。
 - 端到端加密短信（`/v1/events/sms` 带 `e2e` 信封，见 issue #24）：
   - 信封格式：`v` 为数字 `1`；`kid` 为 8 位小写十六进制；`n` 为无填充 base64url，恰好 16 个字符（12 字节 nonce）；`ct` 为无填充 base64url，23–8192 个字符（密文加 16 字节 GCM tag）。还会解码并重新编码验证 ct 为规范 base64url，拒绝不可能的长度与非零尾部填充位；其他键丢弃。
   - 推送只含顶层 `event`、`delivery_id`、`agent_id`、`timestamp`、`e2e`。`aps` 为占位文案「AirSIM／新短信」，带 `mutable-content: 1`、`content-available: 1`，`thread-id` 为 `airsim-sms-agent-<agent_id>`（最多 64 字符），由 iPhone 解密后替换。请求里即使带了 `sender`、`content` 或 `code`，也不会放进推送。
@@ -449,4 +452,4 @@ Worker 和 ECS 自建版共用 `CallMediaSession`。按通话 UUID 前 8 位 `ca
 
 ### 加密短信上线边界
 
-Relay 的 `e2e_sms: 1` 仅声明信封转发能力；本 PR 不生成内容密钥，也不启用安卓加密或 iOS 解密。当前客户端继续发送原有明文短信。只有后续 Android/iOS 的双端能力协商、密钥隔离与 Notification Service Extension 完成后，才可面向用户宣称端到端加密。不要仅依据 Relay 能力打开加密开关，也不要将缺少解密能力的旧客户端切换到密文。
+`e2e_sms: 1` 只说明服务端支持转发加密信封。新版 [Android Standalone](../android-standalone/README.md) 和 [iPhone](../iOS/README.md#端到端加密云端短信) 在配对或扫码同步时完成密钥配置，通知扩展和 App 分别处理解密。扫码版缺少短信密钥时暂停上传。完整部署还需兼容历史配对，请用测试短信核对当前设备的加密状态和实际解密结果。不要将收件加密承诺扩展到外发指令或通话音频。

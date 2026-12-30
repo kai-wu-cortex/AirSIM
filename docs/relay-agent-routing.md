@@ -1,6 +1,17 @@
 # Relay 多安卓命令隔离与重试
 
-本文描述未发布的工作区改动，不表示生产 Relay、APK、IPA 或 TestFlight 已升级。正常心跳仍为 30 秒；不新增 iOS 云端状态查询定时器，VoWLAN / VoBLE 不依赖本协议。
+[扫码版](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)、[完整 ECS](../push-relay-worker/self-hosted/README.md) 和 [Cloudflare Worker](../push-relay-worker/README.md) 共用定向命令逻辑。请按当前服务器实际返回的能力判断支持情况。VoWLAN 和 VoBLE 直接连接不依赖此命令队列。
+
+## 区分心跳、命令和媒体
+
+| 信号 | 计时与用途 |
+| --- | --- |
+| 安卓主动心跳 | 当前 Standalone 亮屏约 120 秒、熄屏约 60 秒尝试上报。按所选 Agent 最近 150 秒内的有效心跳判定在线。每台安卓单独计时 |
+| 自建 Relay 待机探测 | 认证命令连接订阅后约每分钟一次，约 185 秒未续订时停止。只有安卓实际回传的心跳会刷新在线时间 |
+| iPhone 状态页 | 页面可见、允许云端连接时，扫码版约每 15 秒、完整版约每 30 秒查询。刷新状态不会替安卓上报心跳 |
+| 命令和媒体 | 接听、挂断需要控制连接或命令补拉。双向音频另查媒体握手和[上下行节点](android-agent-audio-detection.md) |
+
+多机验证时让 A 熄屏、B 保持在线，依次选择 A 和 B 查看状态。A 的命令不能由 B 领取。A 超时后不能因 B 上报心跳而恢复在线。重连后核对原命令目标和终态，避免再次拨号。
 
 ## 命令归属
 
@@ -36,10 +47,10 @@ Standalone 关闭云端、停止服务或变更 relay / device / secret / agent 
 
 iOS 仅为在途命令查询结果，0.5 / 1 / 2 秒封顶退避；固定同一个命令 ID、目标和注册快照，终态或取消即停止，不重发实际动作。
 
-## 后续上线顺序与验收
+## 上线顺序与验收
 
-需另行授权：先部署兼容的 Relay，再升级安卓 / AVF，最后升级 Apple 客户端。回退 Relay 时暂停新建定向云端动作，不能把具名队列改成广播；本地链路保持独立。
+完整部署先更新兼容的 Relay，再升级安卓或 AVF，最后升级 Apple 客户端。扫码版使用配套的 Standalone 和 iPhone，不依赖 AVF。回退前暂停新建云端命令，保留队列归属，严禁改为广播。
 
 本地回归覆盖多连接、离线目标、跨目标回执、并发命令、实际旧路由的 404 / 405、关闭帧、重连策略及模型复制。APK 构建、模拟器测试和无签名 iOS / Watch 构建不等于真实弱网、锁屏、Watch 停止响铃或生产请求量验收。未执行生产部署或真实电话 / 短信测试。
 
-本轮本地结果：Relay 61 项与独立本地 workerd 多连接验证通过；Android 全套含 API 29–35 兼容检查、Standalone / Bridge 构建通过；AVF Go 全套与 race 通过；iOS 137 项通过，iOS / Watch / Live Activity 无签名 Release 构建通过。独立只读审查发现的三项配置取消问题已在一次修复中增加确定性回归并修复，未进行二次独立审查。
+早期定向命令回归记录（不代表当前构建的覆盖范围）　Relay 61 项与独立本地 workerd 多连接验证通过；Android 全套含 API 29–35 兼容检查、Standalone / Bridge 构建通过；AVF Go 全套与 race 通过；iOS 137 项通过，iOS / Watch / Live Activity 无签名 Release 构建通过。独立只读审查发现的三项配置取消问题已在一次修复中增加确定性回归并修复，未进行二次独立审查。

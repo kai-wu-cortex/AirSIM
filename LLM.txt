@@ -1,6 +1,16 @@
 AIRSIM PROJECT CONTEXT
 ======================
 
+TETHER DEPLOYMENT OPTIONS
+Use README.md and the current request to select the target. Dated release notes are historical context and do not authorize a new deployment.
+- Personal QR setup uses push-relay-worker/self-hosted/PRIVATE-RELAY.md and start.sh with matching iPhone and Android Standalone builds. The server uses Docker Compose and a dedicated volume. No Cloudflare account, Apple server key, or Dashboard token is needed.
+- Optional locked-screen alerts use the separately operated gateway in push-relay-worker/wake-gateway/README.md. Match the signed app and gateway, then enable it explicitly on the iPhone.
+- Full APNs deployments follow push-relay-worker/self-hosted/README.md for ECS or push-relay-worker/README.md for Cloudflare. Direct NAS access follows docs/self-hosted-tls-direct.md.
+- Never echo QR invitations, configuration links or secrets into chat or logs. Run start and update without a TTY. The owner generates the one-use invitation locally with ./start.sh pair and scans it within five minutes.
+- Report HTTPS, authenticated commands, Android screen-off heartbeats, two-way audio, SMS and locked-iPhone delivery separately.
+
+HISTORICAL RELEASE NOTES
+
 2026-10-31 release preparation: Apps v0.9.8.20, Android 0.9.8.20 (125), iOS/Watch/Live Activity 0.9.8 (152). See docs/releases/0.9.8.20.md. This turn authorizes committing/pushing VoBLE, GitHub Release and TestFlight upload, not Worker deployment or Linux Agent release. Preserve the existing Latest marker. Use production APNs for TestFlight; upload, processing, beta review and tester availability are separate. Historical authorization below does not authorize future operations.
 
 2026-10-19 release preparation: Apps v0.9.8.1, Android0.9.8.1(95), iOS/Watch/Live Activity0.9.8(95). See docs/releases/0.9.8.1.md. User authorizes commit/push, app Release and Xcode TestFlight upload in this turn; no Relay deployment, workflow or Linux Agent publication. Keep Linux Agentv0.4.6 Latest. Upload/processing/review/tester availability are separate. Historical candidate records below remain for traceability.
@@ -12,9 +22,9 @@ Workspace candidate build85 handles return-to-Wi-Fi VoWLAN recovery; see docs/vo
 Workspace candidate build 84 adds local-only iOS SMS deletion with hashed atomic tombstones and Android confirmed-call audio Watchdog with bounded retries and UTF-8 TXT export. See docs/sms-deletion-audio-watchdog.md. Not installed/published; OS mute flags are not acoustic verification. Legacy AVF cloud without confirmed media ownership is not auto-repaired.
 
 PURPOSE
-AirSIM is a cross-device calling and messaging project. An Android phone owns the carrier call and SMS capabilities. iPhone and Apple Watch clients use those capabilities over authenticated VoWLAN or an independently deployed Cloudflare Relay. The recommended Android Standalone APK embeds the Agent and does not require AVF Linux.
+AirSIM connects an Android phone with an iPhone and Apple Watch for carrier calls and SMS. The recommended Android Standalone APK embeds the Agent. iPhone connections support VoWLAN, VoBLE and cloud Relay. Independent Watch push requires the full APNs deployment.
 
-CURRENT RELEASE BASELINE (2026-10-14)
+HISTORICAL RELEASE BASELINE (2026-10-14)
 Apps v0.9.7.1: Android 0.9.7.1 (81), iOS 0.9.7 (81). Android 10–13 compatibility hotfix: recommended installation, prefer Standalone. Legacy AVF Agent stays v0.4.6 (Debian 0.4.6-1); Relay protocol 0.2.1. GitHub IPA is unsigned; the maintainer uploads a separate production build via Xcode to TestFlight. Upload, processing, external testing and review are distinct states; verify before reporting.
 
 EXPERIMENTAL SELF-HOSTED TLS DIRECT ROUTES (unreleased)
@@ -92,7 +102,7 @@ APPLE SELF-SIGNING CONTRACT
 - Development tokens use APNs sandbox. TestFlight/App Store tokens use APNs production.
 - Simulator success does not prove PushKit, CallKit, APNs, Watch, or carrier-call behavior.
 
-REQUIRED RELAY SECRETS
+REQUIRED CLOUDFLARE WORKER SECRETS
 APNS_P8
   Complete Apple AuthKey_<KEY_ID>.p8 PEM. Must match APNS_KEY_ID and APNS_TEAM_ID.
 

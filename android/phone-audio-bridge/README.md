@@ -1,12 +1,18 @@
-# AirSIM 三星通话音频桥
+# AirSIM Android 通话音频桥
 
-未发布候选 `0.9.8.1（94）`：端点创建后立即托管释放，播放初始化失败也不泄漏采集；原始启动异常分阶段编码并由控制 App 保留到 TXT，不再只剩 `Connection reset`。不修改采集源、PCM 增益或系统路由兜底；问题华为设备仍待真机复验。[诊断与安全边界](../../docs/android-pcm-startup-failures.md)。
+早期候选 `0.9.8.1（94）` 增加了启动失败的资源释放和错误分阶段记录。相关华为机型的历史排查见[诊断与安全边界](../../docs/android-pcm-startup-failures.md)。
 
 推荐的 [Android Standalone APK](../../android-standalone/README.md) 不依赖 AVF。只有使用旧 AVF 兼容模式时，才按[AVF 安装与无损排障指南](../../docs/AVF_INSTALL_GUIDE.md)分别验证 `8575`、`8576` 和控制令牌；PCM 桥待启动不等于 Debian 包损坏，也不应通过清除 AVF 数据处理。
 
 该组件运行在 Android 的 Shizuku `UserService` 中，以 shell UID 访问系统通话音频，并向 AirSIM 控制 App 的内置 Agent 或旧 AVF Agent 提供双向 PCM。
 
-当前应用发布基线为 [`v0.9.2`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.2)，AVF Agent 为 [`v0.4.5`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.5)。云端媒体只连接与当前 AirSIM 签名身份匹配的 Relay；维护者地址是 `https://airsim-push.remotepilot.site`，不是 DJOneHub 的 `https://push.remotepilot.site`。
+## 云端通话排查
+
+使用 [Docker 自建 Relay](../../push-relay-worker/self-hosted/PRIVATE-RELAY.md) 或完整 Relay 时，安卓仍通过本机 PCM 桥处理蜂窝通话。不要把桥端口开放到公网。可选官方唤醒只负责通知 iPhone。
+
+1. 在「设置 → 音频与权限 → 音频桥」确认权限通道和 PCM 状态。让 iPhone 选择「云端」，避免同网时走本地链路。
+2. 在「调试」查看[当前通话或上一通](../../docs/android-agent-audio-detection.md)。N4 未握手时先核对控制与媒体连接。N5/N6 检查安卓到 iPhone 的下行，N7/N8 检查 iPhone 到安卓的上行。
+3. 用测试号码双向说话，确认两边实际听音和挂断。只有一侧无声时保留脱敏节点结果，并按下文检查相应的音频输入或输出。
 
 ## Standalone 多机型音频适配
 
@@ -33,7 +39,7 @@
 android/phone-audio-bridge/build/airsim-phone-audio-bridge.jar
 ```
 
-## 三星设备运行
+## 三星设备运行（仅 AVF 兼容模式）
 
 音频桥必须绑定 Android AVF 私网接口。每次 AVF 启动后先解析当前地址：
 

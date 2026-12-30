@@ -1,5 +1,7 @@
 # AirSIM AVF Linux Agent 安装与无损排障
 
+只在使用 AVF Bridge 和 Debian Agent 时继续本页。如果目标是[自建 Relay 并扫码](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)，请使用 [Android Standalone](../android-standalone/README.md) 的内置 Agent，无需在手机安装 Docker 或 Linux 软件包。AVF 的控制令牌与一次性 Relay 邀请不能混用。
+
 未发布源码已适配 [Relay v2 设备定向协议](relay-agent-routing.md)，不是新的 Debian Release。缺 AndroidAgentID 的旧配置需补全原配对，不从号码生成身份。先更新 Relay 后再升级 Agent；本轮未触碰 installerd 或现网。
 
 候选 build 85 的[同网 VoWLAN 恢复](vowlan-network-return.md)修改安卓 App 与 iOS 客户端，不要求升级本指南的 Linux Agent 或部署 Relay。保留既有认证、固定模式与通话链路，不能以构建通过替代锁屏／回家真机验收。候选版尚未发布。

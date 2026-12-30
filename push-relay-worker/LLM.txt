@@ -2,6 +2,18 @@ AirSIM RELAY DEPLOYMENT CONTRACT
 VERSION: repository source of truth
 FULL RUNBOOK: push-relay-worker/README.md
 
+[DEPLOYMENT_SELECTION]
+PRIVATE_QR_RUNBOOK=push-relay-worker/self-hosted/PRIVATE-RELAY.md
+PRIVATE_CLIENTS=Matching tether builds for Android Standalone and iPhone
+PRIVATE_SERVER=Run start.sh from push-relay-worker/self-hosted with Docker Compose and a dedicated project, directory, volume and ports
+PRIVATE_DEFAULT=Foreground inbox and SMS catch-up. No Cloudflare account, APNS_P8 or DASHBOARD_TOKEN
+PRIVATE_HEALTH=Check /healthz for capabilities.private_relay=1, origin, private_bundle_id and wake_gateway, then verify WSS
+PRIVATE_QR=Noninteractive startup. The owner runs ./start.sh pair in a trusted terminal and scans within five minutes. Never return QR codes or configuration links in logs or chat
+PRIVATE_WAKE=Optional signer-operated gateway. See push-relay-worker/wake-gateway/README.md. Match AIRSIM_WAKE_GATEWAY_URL and WAKE_GATEWAY_URL, then enable explicitly on iPhone
+PRIVATE_QA=Separate foreground SMS, two-way calls, Android screen-off heartbeats, iPhone locked alerts and rollback
+FULL_ECS_RUNBOOK=push-relay-worker/self-hosted/README.md
+REMAINING_SECTIONS=Full Cloudflare deployment only
+
 [SCOPE]
 BACKEND_PRESENT=true
 WORKER_ENTRY=src/index.mjs

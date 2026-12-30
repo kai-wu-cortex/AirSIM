@@ -1,10 +1,14 @@
 # AirSIM Android AVF Agent
 
+**适用范围**　本目录是 AVF Linux 兼容组件。使用 [Docker 自建 Relay 与 iPhone 扫码](../../push-relay-worker/self-hosted/PRIVATE-RELAY.md)请安装 [Android Standalone](../../android-standalone/README.md)，无需 Debian、installerd 或本目录的 Agent。扫码时生成的邀请只能在 iPhone 中使用。
+
+AVF 设备沿用原注册方式，可对接 [Cloudflare](../../push-relay-worker/README.md) 或 [ECS 完整版](../../push-relay-worker/self-hosted/README.md)。下文的心跳与升级行为只适用于 Linux Agent。
+
 未发布双通道协议开发：通话 JSON 保留旧 `id`，新增可选 `android_id`（安卓原始 Telecom 通话 ID）；`/api/health` 增加 `canonical_call_ids: true`。与新版 AVF Bridge 配合后，iOS 可将同一安卓的 VoWLAN／VoBLE 通话按经认证的原始身份归并，不按号码／时间猜测。旧接口和旧客户端保持兼容；未升级 Agent 的设备不开放新的设备归属 VoWLAN 拨号。本轮仅修改源码和测试，不自动部署或发布。
 
 Agent 运行在三星 Android 的 AVF Linux 环境中，连接三星控制 App、通话音频桥、Cloudflare Relay 与 iPhone/Apple Watch 客户端。
 
-当前 Agent 发布为 [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（Debian 包 `0.4.7-1`），配套 Android/iOS 应用发布为 [`v0.9.8.10`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.8.10)。维护者 Relay 是 `https://airsim-push.remotepilot.site`；`https://push.remotepilot.site` 仅属于 DJOneHub。
+AVF Agent 发布基线为 [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（Debian 包 `0.4.7-1`）。Android 和 Apple 客户端使用独立版本号，详见[发布列表](https://github.com/kai-wu-cortex/AirSIM/releases)。
 
 首次安装、控制令牌配对、`8575` Agent 可达但 `8576` installerd 不可用、以及 Terminal 启动冲突的无损排障步骤，统一见 [AVF 安装指南](../../docs/AVF_INSTALL_GUIDE.md)。`/api/health` 成功不代表安装服务或配对已经就绪。
 
