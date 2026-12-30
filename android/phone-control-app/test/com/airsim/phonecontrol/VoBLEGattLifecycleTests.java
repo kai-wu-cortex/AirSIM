@@ -4,6 +4,7 @@ import com.airsim.phonecontrol.voble.*;
 
 public final class VoBLEGattLifecycleTests {
     public static void main(String[] args) {
+        missingMtuCallback();
         notificationBatching();
         var context=new android.content.Context();
         context.grant(android.Manifest.permission.BLUETOOTH_CONNECT);
@@ -119,6 +120,86 @@ public final class VoBLEGattLifecycleTests {
         gatt.close();
         System.out.println("VoBLE GATT lifecycle tests passed");
     }
+    private static void missingMtuCallback() {
+        var context = new android.content.Context();
+        context.grant(android.Manifest.permission.BLUETOOTH_CONNECT);
+        context.grant(android.Manifest.permission.BLUETOOTH_ADVERTISE);
+        var manager = new BluetoothManager();
+        context.setSystemService(BluetoothManager.class, manager);
+        var channel = new VoBLEControlChannel();
+        var gatt = new VoBLEGattServer(context, new VoBLEGattServer.Listener() {
+            public void onPairingWrite(String d, byte[] v) {}
+            public void onControlWrite(String d, byte[] v) {}
+            public void onAudioWrite(String d, byte[] v) {}
+            public void onDisconnected(String d) {}
+        }, channel);
+        check(gatt.start(), "missing MTU server");
+        var cb = manager.callbacks.get(0);
+        var server = manager.servers.get(0);
+        var rx = server.pending.getCharacteristics().stream()
+                .filter(c -> c.getUuid().equals(VoBLEGattServer.CONTROL_RX_UUID)).findFirst().orElseThrow();
+        var peer = new BluetoothDevice("reconnecting-peer");
+        String id = peer.getAddress();
+        cb.onConnectionStateChange(peer, 0, 2);
+        channel.authenticate(id);
+        channel.subscribeControl(id);
+        channel.subscribeAudio(id);
+        // Actual sizes on LineageOS 24: one 175-byte write, 845-byte device_info response.
+        byte[] write = VoBLEProtocol.encodeMessageFragments(new byte[167], 175,
+                VoBLEProtocol.MESSAGE_CONTROL, 1).get(0);
+        cb.onCharacteristicWriteRequest(peer, 1, rx, true, true, 0, new byte[512]);
+        cb.onCharacteristicWriteRequest(peer, 2, rx, false, true, 1, new byte[512]);
+        cb.onCharacteristicWriteRequest(peer, 3, rx, false, true, 0, write);
+        cb.onConnectionStateChange(peer, 0, 2);
+        byte[] response = new byte[845];
+        new java.util.Random(1).nextBytes(response);
+        check(gatt.indicateControl(id, response), "full device_info should fit without MTU callback");
+        var decoder = new VoBLEProtocol.MessageReassembler();
+        VoBLEProtocol.Message decoded = null;
+        for (int i = 0; i < 6; i++) {
+            byte[] fragment = server.notifications.get(i);
+            check(fragment.length <= 175, "prepared or offset write inflated packet budget");
+            decoded = decoder.append(fragment, i);
+            cb.onNotificationSent(peer, 0);
+        }
+        check(decoded != null && java.util.Arrays.equals(response, decoded.payload()), "device_info reassembly");
+        check(gatt.notifyAudioPacket(id, audio(1)), "audio shares observed bound");
+        cb.onNotificationSent(peer, 0);
+        cb.onNotificationSent(peer, 0);
+        check(server.notifications.size() == 8 && server.notifications.get(6).length == 175,
+                "audio should use two fragments");
+        cb.onMtuChanged(peer, 80);
+        cb.onCharacteristicWriteRequest(peer, 4, rx, false, true, 0, write);
+        check(gatt.indicateControl(id, new byte[100]) && server.notifications.get(8).length == 77,
+                "explicit MTU wins over observed writes");
+        cb.onConnectionStateChange(peer, 0, 0);
+        cb.onConnectionStateChange(peer, 0, 2);
+        channel.authenticate(id);
+        channel.subscribeControl(id);
+        channel.subscribeAudio(id);
+        check(!gatt.notifyAudioPacket(id, audio(2)), "default ATT limit cannot fit a 160-byte frame in 64 fragments");
+        check(gatt.indicateControl(id, new byte[100]) && server.notifications.get(9).length == 20,
+                "reconnect must discard previous link limits");
+        cb.onConnectionStateChange(peer, 0, 0);
+        cb.onConnectionStateChange(peer, 0, 2);
+        channel.authenticate(id);
+        channel.subscribeControl(id);
+        var pairing = server.pending.getCharacteristics().stream()
+                .filter(c -> c.getUuid().equals(VoBLEGattServer.PAIRING_UUID)).findFirst().orElseThrow();
+        for (int bytes : new int[]{22, 242}) {
+            byte[] value = VoBLEProtocol.encodeMessageFragments(new byte[bytes - VoBLEProtocol.MESSAGE_HEADER_LENGTH],
+                    bytes, VoBLEProtocol.MESSAGE_PAIRING, bytes).get(0);
+            cb.onCharacteristicWriteRequest(peer, bytes, pairing, false, true, 0, value);
+        }
+        cb.onCharacteristicWriteRequest(peer, 175, rx, false, true, 0, write);
+        int before = server.notifications.size();
+        check(gatt.indicateControl(id, response), "post-install iPhone reconnect");
+        for (int i = 0; i < 4; i++) cb.onNotificationSent(peer, 0);
+        check(server.notifications.size() == before + 4 && server.notifications.get(before).length == 242,
+                "smaller device_info write must preserve the observed pairing limit");
+        gatt.close();
+    }
+
     private static void notificationBatching() {
         var context = new android.content.Context();
         context.grant(android.Manifest.permission.BLUETOOTH_CONNECT);

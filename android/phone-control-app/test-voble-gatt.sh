@@ -9,6 +9,7 @@ mkdir -p "$OUT"
   "$ROOT"/test/voble-gatt/android/bluetooth/*.java \
   "$ROOT"/test/voble-gatt/android/bluetooth/le/*.java \
   "$ROOT"/test/voble-gatt/android/os/*.java \
+  "$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEProtocol.java \
   "$ROOT"/src/com/airsim/phonecontrol/voble/VoBLEGattServer.java \
   "$ROOT"/test/com/airsim/phonecontrol/VoBLEGattLifecycleTests.java
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ROOT/build/jvm-test:$SDK/platforms/android-35/android.jar" \

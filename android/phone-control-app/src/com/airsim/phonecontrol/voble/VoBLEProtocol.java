@@ -182,6 +182,11 @@ public final class VoBLEProtocol {
         @Override public byte[] payload() { return payload.clone(); }
         @Override public byte[] authenticationTag() { return authenticationTag.clone(); }
 
+        boolean fitsFragments(int packetLength) {
+            int capacity = Math.min(255, packetLength - AUDIO_HEADER_LENGTH);
+            return payload.length + authenticationTag.length <= capacity * MAX_FRAGMENT_COUNT;
+        }
+
         @Override public boolean equals(Object value) {
             if (!(value instanceof AudioPacket other)) return false;
             return flags == other.flags && codec == other.codec && streamId == other.streamId

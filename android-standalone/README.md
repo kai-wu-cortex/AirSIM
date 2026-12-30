@@ -214,6 +214,8 @@ VoBLE 是设置中的独立模式，不要求先建立 VoWLAN，也不会改变�
 
 VoBLE 拨号时，iPhone 创建的临时 `call_id` 与 Android Telecom 随后发布的权威 `call_id` 属于同一个 generation；Android 只替换 ID，不推进 generation。这样媒体启动、DTMF 与挂断不会被误判为上一通电话的 `call_mismatch`。
 
+覆盖安装或重启应用后，已有蓝牙连接可能不会再次收到 MTU 回调。此时 VoBLE 依据当前连接收到的普通单次写入长度调整控制消息和音频的分片大小，日志会记录 `voble_gatt_packet_limit source=write`。收到系统 MTU 回调后以系统值为准，断开时清空记录。如果日志中 `device_info` 已认证但响应报 `too many fragments`，先检查分片大小和 MTU 记录，无需清除配对。
+
 设置页的“VoBLE 认证配置”会显示蓝牙权限、凭据与当前会话状态。正常取消配对由 iPhone 通过已认证控制通道发起，并同时删除两端凭据；若一端重装后出现 `already paired`、`peer is not paired` 或重连认证失败，可在 Android 该页面本地清除旧凭据，再在 iPhone 清除本机旧凭据并重新核对六位安全码。清除操作不会修改 VoWLAN 或 Relay 配置。
 
 iOS 被用户强制退出后不保证后台 BLE 来电唤醒；重新打开 AirSIM 后会恢复扫描。Apple Watch 由 iPhone 的 CallKit/WatchConnectivity 镜像来电与控制状态，不直接连接 Android BLE，音频能否切到手表取决于 iPhone/watchOS 的系统路由。

@@ -58,7 +58,9 @@ public final class VoBLEGattServer implements AutoCloseable {
     private final Listener listener;
     private final VoBLEControlChannel channel;
     private final Map<String, BluetoothDevice> devices = new ConcurrentHashMap<>();
-    private final Map<String, Integer> negotiatedMtus = new ConcurrentHashMap<>();
+    private record PacketLimit(int bytes, boolean negotiated) {}
+    private static final PacketLimit DEFAULT_LIMIT = new PacketLimit(20, false);
+    private final Map<String, PacketLimit> packetLimits = new ConcurrentHashMap<>();
     private final Map<String, ArrayDeque<Outbound>> outbound = new ConcurrentHashMap<>();
     private final Set<String> sending = new HashSet<>();
     private final Set<String> audioBatchPeers = new HashSet<>();
@@ -287,7 +289,8 @@ public final class VoBLEGattServer implements AutoCloseable {
         if (queue != null && queue.stream().filter(
                 value -> value.characteristic == audioDownlink && value.packetEnd).count()
                 >= MAX_QUEUED_AUDIO_FRAMES) { stats.queueFull++; return false; }
-        int packetLength = Math.max(23, negotiatedMtus.getOrDefault(deviceId, 23) - 3);
+        int packetLength = packetLength(deviceId);
+        if (!packet.fitsFragments(packetLength)) return false;
         List<byte[]> fragments = VoBLEProtocol.encodeAudioFragments(packet, packetLength);
         boolean accepted = enqueue(deviceId, audioDownlink, fragments, false);
         if (accepted) stats.accepted++;
@@ -311,23 +314,27 @@ public final class VoBLEGattServer implements AutoCloseable {
     }
 
     int messageCapacity(String deviceId) {
-        int fragmentBytes = messagePacketLength(deviceId) - VoBLEProtocol.MESSAGE_HEADER_LENGTH;
+        int fragmentBytes = packetLength(deviceId) - VoBLEProtocol.MESSAGE_HEADER_LENGTH;
         return Math.min(VoBLEProtocol.MAX_MESSAGE_LENGTH, fragmentBytes * VoBLEProtocol.MAX_FRAGMENT_COUNT);
     }
 
-    private int messagePacketLength(String deviceId) {
-        // Android's notification attribute is capped at 512 bytes even when the
-        // negotiated MTU is larger. 514 failed with "notification should not be
-        // longer..."; 512 fits and keeps a 4 KB response to a few fragments instead
-        // of hundreds of 20-byte indications that exceed the iPhone command timeout.
-        return Math.min(512,
-                Math.max(VoBLEProtocol.MESSAGE_HEADER_LENGTH + 4,
-                        negotiatedMtus.getOrDefault(deviceId, 23) - 3));
+    private int packetLength(String deviceId) {
+        return packetLimits.getOrDefault(deviceId, DEFAULT_LIMIT).bytes();
+    }
+
+    // An already connected iPhone may resubscribe after an app restart without
+    // another MTU callback. A single ordinary ATT write has the same three-byte
+    // overhead as an indication. Never use a prepared or reassembled value here.
+    private void observeWrite(String id, int bytes) {
+        PacketLimit current = packetLimits.get(id);
+        if (current == null || current.negotiated() || bytes <= current.bytes() || bytes > 512) return;
+        packetLimits.put(id, new PacketLimit(bytes, false));
+        com.airsim.phonecontrol.BridgeLog.info("voble_gatt_packet_limit source=write bytes=" + bytes);
     }
 
     private boolean enqueueMessage(String deviceId, BluetoothGattCharacteristic characteristic,
                                    byte[] value, int type, boolean confirm) {
-        int packetLength = messagePacketLength(deviceId);
+        int packetLength = packetLength(deviceId);
         int id = messageIds.updateAndGet(previous -> (previous + 1) & 0xffff);
         List<byte[]> fragments = VoBLEProtocol.encodeMessageFragments(value, packetLength, type, id);
         return enqueue(deviceId, characteristic, fragments, confirm);
@@ -355,7 +362,7 @@ public final class VoBLEGattServer implements AutoCloseable {
         byte[] value = next.value;
         int count = 1;
         if (next.characteristic == audioDownlink && !next.confirm && audioBatchPeers.contains(deviceId)) {
-            int limit = Math.min(512, negotiatedMtus.getOrDefault(deviceId, 23) - 3);
+            int limit = packetLength(deviceId);
             var batch = new java.io.ByteArrayOutputStream();
             count = 0;
             for (Outbound part : queue) {
@@ -470,7 +477,7 @@ public final class VoBLEGattServer implements AutoCloseable {
                         if (entry.getKey().equals(id)) continue;
                         com.airsim.phonecontrol.BridgeLog.info("voble_gatt_stale_connection_closed");
                         devices.remove(entry.getKey());
-                        negotiatedMtus.remove(entry.getKey());
+                        packetLimits.remove(entry.getKey());
                         outbound.remove(entry.getKey());
                         sending.remove(entry.getKey());
                         sentFragmentCounts.remove(entry.getKey());
@@ -481,10 +488,10 @@ public final class VoBLEGattServer implements AutoCloseable {
                         server.cancelConnection(entry.getValue());
                     }
                     devices.put(id, device);
-                    negotiatedMtus.put(id, 23);
+                    packetLimits.putIfAbsent(id, DEFAULT_LIMIT);
                 } else {
                     devices.remove(id);
-                    negotiatedMtus.remove(id);
+                    packetLimits.remove(id);
                     outbound.remove(id);
                     sentFragmentCounts.remove(id);
                     audioBatchPeers.remove(id);
@@ -498,9 +505,12 @@ public final class VoBLEGattServer implements AutoCloseable {
         }
 
         @Override public void onMtuChanged(BluetoothDevice device, int mtu) {
-            if (!isCurrent(token)) return;
-            com.airsim.phonecontrol.BridgeLog.info("voble_gatt_mtu mtu=" + mtu);
-            negotiatedMtus.put(device.getAddress(), Math.max(23, mtu));
+            synchronized (VoBLEGattServer.this) {
+                if (!isCurrent(token) || !devices.containsKey(device.getAddress())) return;
+                com.airsim.phonecontrol.BridgeLog.info("voble_gatt_mtu mtu=" + mtu);
+                // Android limits an attribute value to 512 bytes even at MTU 517.
+                packetLimits.put(device.getAddress(), new PacketLimit(Math.min(512, Math.max(23, mtu) - 3), true));
+            }
         }
 
         @Override @SuppressLint("MissingPermission") public void onCharacteristicReadRequest(
@@ -526,8 +536,9 @@ public final class VoBLEGattServer implements AutoCloseable {
                         ? BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED : BluetoothGatt.GATT_SUCCESS;
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     String id = device.getAddress();
-                    com.airsim.phonecontrol.BridgeLog.info("voble_gatt_write bytes="
-                            + (value == null ? 0 : value.length));
+                    com.airsim.phonecontrol.BridgeLog.info("voble_gatt_write bytes=" + value.length);
+                    if (PAIRING_UUID.equals(characteristic.getUuid()) || CONTROL_RX_UUID.equals(characteristic.getUuid())
+                            || AUDIO_UPLINK_UUID.equals(characteristic.getUuid())) observeWrite(id, value.length);
                     if (PAIRING_UUID.equals(characteristic.getUuid())) acceptMessage(
                             id, value, VoBLEProtocol.MESSAGE_PAIRING);
                     else if (CONTROL_RX_UUID.equals(characteristic.getUuid())) acceptMessage(
@@ -635,7 +646,7 @@ public final class VoBLEGattServer implements AutoCloseable {
         server = null;
         advertiseCallback = null;
         devices.clear();
-        negotiatedMtus.clear();
+        packetLimits.clear();
         outbound.clear();
         inbound.clear();
         sending.clear();
