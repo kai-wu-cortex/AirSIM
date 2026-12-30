@@ -485,9 +485,18 @@ final class ShizukuBridgeManager {
         catch (android.os.RemoteException | RuntimeException error) { return null; }
     }
 
-    /** Read recent inbox rows as shell (Shizuku); null when unavailable. */
+    /** ShellProviderQuery currently opens the provider for the helper UID's user (0).
+     * Never read the owner inbox for a secondary user or work profile. */
     String recentSms(long afterId, long cutoffMillis, int limit) {
-        if (rootTransport != null) return null; // Root inbox bridge is not implemented.
+        if (app.getApplicationInfo().uid / 100_000 != 0
+                || app.checkSelfPermission(android.Manifest.permission.READ_SMS)
+                != PackageManager.PERMISSION_GRANTED) return null;
+        RootBridgeTransport root = rootTransport;
+        if (root != null) {
+            if (!BackgroundCalls.enabled(app)) return null;
+            try { return root.recentSms(afterId, cutoffMillis, limit); }
+            catch (Exception unavailable) { return null; }
+        }
         if (channel == PrivilegeChannelPreference.Channel.ROOT) return null;
         PrivilegedBridgeClient client = privilegedClient;
         if (client == null) return null;
