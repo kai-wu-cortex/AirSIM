@@ -111,25 +111,33 @@ enum PhoneTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var icon: String {
+    // Four communication destinations share the capsule. Settings remains a real tab.
+    var isProminent: Bool { self == .settings }
+
+    // Stable silhouettes keep the icons aligned as the system selection lens moves.
+    var symbolName: String {
         switch self {
-        case .dial: return "phone"
-        case .recents: return "clock"
-        case .messages: return "bubble.left.and.bubble.right"
-        case .contacts: return "person.crop.rectangle"
-        case .settings: return "slider.horizontal.3"
+        case .dial: return "circle.grid.3x3.fill"
+        case .recents: return "clock.fill"
+        case .messages: return "ellipsis.message.fill"
+        case .contacts: return "person.crop.circle.fill"
+        case .settings: return "gearshape.fill"
         }
     }
 
-    // Reuse immutable symbol images when connection updates invalidate RootView.
-    // Keep titles and native hit targets independent of artwork size.
-    private static let tabImages: [PhoneTab: UIImage] = Dictionary(uniqueKeysWithValues:
-        allCases.map { tab in
-            (tab, UIImage(systemName: tab.icon, withConfiguration:
-                UIImage.SymbolConfiguration(pointSize: 20.57, weight: .regular, scale: .small)) ?? UIImage())
-        })
+    private var pointSize: CGFloat {
+        switch self {
+        case .dial: return 19
+        case .recents, .contacts: return 20
+        case .messages: return 18
+        case .settings: return 19.5
+        }
+    }
 
-    var tabImage: UIImage { Self.tabImages[self] ?? UIImage() }
+    @MainActor func tabImage(selected: Bool, embeddedTitle: String? = nil) -> UIImage {
+        TabBarArtwork.image(symbol: symbolName, pointSize: pointSize, selected: selected,
+                            caption: isProminent ? embeddedTitle : nil)
+    }
 
     var tabTitle: String {
         switch self {
@@ -138,8 +146,48 @@ enum PhoneTab: String, CaseIterable, Identifiable {
         default: return rawValue
         }
     }
+
+    var communicationDestination: PhoneTab { self == .settings ? .dial : self }
 }
 
+@MainActor
+enum TabBarArtwork {
+    private static let cache = NSCache<NSString, UIImage>()
+
+    static func image(symbol: String, pointSize: CGFloat, selected: Bool, caption: String? = nil) -> UIImage {
+        let key = "\(symbol):\(pointSize):\(selected)" as NSString
+        let icon: UIImage
+        if let cached = cache.object(forKey: key) {
+            icon = cached
+        } else {
+            let config = UIImage.SymbolConfiguration(pointSize: pointSize,
+                weight: selected ? .semibold : .medium, scale: .medium)
+            icon = (UIImage(systemName: symbol, withConfiguration: config)
+                    ?? UIImage(systemName: "circle", withConfiguration: config) ?? UIImage())
+                .withRenderingMode(.alwaysTemplate)
+            cache.setObject(icon, forKey: key)
+        }
+
+        guard let title = caption, !title.isEmpty else { return icon }
+        // The circular prominent tab only draws its image. Include a caption in the
+        // template while leaving the real Label in place for VoiceOver and the system.
+        let captionKey = "\(key):\(title)" as NSString
+        if let cached = cache.object(forKey: captionKey) { return cached }
+        let bounds = CGRect(x: 0, y: 0, width: 46, height: 40)
+        let caption = NSAttributedString(string: title, attributes: [
+            .font: UIFont.systemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: UIColor.black
+        ])
+        let size = caption.size()
+        guard size.width <= bounds.width else { return icon }
+        let image = UIGraphicsImageRenderer(size: bounds.size).image { _ in
+            icon.draw(at: CGPoint(x: bounds.midX - icon.size.width / 2, y: 13 - icon.size.height / 2))
+            caption.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: 34 - size.height / 2))
+        }.withRenderingMode(.alwaysTemplate)
+        cache.setObject(image, forKey: captionKey)
+        return image
+    }
+}
 
 /// Browsing the app is a presentation choice, independent of call/media ownership.
 /// Keep it scoped to one session so a later incoming call cannot inherit it.
@@ -182,6 +230,7 @@ extension EnvironmentValues {
 /// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var appUpdates: AppUpdateController
@@ -191,6 +240,9 @@ struct RootView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var appUpdatePresentation: AppUpdatePresentation?
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
+    @AppStorage("airsim.settings.return-tab") private var settingsReturnTab = PhoneTab.dial
+    @State private var settingsSection = AirSIMSettingsTab.devices
+    @State private var tabExchange: PhoneTabExchange?
     @State private var toolbarMotion: InboxToolbarMotion?
     @State private var showingRecentsDetail = false
     @State private var callbackSIMRequest: CallbackSIMDialRequest?
@@ -353,55 +405,113 @@ struct RootView: View {
         return false
     }
 
-    private var phoneTabs: some View {
-        TabView(selection: selectedTabBinding) {
-            DialPadView()
-                .tag(PhoneTab.dial)
-                .tabItem { Label { Text(L10n.t(PhoneTab.dial.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.dial.tabImage)
-                }.environment(\.symbolVariants, .none) }
+    private func tabLabel(_ tab: PhoneTab, circular: Bool = false) -> some View {
+        let title = L10n.t(tab.tabTitle)
+        return Label {
+            Text(title)
+        } icon: {
+            Image(uiImage: tab.tabImage(selected: selectedTab == tab, embeddedTitle: circular ? title : nil))
+        }
+        .environment(\.symbolVariants, .none)
+    }
 
-
+    @ViewBuilder
+    private func tabScreen(_ tab: PhoneTab) -> some View {
+        switch tab {
+        case .dial: DialPadView()
+        case .recents:
             RecentsView(onCall: dialRecentCall, onMessage: composeMessage, showingDetail: $showingRecentsDetail,
                         toolbarMotion: $toolbarMotion)
-                .tag(PhoneTab.recents)
-                .tabItem { Label { Text(L10n.t(PhoneTab.recents.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.recents.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
-                .badge(AirSIMWidgetSnapshot.badgeText(model.unseenMissedCallIDs.count))
-
-            messagesTab
-                .tag(PhoneTab.messages)
-                .tabItem { Label { Text(L10n.t(PhoneTab.messages.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.messages.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
-                .badge(AirSIMWidgetSnapshot.badgeText(model.unreadMessageIDs.count))
-
-            ContactsView(onCall: dial, onMessage: composeMessage)
-                .tag(PhoneTab.contacts)
-                .tabItem { Label { Text(L10n.t(PhoneTab.contacts.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.contacts.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
-
-            AirSIMSettingsView()
-                .tag(PhoneTab.settings)
-                .tabItem { Label { Text(L10n.t(PhoneTab.settings.tabTitle)) } icon: {
-                    Image(uiImage: PhoneTab.settings.tabImage)
-                }.environment(\.symbolVariants, .none) }
-
+        case .messages: messagesTab
+        case .contacts: ContactsView(onCall: dial, onMessage: composeMessage)
+        case .settings:
+            AirSIMSettingsView(section: $settingsSection) {
+                selectFromBar(settingsReturnTab.communicationDestination)
+            }
         }
-        .phoneTabBarAlwaysExpanded()
-        .phoneTabSelectionFeedback(selectedTabRawValue)
-        .task(id: toolbarMotion?.id) {
-            // Search and system overlays can suspend the toolbar's frame clock.
-            // Never leave the previous tab's symbols or hit testing in place.
-            guard let request = toolbarMotion else { return }
-            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
-            if toolbarMotion?.id == request.id { toolbarMotion = nil }
+    }
+
+    private func tabBadgeText(_ tab: PhoneTab) -> String? {
+        let count: Int
+        switch tab {
+        case .recents: count = model.unseenMissedCallIDs.count
+        case .messages: count = model.unreadMessageIDs.count
+        default: return nil
         }
+        return AirSIMWidgetSnapshot.badgeText(count)
+    }
+
+    private func tabBadge(_ tab: PhoneTab) -> Text? {
+        tabBadgeText(tab).map { Text(verbatim: $0) }
+    }
+
+    private var standardTabs: some View {
+        TabView(selection: selectedTabBinding) {
+            ForEach(PhoneTab.allCases) { tab in
+                tabScreen(tab)
+                    .tag(tab)
+                    .tabItem { tabLabel(tab) }
+                    .badge(tabBadge(tab))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tabNavigation: some View {
+#if compiler(>=6.4)
+        if #available(iOS 27.0, *) {
+            let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+            let stackedLabels = horizontalSizeClass == .compact && verticalSizeClass != .compact
+            TabView(selection: selectedTabBinding) {
+                ForEach(PhoneTab.allCases) { tab in
+                    let prominent = isPhone && tab.isProminent
+                    Tab(value: tab, role: prominent ? .prominent : nil) {
+                        tabScreen(tab)
+                            .background { PhoneTabBarHandoff() }
+                    } label: {
+                        tabLabel(tab, circular: prominent && stackedLabels)
+                    }
+                    .badge(tabBadge(tab))
+                }
+            }
+            .environment(\.phoneTabExchangeID, visibleExchange?.id)
+            .overlay {
+                if let exchange = visibleExchange {
+                    PhoneTabExchangeView(exchange: exchange, section: settingsSection,
+                                         accent: settings.theme.accent, badge: tabBadgeText)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .task(id: exchange.id) {
+                            // Start on presentation, after a cold settings stack has been built.
+                            guard tabExchange?.id == exchange.id else { return }
+                            tabExchange?.start()
+                            do { try await Task.sleep(for: .seconds(PhoneTabExchange.duration)) }
+                            catch { return }
+                            if tabExchange?.id == exchange.id { tabExchange = nil }
+                        }
+                }
+            }
+            .onChange(of: permitsTabExchange) { _, enabled in
+                if !enabled { tabExchange = nil }
+            }
+        } else {
+            standardTabs
+        }
+#else
+        standardTabs
+#endif
+    }
+
+    private var phoneTabs: some View {
+        tabNavigation
+            .phoneTabBarAlwaysExpanded()
+            .phoneTabSelectionFeedback(selectedTabRawValue)
+            .task(id: toolbarMotion?.id) {
+                // Tear down the frame clock even when a sheet covers the toolbar.
+                guard let request = toolbarMotion else { return }
+                do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+                if toolbarMotion?.id == request.id { toolbarMotion = nil }
+            }
     }
 
     @ViewBuilder
@@ -477,21 +587,40 @@ struct RootView: View {
     }
 
     private var selectedTabBinding: Binding<PhoneTab> {
-        Binding(
-            get: { PhoneTab(rawValue: selectedTabRawValue) ?? .dial },
-            set: { newTab in
-                guard newTab.rawValue != selectedTabRawValue else { return }
-                if #available(iOS 26, *), !reduceMotion, !reduceTransparency, contrast == .standard,
-                   scenePhase == .active,
-                   !showingRecentsDetail, !showingConversation, !messageListState.editMode.isEditing,
-                   !callOverlayVisible {
-                    toolbarMotion = InboxToolbarMotion(from: selectedTab, to: newTab)
-                } else {
-                    toolbarMotion = nil
-                }
-                selectedTabRawValue = newTab.rawValue
-            }
-        )
+        Binding(get: { selectedTab }, set: selectFromBar)
+    }
+
+    private var permitsBarMotion: Bool {
+        !reduceMotion && !reduceTransparency && contrast == .standard && scenePhase == .active &&
+        !showingRecentsDetail && !showingConversation && !messageListState.editMode.isEditing &&
+        !callOverlayVisible
+    }
+
+    private var permitsTabExchange: Bool {
+#if compiler(>=6.4)
+        if #available(iOS 27, *) {
+            return permitsBarMotion && UIDevice.current.userInterfaceIdiom == .phone &&
+                horizontalSizeClass == .compact && verticalSizeClass == .regular
+        }
+#endif
+        return false
+    }
+
+    private var visibleExchange: PhoneTabExchange? {
+        guard permitsTabExchange, tabExchange?.destination == selectedTab else { return nil }
+        return tabExchange
+    }
+
+    private func selectFromBar(_ newTab: PhoneTab) {
+        guard newTab != selectedTab else { return }
+        if #available(iOS 26, *), permitsBarMotion {
+            toolbarMotion = InboxToolbarMotion(from: selectedTab, to: newTab, previous: toolbarMotion)
+        } else {
+            toolbarMotion = nil
+        }
+        tabExchange = permitsTabExchange
+            ? PhoneTabExchange(from: selectedTab, to: newTab, previous: tabExchange) : nil
+        switchTab(to: newTab)
     }
 
     private var selectedTab: PhoneTab {
@@ -499,8 +628,16 @@ struct RootView: View {
         nonmutating set {
             // Deep links, notifications and in-call actions have their own transitions.
             toolbarMotion = nil
-            selectedTabRawValue = newValue.rawValue
+            tabExchange = nil
+            switchTab(to: newValue)
         }
+    }
+
+    private func switchTab(to tab: PhoneTab) {
+        if tab == .settings && selectedTab != .settings {
+            settingsReturnTab = selectedTab
+        }
+        selectedTabRawValue = tab.rawValue
     }
 
     private func dialRecentCall(_ call: CallRecord) {

@@ -655,9 +655,17 @@ public final class CoreTests {
 				MainScreenPresentation.eventBody(detailed));
 		assertTrue(MainScreenPresentation.isErrorLog(detailed));
 		assertEquals("plain log entry", MainScreenPresentation.eventBody("plain log entry"));
-		assertEquals("VoWLAN 模式", MainScreenPresentation.connectionModeTitle(
+		assertEquals("VoWLAN 就绪 · 云端已配置", MainScreenPresentation.connectionModeTitle(
 				true, true, true, ""));
-		assertEquals("云端模式", MainScreenPresentation.connectionModeTitle(
+		assertEquals("VoWLAN 就绪 · 云端链路异常", MainScreenPresentation.connectionModeTitle(
+				true, true, true, "HTTP 401"));
+		assertTrue(MainScreenPresentation.connectionModeDetail(
+				true, true, true, "HTTP 401").contains("HTTP 401"));
+		assertEquals("VoWLAN 就绪 · 云端未配置", MainScreenPresentation.connectionModeTitle(
+				true, true, false, ""));
+		assertEquals("VoWLAN 就绪 · 云端已关闭", MainScreenPresentation.connectionModeTitle(
+				true, false, false, ""));
+		assertEquals("云端已配置", MainScreenPresentation.connectionModeTitle(
 				false, true, true, ""));
 		assertEquals("云端链路异常", MainScreenPresentation.connectionModeTitle(
 				false, true, true, "推送中继返回 HTTP 401"));

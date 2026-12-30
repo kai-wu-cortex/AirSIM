@@ -61,6 +61,7 @@ enum CloudSignalingPreference {
 
 enum ConnectionModePreference {
     static let key = "airsim.connection-mode"
+    private static let selectionRevisionKey = "airsim.connection-mode.selection-revision"
 
     /// Kept for source compatibility with older call sites. Local/cloud
     /// notification is now an independent preference and never rewrites the
@@ -83,10 +84,19 @@ enum ConnectionModePreference {
         return .automatic
     }
 
+    /// Refreshes keep the same ID across process launches. A new selection,
+    /// even of the same mode, invalidates buttons from earlier timelines.
+    static func widgetSelection(defaults: UserDefaults = .standard) -> (mode: AirSIMConnectionMode, id: String) {
+        let mode = selected(defaults: defaults)
+        let revision = defaults.string(forKey: selectionRevisionKey) ?? "initial"
+        return (mode, "\(mode.rawValue):\(revision)")
+    }
+
     static func set(
         _ mode: AirSIMConnectionMode,
         defaults: UserDefaults = .standard
     ) {
+        defaults.set(UUID().uuidString, forKey: selectionRevisionKey)
         defaults.set(mode.rawValue, forKey: key)
         defaults.set(mode == .vowlan, forKey: LocalModePreference.key)
         defaults.set(
@@ -97,6 +107,15 @@ enum ConnectionModePreference {
 }
 
 enum WidgetConnectionModeCycle {
+    static func requestedMode(expected: String, target: String, pureLocal: Bool,
+                              defaults: UserDefaults = .standard) -> AirSIMConnectionMode? {
+        let selection = ConnectionModePreference.widgetSelection(defaults: defaults)
+        guard expected == selection.id,
+              let requested = AirSIMConnectionMode(rawValue: target),
+              requested == next(after: selection.mode, pureLocal: pureLocal) else { return nil }
+        return requested
+    }
+
     static func next(after mode: AirSIMConnectionMode, pureLocal: Bool) -> AirSIMConnectionMode {
         let modes: [AirSIMConnectionMode] = pureLocal
             ? [.vowlan, .bluetooth, .localDual]

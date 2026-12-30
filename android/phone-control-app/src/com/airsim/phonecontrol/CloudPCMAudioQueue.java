@@ -104,7 +104,11 @@ final class CloudPCMAudioQueue {
     synchronized long droppedFrames() { return dropped; }
     synchronized long underruns() { return underruns; }
     synchronized long concealedFrames() { return concealed; }
-    synchronized void clear() { frames.clear(); primed = false; lastGood = null; missingFrames = 0; }
+    synchronized boolean lastPollConcealed() { return missingFrames > 0; }
+    synchronized void clear() {
+        frames.clear(); primed = false; lastGood = null; missingFrames = 0;
+        lastArrival = -1; jitter = 0; stableFrames = 0; target = policy.minimum;
+    }
     static long nextTickNanos(long previous, long startedAt, long now) {
         // A 21 ms write already used the entire frame. Do not turn it into a
         // 41 ms cycle. After a full missed frame, restart without a burst.

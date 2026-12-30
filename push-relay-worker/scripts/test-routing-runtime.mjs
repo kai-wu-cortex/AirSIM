@@ -48,7 +48,8 @@ try {
   const media = env.MEDIA.get(env.MEDIA.idFromName(callUUID));
   async function connectMedia(role) {
     const response = await media.fetch("https://internal/session", {
-      headers: { upgrade: "websocket", "x-airsim-role": role, "x-airsim-call-uuid": callUUID },
+      headers: { upgrade: "websocket", "x-airsim-role": role, "x-airsim-call-uuid": callUUID,
+        "x-airsim-call-id": "synthetic", "x-airsim-generation": "7" },
     });
     assert.equal(response.status, 101);
     const socket = response.webSocket;
@@ -79,7 +80,22 @@ try {
   const next = await connectMedia("iphone");
   next.socket.send(new ArrayBuffer(640));
   await waitUntil(() => agent.received.includes(640));
-  console.log("Local workerd media integration passed: owner required, duplex PCM, replacement inheritance");
+  const active = { status: "active", call_id: "synthetic", call_uuid: callUUID, generation: 7,
+    carrier_state: "active", uplink_bundle_frames: 4 };
+  agent.socket.send(JSON.stringify(active));
+  await waitUntil(() => next.received.some(v => v.status === "active"));
+  assert.deepEqual(next.received.find(v => v.status === "active"), active);
+  next.socket.send(new ArrayBuffer(1280));
+  await waitUntil(() => agent.received.includes(1280));
+  const agentReplacement = await connectMedia("agent");
+  agentReplacement.socket.send(JSON.stringify({ ...active, carrier_state: "held" }));
+  await waitUntil(() => next.received.some(v => v.carrier_state === "held"));
+  agentReplacement.socket.send(JSON.stringify(active));
+  await waitUntil(() => next.received.filter(v => v.status === "active").length === 3);
+  next.socket.send(new ArrayBuffer(1280));
+  await waitUntil(() => agentReplacement.received.includes(1280));
+  assert.equal(agent.received.filter(v => v === 1280).length, 1);
+  console.log("Local workerd media integration passed: owner, duplex, replacement, hold/resume, paced PCM bundles");
 } finally {
   for(const socket of sockets) try {socket.close(1000,"test done");}catch{}
   await runtime.dispose();

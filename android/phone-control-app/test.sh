@@ -93,6 +93,8 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 "$JAVAC" --release 17 -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/PairingAuthorizationCache.java \
+  "$ROOT"/../phone-audio-bridge/src/com/airsim/bridge/AudioRoutePlan.java \
+  "$ROOT"/src/com/airsim/phonecontrol/AudioRouteMemory.java \
   "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallDiagnosticFlow.java \
   "$ROOT"/test/com/airsim/phonecontrol/CallDiagnosticFlowTests.java

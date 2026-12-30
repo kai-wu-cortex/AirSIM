@@ -372,17 +372,18 @@ final class LocalDeviceDirectory: ObservableObject {
         }
     }
 
-    /// Re-authenticate every peer on the recovered network. Keep device/call
-    /// epochs intact: a network route change is not a new Android call session.
-    /// AppModel defers this while a call owns the route.
+    /// Invalidate at the path boundary, even if the new network has no local
+    /// gateway. Keep credentials and call epochs. A same-path poll timeout may
+    /// use display grace, but an observation from a different path may not.
     func refreshAfterNetworkRecovery() {
-        guard enabled else { return }
+        // Include first-time verification attempts that have not created a Peer yet.
+        verification.removeAll()
         for (id, peer) in peers {
-            verification[id] = UUID()
             peer.cancelPolling()
             peer.verified = false
+            peer.displayTrustRevoked = true
             peer.revision = AgentEventCursor.initial
-            subscribe(agentID: id)
+            if enabled { subscribe(agentID: id) }
         }
         objectWillChange.send()
     }

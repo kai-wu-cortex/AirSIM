@@ -7,10 +7,17 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class PCMRelayTelemetry {
     // Counts cover this WebSocket, including the receive-only stage. upBytes
     // counts only valid PCM accepted by the current playback pump.
-    record CloudIngress(long received, long invalid, long transitionDrop, boolean receiveOnly) {}
+    record CloudIngress(long received, long invalid, long transitionDrop, boolean receiveOnly,
+                        long signalFrames, long dequeuedFrames, long socketFrames) {}
+    /** Each counter has one writer. Missing pump evidence is distinct from a measured zero. */
+    static final class Playout {
+        volatile long signalFrames, dequeuedFrames, socketFrames;
+    }
     private record CloudCounters(AtomicLong received, AtomicLong invalid, AtomicLong transitionDrop, boolean receiveOnly) {
-        CloudIngress snapshot() {
-            return new CloudIngress(received.get(), invalid.get(), transitionDrop.get(), receiveOnly);
+        CloudIngress snapshot(Playout playout) {
+            return new CloudIngress(received.get(), invalid.get(), transitionDrop.get(), receiveOnly,
+                    playout == null ? -1 : playout.signalFrames, playout == null ? -1 : playout.dequeuedFrames,
+                    playout == null ? -1 : playout.socketFrames);
         }
     }
     record Sample(long generation, boolean active, long upBytes, long downBytes, String phase, String transport,
@@ -34,6 +41,7 @@ public final class PCMRelayTelemetry {
         volatile boolean active = true;
         volatile String phase = "connecting";
         private volatile CloudCounters cloud;
+        volatile Playout playout;
         Session(long generation, AtomicLong up, AtomicLong down, String transport) {
             this.generation = generation; this.up = up; this.down = down; this.transport = transport;
         }
@@ -68,6 +76,6 @@ public final class PCMRelayTelemetry {
         String phase = session.phase;
         CloudCounters cloud = session.cloud;
         return new Sample(session.generation, session.active, session.up.get(), session.down.get(), phase,
-                session.transport, cloud == null ? null : cloud.snapshot());
+                session.transport, cloud == null ? null : cloud.snapshot(session.playout));
     }
 }

@@ -107,7 +107,52 @@ public final class CallDiagnosticFlowTests {
             check(node(local,7,6000).state()!=CallDiagnosticFlow.State.ERROR,"cloud threshold isolated from "+transport);
         }
     }
+    private static void testCloudPipelineEvidence() {
+        for (String fault : List.of("silent","sparse","dequeue","loopback","write","exhausted","healthy","unknown")) {
+            var flow = new CallDiagnosticFlow(ignored -> {});
+            flow.state(fault, "outgoing", "active", 12000);
+            var up = new AtomicLong();
+            var session = PCMRelayTelemetry.begin(fault, up, new AtomicLong(), "云端");
+            PCMRelayTelemetry.observeCloud(session,new AtomicLong(),new AtomicLong(),new AtomicLong(),false);
+            var playback = new PCMRelayTelemetry.Playout();
+            session.playout = playback;
+            PCMRelayTelemetry.ready(session);
+            for (int sec = 0; sec <= 15; sec++) {
+                long now = 12000 + 1000L * sec;
+                long frames = sec * (fault.equals("sparse") ? 1 : 50);
+                up.set(320 * frames);
+                playback.signalFrames = fault.equals("silent") ? Math.min(100, frames) : frames;
+                playback.dequeuedFrames = fault.equals("dequeue") ? 0 : frames;
+                playback.socketFrames = fault.equals("loopback") ? 0 : playback.dequeuedFrames;
+                String report = probe(sec * 1000,sec * 16000, fault.equals("write") ? 0 : playback.socketFrames * 320,
+                        0, 1).report();
+                if (fault.equals("exhausted")) report += " pcm_tx_recovery=exhausted pcm_tx_reason=playback_write_stalled";
+                if (fault.equals("silent")) report += " pcm_up_silent_ms=" + Math.max(0,(sec-2)*1000);
+                if (fault.equals("unknown")) report = report.replace("pcm_route=verified","pcm_route=unverified");
+                flow.sample(fault,new CallDiagnosticFlow.Probe(true,true,true,"云端",report,PCMRelayTelemetry.sample(fault)),now);
+            }
+            var n7 = node(flow,7,27000);
+            var n8 = node(flow,8,27000);
+            if (fault.equals("silent") || fault.equals("sparse")) {
+                check(n7.state()==CallDiagnosticFlow.State.WARNING && n8.state()==CallDiagnosticFlow.State.WARNING,
+                        fault + " was reported healthy or treated as a route failure");
+            } else {
+                check(n7.state()==CallDiagnosticFlow.State.OK, "local error propagated to N7");
+                switch (fault) {
+                    case "healthy" -> check(n8.state()==CallDiagnosticFlow.State.OK, "healthy TX");
+                    case "unknown" -> check(n8.state()==CallDiagnosticFlow.State.WAITING, "hidden route treated as invalid");
+                    case "dequeue" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("出队"), "queue stall");
+                    case "loopback" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("回环"), "loopback stall");
+                    case "write" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("AudioTrack"), "device stall");
+                    case "exhausted" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("上限"), "lost exhausted TX evidence");
+                }
+            }
+            PCMRelayTelemetry.end(session);
+        }
+    }
+
     public static void main(String[] args)throws Exception {
+        testCloudPipelineEvidence();
         testCloudUplink();
         var cache=new PairingAuthorizationCache();var loads=new AtomicInteger();
         var pool=Executors.newFixedThreadPool(4);
@@ -148,6 +193,23 @@ public final class CallDiagnosticFlowTests {
         f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
                 mixed+" pcm_cap_tx=missing pcm_route_observed=telephony",fallback.relay()),2300);
         check(node(f,8,2300).state()==CallDiagnosticFlow.State.OK,"live mixed route supersedes startup capability query");
+        String adaptive = fallback.report()+" pcm_profile=adaptive_tx pcm_cap_tx=missing pcm_path_id=2";
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                adaptive,fallback.relay()),2305);
+        check(node(f,8,2305).state()==CallDiagnosticFlow.State.ERROR,"path hint alone cannot prove Telephony Tx");
+        String verified = adaptive+" pcm_route_observed=telephony";
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                verified,fallback.relay()),2310);
+        check(node(f,8,2310).state()==CallDiagnosticFlow.State.OK,"verified adaptive Tx supersedes startup capability query");
+        for (String bad : List.of("pcm_path_id=127", "pcm_path_id=130", "pcm_path_status=failed",
+                "pcm_route=unknown", "pcm_up_bytes=0", "pcm_tx_recovery=exhausted")) {
+            f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                    verified+" "+bad,fallback.relay()),2320);
+            check(node(f,8,2320).state()==CallDiagnosticFlow.State.ERROR,"invalid adaptive route evidence: "+bad);
+        }
+        f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
+                verified+" pcm_tx_recovery=rebuilding",fallback.relay()),2330);
+        check(node(f,8,2330).state()==CallDiagnosticFlow.State.WARNING,"active adaptive Tx recovery cannot be marked ready");
         f.sample("private-call-id",new CallDiagnosticFlow.Probe(true,true,true,"VoWLAN",
                 fallback.report()+" pcm_handsfree=tx_route pcm_profile=standard",fallback.relay()),2350);
         check(node(f,4,2350).state()==CallDiagnosticFlow.State.WARNING && node(f,4,2350).evidence().contains("无法绑定电话发送端口")

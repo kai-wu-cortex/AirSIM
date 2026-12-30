@@ -44,16 +44,15 @@ struct AirSIMFirstConnectionView: View {
                     }
                     .accessibilityIdentifier("firstConnection.androidDownload")
 
-                    Picker("连接模式", selection: $connectionModeRaw) {
+                    Picker("连接模式", selection: Binding(
+                        get: { selectedMode },
+                        set: { model.setConnectionMode($0) }
+                    )) {
                         ForEach(AirSIMConnectionMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
+                            Text(mode.title).tag(mode)
                         }
                     }
                     .pickerStyle(.menu)
-                    .onChange(of: connectionModeRaw) { rawValue in
-                        guard let mode = AirSIMConnectionMode(rawValue: rawValue) else { return }
-                        model.setConnectionMode(mode)
-                    }
                     Text(selectedMode.detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -410,6 +409,114 @@ private struct RemoteDirectSettingsView: View {
     }
 }
 
+enum AirSIMSettingsTab: String, CaseIterable, Identifiable {
+    case home, devices, communication, appearance, support
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home: return L10n.t("首页")
+        case .devices: return L10n.t("设备")
+        case .communication: return L10n.t("通信")
+        case .appearance: return L10n.effectiveLanguage == .en ? "Display" : "外观"
+        case .support: return L10n.t("支持")
+        }
+    }
+
+    var navigationTitle: String {
+        switch self {
+        case .home, .devices: return L10n.t("设置")
+        case .communication: return L10n.t("通信设置")
+        case .appearance: return L10n.t("外观")
+        case .support: return L10n.t("帮助与支持")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .home: return "house.fill"
+        case .devices: return "iphone.gen3"
+        case .communication: return "phone.fill"
+        case .appearance: return "paintpalette.fill"
+        case .support: return "questionmark.circle.fill"
+        }
+    }
+
+    @MainActor func tabImage(selected: Bool, embeddedTitle: String? = nil) -> UIImage {
+        TabBarArtwork.image(symbol: symbol, pointSize: self == .home ? 18 : 19.5,
+                            selected: selected, caption: self == .home ? embeddedTitle : nil)
+    }
+}
+
+/// The enclosing phone tabs stay mounted so Home can return to the same screen.
+private struct SettingsSectionTabs<Content: View>: View {
+    @Binding var section: AirSIMSettingsTab
+    let onHome: () -> Void
+    @ViewBuilder let content: (AirSIMSettingsTab) -> Content
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var selection: Binding<AirSIMSettingsTab> {
+        Binding(get: { section }, set: { tab in
+            if tab == .home { onHome() } else { section = tab }
+        })
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+#if compiler(>=6.4)
+            if #available(iOS 27.0, *) {
+                let stacked = horizontalSizeClass == .compact && verticalSizeClass != .compact
+                // Prominent tabs are always trailing. Mirror only this bar and
+                // reverse its items, restoring the app direction inside every stack.
+                TabView(selection: selection) {
+                    ForEach(AirSIMSettingsTab.allCases.reversed()) { tab in
+                        Tab(value: tab, role: tab == .home ? .prominent : nil) {
+                            screen(tab).environment(\.layoutDirection, direction)
+                                .background { PhoneTabBarHandoff() }
+                        } label: {
+                            label(tab, stacked: stacked)
+                        }
+                    }
+                }
+                .environment(\.layoutDirection, direction == .leftToRight ? .rightToLeft : .leftToRight)
+                .tabBarMinimizeBehavior(.never)
+                .sensoryFeedback(.selection, trigger: section)
+            } else {
+                standardTabs
+            }
+#else
+            standardTabs
+#endif
+        }
+        .toolbar(.hidden, for: .tabBar)
+    }
+
+    private var standardTabs: some View {
+        TabView(selection: selection) {
+            ForEach(AirSIMSettingsTab.allCases) { tab in
+                screen(tab).tag(tab).tabItem { label(tab) }
+            }
+        }
+    }
+
+    @ViewBuilder private func screen(_ tab: AirSIMSettingsTab) -> some View {
+        if tab == .home { Color.clear } else { content(tab) }
+    }
+
+    private func label(_ tab: AirSIMSettingsTab, stacked: Bool = false) -> some View {
+        let title = tab.title
+        return Label {
+            Text(title)
+        } icon: {
+            Image(uiImage: tab.tabImage(selected: tab == section, embeddedTitle: stacked ? title : nil))
+        }
+        .environment(\.symbolVariants, .none)
+    }
+}
+
 /// Typed navigation keeps drafts in the settings owner while details come and go.
 enum AirSIMSettingsPage: Hashable, Identifiable {
     case home, local, connections, mode, add, pairAuto, pairManual, pairDomain
@@ -606,7 +713,7 @@ struct AirSIMSettingsHomeSnapshot: Equatable {
     let language: String
 }
 
-private struct AndroidDeviceBatteryLabel: View {
+struct AndroidDeviceBatteryLabel: View {
     let reading: AndroidBatteryReading?
     var body: some View {
         // A nested Label adopts Form's automatic row style inside LabeledContent,
@@ -615,11 +722,13 @@ private struct AndroidDeviceBatteryLabel: View {
             Image(systemName: reading?.symbol ?? "battery.0percent")
                 .foregroundStyle(reading.map { $0.charging ? Color.green : $0.percent <= 20 ? .red : .secondary } ?? .secondary)
             if let reading {
-                Text("\(reading.percent)%\(reading.charging ? " · 正在充电" : "")")
-            } else { Text("电量待刷新") }
+                Text("\(reading.percent)%\(reading.charging ? " · " + L10n.t("正在充电") : "")")
+            } else { Text(L10n.t("电量待刷新")) }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .accessibilityLabel(reading.map { "安卓电量 \($0.percent)%，\($0.charging ? "正在充电" : "未充电")" } ?? "安卓电量待刷新")
+        .accessibilityLabel(reading.map {
+            String(format: L10n.t("安卓电量 %d%%，%@"), $0.percent, L10n.t($0.charging ? "正在充电" : "未充电"))
+        } ?? L10n.t("电量待刷新"))
     }
 }
 
@@ -644,7 +753,7 @@ private struct AirSIMSettingsLink: View {
                 SettingsRowIcon(systemName: icon, foreground: tile == nil ? .blue : .white, tile: tile)
                     .frame(width: iconColumnWidth)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(page.title).foregroundStyle(.primary)
+                    Text(L10n.t(page.title)).foregroundStyle(.primary)
                     if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -660,53 +769,119 @@ private struct AirSIMSettingsLink: View {
 // row identity, hit testing and value-based navigation registration.
 private struct AirSIMSettingsHomeContent: View, Equatable {
     let snapshot: AirSIMSettingsHomeSnapshot
+    let section: AirSIMSettingsTab?
     // This binding addresses stable owner state, not a closure capturing an old
     // model snapshot. The owner rechecks live call/busy state before any action.
     @Binding var requestedPureLocalMode: Bool?
+    @Binding var path: [AirSIMSettingsPage]
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.section == rhs.section && lhs.snapshot == rhs.snapshot
+    }
 
     var body: some View {
         Form {
-            Section {
-                if let deviceID = snapshot.deviceID, let identity = snapshot.identity {
-                    NavigationLink(value: AirSIMSettingsPage.device(deviceID)) {
-                        SettingsDeviceLabel(name: snapshot.deviceName, identity: identity,
-                                            featured: true, battery: snapshot.battery)
-                    }
-                    .accessibilityIdentifier("settings.primaryDevice")
-                } else {
-                    AirSIMSettingsLink(page: .add, icon: "plus", detail: "连接你的安卓手机或 U30 Air", tile: .blue)
+            if section == nil || section == .devices {
+                deviceSection
+            }
+            if section == .devices {
+                Section {
+                    AirSIMSettingsLink(page: .mode, icon: "arrow.triangle.branch", detail: snapshot.modeTitle, tile: .indigo)
+                    AirSIMSettingsLink(page: .relay, icon: "cloud.fill", tile: .cyan)
+                    AirSIMSettingsLink(page: .status, icon: "waveform.path.ecg", tile: .teal)
                 }
-                AirSIMSettingsLink(page: .connections, icon: "antenna.radiowaves.left.and.right",
-                    detail: snapshot.deviceCount == 0 ? snapshot.modeTitle :
-                        "\(snapshot.deviceCount) 台已配对 · \(snapshot.modeTitle)", tile: .blue)
             }
-            Section {
-                AirSIMSettingsLink(page: .calls, icon: "phone.fill", tile: .green)
-                AirSIMSettingsLink(page: .widgets, icon: "rectangle.on.rectangle", tile: .indigo)
-                AirSIMSettingsLink(page: .preferences, icon: "paintpalette.fill", tile: .purple)
-            }
-            Section {
-                PureLocalSlideControl(enabled: snapshot.pureLocalEnabled,
-                    busy: snapshot.pureLocalBusy, blockedByCall: snapshot.callBusy) { current in
-                    requestedPureLocalMode = !current
+            if section == nil {
+                Section {
+                    AirSIMSettingsLink(page: .calls, icon: "phone.fill", tile: .green)
+                    AirSIMSettingsLink(page: .widgets, icon: "rectangle.on.rectangle", tile: .indigo)
+                    AirSIMSettingsLink(page: .preferences, icon: "paintpalette.fill", tile: .purple)
                 }
-                NavigationLink("了解纯本地模式", value: AirSIMSettingsPage.local)
-                    .font(.subheadline)
-                    .accessibilityIdentifier("settings.link.local")
-                if let error = snapshot.pureLocalError { Text(error).font(.footnote).foregroundStyle(.red) }
             }
-            Section {
-                AirSIMSettingsLink(page: .androidDownload, icon: "arrow.down", detail: "Standalone · GitHub 正式版本", tile: .teal)
-                AirSIMSettingsLink(page: .help, icon: "stethoscope", tile: .blue)
-                AirSIMSettingsLink(page: .about, icon: "info", detail: snapshot.version, tile: .gray)
+            if section == nil || section == .devices {
+                localSection
             }
+            if section == .communication {
+                Section {
+                    AirSIMSettingsLink(page: .calls, icon: "phone.fill", tile: .green)
+                    AirSIMSettingsLink(page: .forwarding, icon: "paperplane.fill", tile: .blue)
+                }
+                Section {
+                    AirSIMSettingsLink(page: .background, icon: "moon.fill", tile: .indigo)
+                    AirSIMSettingsLink(page: .permissions, icon: "hand.raised.fill", tile: .orange)
+                }
+            }
+            if section == .appearance {
+                Section {
+                    AirSIMSettingsLink(page: .preferences, icon: "paintpalette.fill", tile: .purple)
+                    AirSIMSettingsLink(page: .accessibility, icon: "accessibility", tile: .blue)
+                }
+                Section {
+                    AirSIMSettingsLink(page: .widgets, icon: "rectangle.on.rectangle", tile: .indigo)
+                    AirSIMSettingsLink(page: .order, icon: "arrow.up.arrow.down", tile: .teal)
+                }
+            }
+            if section == .support {
+                Section {
+                    AirSIMSettingsLink(page: .help, icon: "questionmark", tile: .blue)
+                    AirSIMSettingsLink(page: .diagnostics, icon: "stethoscope", tile: .green)
+                    AirSIMSettingsLink(page: .logs, icon: "doc.text.magnifyingglass", tile: .indigo)
+                    AirSIMSettingsLink(page: .feedback, icon: "bubble.left.and.bubble.right.fill", tile: .orange)
+                }
+            }
+            if section == nil || section == .support {
+                Section {
+                    AirSIMSettingsLink(page: .androidDownload, icon: "arrow.down",
+                                       detail: L10n.t("Standalone · GitHub 正式版本"), tile: .teal)
+                    if section == nil { AirSIMSettingsLink(page: .help, icon: "stethoscope", tile: .blue) }
+                    AirSIMSettingsLink(page: .about, icon: "info", detail: snapshot.version, tile: .gray)
+                }
+            }
+        }
+    }
+
+    private var deviceSection: some View {
+        Section {
+            if let deviceID = snapshot.deviceID, let identity = snapshot.identity {
+                HStack {
+                    SettingsDeviceLabel(name: snapshot.deviceName, identity: identity,
+                                        featured: true, battery: snapshot.battery)
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.forward")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityElement(children: .combine)
+                .deviceInfoPreview(for: deviceID) { path.append(.device(deviceID)) }
+                .accessibilityIdentifier("settings.primaryDevice")
+            } else {
+                AirSIMSettingsLink(page: .add, icon: "plus", detail: L10n.t("连接你的安卓手机或 U30 Air"), tile: .blue)
+            }
+            AirSIMSettingsLink(page: .connections, icon: "antenna.radiowaves.left.and.right",
+                detail: snapshot.deviceCount == 0 ? snapshot.modeTitle :
+                    String(format: L10n.t("%d 台已配对 · %@"), snapshot.deviceCount, snapshot.modeTitle), tile: .blue)
+        }
+    }
+
+    private var localSection: some View {
+        Section {
+            PureLocalSlideControl(enabled: snapshot.pureLocalEnabled,
+                busy: snapshot.pureLocalBusy, blockedByCall: snapshot.callBusy) { current in
+                requestedPureLocalMode = !current
+            }
+            NavigationLink(L10n.t("了解纯本地模式"), value: AirSIMSettingsPage.local)
+                .font(.subheadline)
+                .accessibilityIdentifier("settings.link.local")
+            if let error = snapshot.pureLocalError { Text(error).font(.footnote).foregroundStyle(.red) }
         }
     }
 }
 
 struct AirSIMSettingsView: View {
+    @Binding var section: AirSIMSettingsTab
+    let onHome: () -> Void
+
     private enum SelfTestPhase {
         case idle
         case running
@@ -768,7 +943,7 @@ struct AirSIMSettingsView: View {
         case remark
     }
 
-    @State private var path: [AirSIMSettingsPage] = []
+    @State private var paths: [AirSIMSettingsTab: [AirSIMSettingsPage]] = [:]
     @State private var localCheckRunning = false
     @State private var localCheckDate: Date?
     @State private var localCheckStatus: String?
@@ -776,13 +951,30 @@ struct AirSIMSettingsView: View {
     @State private var relaySaving = false
     @State private var selfTestCopied = false
 
-    var body: some View {
-        NavigationStack(path: $path) {
-            settingsForm(.home)
+    private func path(for section: AirSIMSettingsTab?) -> Binding<[AirSIMSettingsPage]> {
+        let key = section ?? .devices
+        return Binding(get: { paths[key] ?? [] }, set: { paths[key] = $0 })
+    }
+
+    private func settingsStack(_ section: AirSIMSettingsTab?) -> some View {
+        NavigationStack(path: path(for: section)) {
+            settingsForm(.home, section: section)
                 .navigationDestination(for: AirSIMSettingsPage.self) { page in
                     destination(page)
                 }
         }
+    }
+
+    @ViewBuilder private var settingsNavigation: some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            SettingsSectionTabs(section: $section, onHome: onHome) { section in settingsStack(section) }
+        } else {
+            settingsStack(nil)
+        }
+    }
+
+    var body: some View {
+        settingsNavigation
         // Keep lifecycle ownership outside the root Form: pushing a detail must
         // not cancel a diagnostic or discard the user's pending update result.
         .task { await model.refreshPairedDeviceInformation() }
@@ -823,7 +1015,9 @@ struct AirSIMSettingsView: View {
                     defer { deviceDeletionInProgress = false }
                     do {
                         try await model.forgetAndroidDevice(device.id)
-                        if case .device = path.last { path.removeLast() }
+                        if paths[.devices]?.last == .device(device.id) {
+                            paths[.devices]?.removeLast()
+                        }
                     } catch { deviceDeletionError = error.localizedDescription }
                 }
             }
@@ -855,11 +1049,11 @@ struct AirSIMSettingsView: View {
         }
     }
 
-    private func settingsForm(_ page: AirSIMSettingsPage) -> some View {
+    private func settingsForm(_ page: AirSIMSettingsPage, section: AirSIMSettingsTab? = nil) -> some View {
         Group {
             if page == .home {
-                AirSIMSettingsHomeContent(snapshot: homeSnapshot,
-                    requestedPureLocalMode: $requestedPureLocalMode).equatable()
+                AirSIMSettingsHomeContent(snapshot: homeSnapshot, section: section,
+                    requestedPureLocalMode: $requestedPureLocalMode, path: path(for: section)).equatable()
             } else {
                 Form { pageContent(page) }
             }
@@ -868,7 +1062,7 @@ struct AirSIMSettingsView: View {
             .settingsSoftScrollEdge()
             .scrollDismissesKeyboard(.interactively)
 
-            .navigationTitle(page.title)
+            .navigationTitle(section?.navigationTitle ?? L10n.t(page.title))
             .navigationBarTitleDisplayMode(page == .home ? .large : .inline)
             .accessibilityIdentifier("settings.page.\(page.id)")
             .toolbar {
@@ -1151,6 +1345,7 @@ struct AirSIMSettingsView: View {
         if let device = model.pairedDeviceHistory.first(where: { $0.id == id }) {
             Section {
                 SettingsDeviceLabel(name: device.deviceName, identity: SettingsDeviceIdentity(device, model: model), featured: true)
+                    .deviceInfoPreview(for: device.id)
                 DeviceAliasRow(agentID: id, focused: $deviceAliasFocused)
             } footer: {
                 Text("名称仅在此 iPhone 上显示。清空后恢复设备上报名称。")
@@ -1278,7 +1473,6 @@ struct AirSIMSettingsView: View {
 
     private func selectMode(_ mode: AirSIMConnectionMode) {
         guard AirSIMSettingsPolicy.canSelect(mode, pureLocal: pureLocalEnabled, callBusy: updateCallBusy) else { return }
-        connectionModeRaw = mode.rawValue
         model.setConnectionMode(mode)
         // Mode changes do not invalidate read-only cloud diagnostic results.
     }
@@ -1348,13 +1542,15 @@ struct AirSIMSettingsView: View {
 
     private var connectionStatusSection: some View {
         Section("当前连接") {
-            LabeledContent("当前模式", value: model.connectionModePresentation.title)
+            LabeledContent("已选模式", value: selectedMode.title)
+            LabeledContent("当前链路", value: model.connectionModePresentation.mode == .offline
+                ? "暂无可用链路" : model.connectionModePresentation.title)
             LabeledContent("连接状态", value: model.connectionModePresentation.status)
             LabeledContent("VoWLAN", value: VoWLANStatusCopy.text(for: model.vowlan.availability))
             LabeledContent(
                 "云端 Relay",
                 value: CloudRelayStatusCopy.text(pureLocal: pureLocalEnabled,
-                    cloudOnline: runtimePolicy.startsCloud ? model.cloudAgentStatus?.cloudOnline : diagnosticCloudOnline,
+                    cloudOnline: runtimePolicy.startsCloud ? model.selectedCloudOnline : diagnosticCloudOnline,
                     usesCloudCalls: runtimePolicy.startsCloud)
             )
             if !pureLocalEnabled && !runtimePolicy.startsCloud {
@@ -1699,7 +1895,6 @@ struct AirSIMSettingsView: View {
             }
             cloudSignalingEnabled = false
             model.setCloudSignalingEnabled(false)
-            connectionModeRaw = AirSIMConnectionMode.localDual.rawValue
             model.setConnectionMode(.localDual)
         } else {
             do {
@@ -1708,7 +1903,6 @@ struct AirSIMSettingsView: View {
                 pureLocalEnabled = false
                 let raw = UserDefaults.standard.string(forKey: "airsim.pure-local.prior-mode") ?? AirSIMConnectionMode.automatic.rawValue
                 let cloud = UserDefaults.standard.object(forKey: "airsim.pure-local.prior-cloud") as? Bool ?? true
-                connectionModeRaw = raw
                 cloudSignalingEnabled = cloud
                 model.setCloudSignalingEnabled(cloud)
                 model.setConnectionMode(AirSIMConnectionMode(rawValue: raw) ?? .automatic)

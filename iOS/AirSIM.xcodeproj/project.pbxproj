@@ -59,7 +59,9 @@
 		A1E2E000000000000000000A /* E2ESMSPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000004 /* E2ESMSPush.swift */; };
 		A1E2E000000000000000000B /* AirSIMNotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B1E2E000000000000000000A /* AirSIMNotificationService.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000008 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* RootView.swift */; };
+		AF8B00000000000000000106 /* PhoneTabExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000106 /* PhoneTabExchange.swift */; };
 		A10000000000000000000009 /* PhoneViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* PhoneViews.swift */; };
+		AF8B00000000000000000105 /* DeviceInfoCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8B00000000000000000105 /* DeviceInfoCard.swift */; };
 		A1C0F0000000000000000001 /* CallRecording.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C0F0000000000000000001 /* CallRecording.swift */; };
 		A1C0F0000000000000000002 /* CallRecordingLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */; };
 		A1000000000000000000000A /* AirSIMSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000A /* AirSIMSetupView.swift */; };
@@ -234,7 +236,9 @@
 		B1E2E0000000000000000009 /* AirSIMNotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AirSIMNotificationService.entitlements; sourceTree = "<group>"; };
 		B1E2E000000000000000000A /* AirSIMNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirSIMNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000008 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		BF8B00000000000000000106 /* PhoneTabExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneTabExchange.swift; sourceTree = "<group>"; };
 		B10000000000000000000009 /* PhoneViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneViews.swift; sourceTree = "<group>"; };
+		BF8B00000000000000000105 /* DeviceInfoCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceInfoCard.swift; sourceTree = "<group>"; };
 		B1C0F0000000000000000001 /* CallRecording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRecording.swift; sourceTree = "<group>"; };
 		B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRecordingLibraryView.swift; sourceTree = "<group>"; };
 		B1000000000000000000000A /* AirSIMSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirSIMSetupView.swift; sourceTree = "<group>"; };
@@ -414,7 +418,9 @@
 				B10000000000000000000041 /* VoBLEDiagnostics.swift */,
 				B1000000000000000000001D /* WatchCallCoordinator.swift */,
 				B10000000000000000000008 /* RootView.swift */,
+				BF8B00000000000000000106 /* PhoneTabExchange.swift */,
 				B10000000000000000000009 /* PhoneViews.swift */,
+				BF8B00000000000000000105 /* DeviceInfoCard.swift */,
 				B1C0F0000000000000000001 /* CallRecording.swift */,
 				B1C0F0000000000000000002 /* CallRecordingLibraryView.swift */,
                 B5C0A1000000000000000001 /* SMSConversationPresentation.swift */,
@@ -708,7 +714,9 @@
 				AD0000000000000000000008,
 				AD000000000000000000000B,
 				A10000000000000000000008 /* RootView.swift in Sources */,
+				AF8B00000000000000000106 /* PhoneTabExchange.swift in Sources */,
 				A10000000000000000000009 /* PhoneViews.swift in Sources */,
+				AF8B00000000000000000105 /* DeviceInfoCard.swift in Sources */,
 				A1C0F0000000000000000001 /* CallRecording.swift in Sources */,
 				A1C0F0000000000000000002 /* CallRecordingLibraryView.swift in Sources */,
                 A5C0A1000000000000000001 /* SMSConversationPresentation.swift in Sources */,

@@ -30,7 +30,7 @@ final class AgentAudioCompatibility {
         boolean redirected = "call_redirect".equals(fields.get("pcm_profile"));
         boolean mixed = "redirect_rx_standard_tx".equals(fields.get("pcm_profile"));
         long path = number(fields, "pcm_path_id");
-        boolean adaptive = path > 0 && path < 128 && AudioRouteMemory.valid((int) path);
+        boolean adaptive = AudioRouteMemory.isActivePath(path);
         // A startup query can predate the carrier call. Only current verified telephony
         // evidence can supersede it when an adaptive or mixed uplink is running.
         boolean livePhoneTx = (mixed || adaptive) && carrierActive && "true".equals(fields.get("pcm_initialized"))

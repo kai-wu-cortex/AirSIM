@@ -8,13 +8,13 @@ public final class MainScreenPresentation {
             boolean cloudEnabled,
             boolean relayConfigured,
             String lastError) {
-        if (vowlanReady) return "VoWLAN 模式";
-        if (cloudEnabled && relayConfigured && lastError != null && !lastError.isBlank()) {
-            return "云端链路异常";
-        }
-        if (cloudEnabled && relayConfigured) return "云端模式";
-        if (cloudEnabled) return "云端尚未配置";
-        return "VoWLAN 未连接";
+        // This phone knows which listeners are ready, not which route the
+        // remote iPhone selected. Wi-Fi readiness must not hide a Relay error.
+        String relay = !cloudEnabled ? "云端已关闭"
+                : !relayConfigured ? "云端未配置"
+                : lastError != null && !lastError.isBlank() ? "云端链路异常" : "云端已配置";
+        if (vowlanReady) return "VoWLAN 就绪 · " + relay;
+        return cloudEnabled ? relay : "VoWLAN 未连接";
     }
 
     public static String connectionModeDetail(
@@ -22,13 +22,16 @@ public final class MainScreenPresentation {
             boolean cloudEnabled,
             boolean relayConfigured,
             String lastError) {
-        if (vowlanReady) return "三星局域网控制与 PCM 已就绪；通话优先走 VoWLAN";
         if (cloudEnabled && relayConfigured && lastError != null && !lastError.isBlank()) {
             return "Relay / Agent 最近错误：" + lastError;
         }
+        if (vowlanReady && cloudEnabled && relayConfigured) {
+            return "通话链路由 iPhone 选择。自动模式下，局域网和蓝牙均不可用时会尝试云端。";
+        }
+        if (vowlanReady && !cloudEnabled) return "局域网控制与 PCM 已就绪，云端未开启。";
         if (cloudEnabled && relayConfigured) return "云端 Relay 已配置，等待 Agent 心跳验证";
         if (cloudEnabled) return "云端已开启，但 Relay 或设备注册不完整";
-        return "请连接同一 Wi-Fi / 三星热点，或开启并配置云端 Relay";
+        return "请连接同一 Wi-Fi 或手机热点，或开启并配置云端 Relay";
     }
 
     public static String formatPairingCode(String code) {

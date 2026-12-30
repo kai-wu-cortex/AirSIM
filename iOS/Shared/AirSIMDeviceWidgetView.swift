@@ -351,7 +351,7 @@ struct AirSIMDeviceWidgetView: View {
                     hint: controls.nextAgentName.map { "切换到 \($0)" } ?? "仅有一台配对设备",
                     disabled: controls.blockedByCall || controls.nextAgentID == nil, compact: compact)
                 switchControl(action: "mode", title: "模式", value: controls.modeTitle,
-                    expected: controls.mode, target: controls.nextMode,
+                    expected: controls.modeSelectionID ?? "", target: controls.nextMode,
                     hint: "切换为 \(controls.nextModeTitle)", disabled: controls.blockedByCall, compact: compact)
             }
         }

@@ -147,6 +147,15 @@ actor AgentVerboseTraceRecorder {
         persist()
     }
 
+    /// Only log known modes, never the widget request or its selection ID.
+    func recordModeSelection(previous: AirSIMConnectionMode, applied: AirSIMConnectionMode?, viaWidget: Bool) {
+        recordEvent(source: "APP", category: "call_transport",
+                    phase: applied == nil ? "widget_mode_ignored" : "mode_selected",
+                    title: applied == nil ? "忽略已失效的小组件模式请求" : "选择通话连接方式",
+                    fields: ["origin": viaWidget ? "widget" : "app", "previous_mode": previous.rawValue,
+                             "selected_mode": (applied ?? previous).rawValue])
+    }
+
     /// Always retain a bounded, non-identifying startup timeline, even when full
     /// request tracing is off. Never accept arbitrary call data through this API.
     func recordAudioStartup(phase: String, elapsedMilliseconds: Int? = nil,

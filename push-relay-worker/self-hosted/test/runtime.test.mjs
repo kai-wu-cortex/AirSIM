@@ -59,6 +59,7 @@ test('real workerd: auth, heartbeat, command dedup/routing, duplex PCM, persiste
   }
   async function until(check) { for (let i = 0; i < 100; i++) { if (check()) return; await delay(20); } assert.fail('event missing: ' + logs); }
   await start();
+  assert.equal((await (await fetch(origin + '/healthz')).json()).capabilities.media_phase_stats, 1);
   assert.equal((await fetch(origin + '/dashboard')).status, 200);
   assert.equal((await fetch(origin + '/dashboard/api/summary')).status, 401);
   assert.equal((await post('/scheduled', {})).status, 404);
@@ -84,6 +85,17 @@ test('real workerd: auth, heartbeat, command dedup/routing, duplex PCM, persiste
   await until(() => iphone.messages.some(m => m.binary) && agent.messages.some(m => m.binary));
   assert.deepEqual(iphone.messages.find(m => m.binary).data, Buffer.from([1,2,3,4]));
   assert.deepEqual(agent.messages.find(m => m.binary).data, Buffer.from([5,6,7,8]));
+  const active = JSON.stringify({ status: 'active', carrier_state: 'active', uplink_bundle_frames: 4,
+    call_id: result.call.call_id, call_uuid: result.call.call_uuid, generation: result.call.generation || 1 });
+  agent.send(active);
+  await until(() => iphone.messages.some(m => !m.binary && m.data.toString() === active));
+  const bundle = Buffer.alloc(4 * 320);
+  for (let i = 0; i < 4; i++) bundle.fill(i + 1, i * 320, (i + 1) * 320);
+  iphone.send(bundle);
+  await until(() => agent.messages.some(m => m.binary && m.data.equals(bundle)));
+  agent.send(JSON.stringify({ ...JSON.parse(active), carrier_state: 'held' }));
+  await until(() => iphone.messages.some(m => !m.binary && m.data.toString().includes('"carrier_state":"held"')));
+  assert.equal(agent.messages.filter(m => m.binary && m.data.length === bundle.length).length, 1);
   const incoming = await post('/v1/events/call', { ...auth, event: 'incoming_call', call_id: 'synthetic-incoming', call_uuid: 'd9b59660-05bb-4ea8-9aeb-4505b35c93f9', call_secret: 'synthetic-0123456789abcdef0123456789', number: '123456', issued_at: new Date().toISOString(), expires_at: new Date(Date.now() + 45000).toISOString() });
   assert.equal(incoming.status, 202);
   assert.equal(pushRequests.length, 1);

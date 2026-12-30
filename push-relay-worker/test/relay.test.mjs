@@ -1406,6 +1406,8 @@ function mediaFixture(t, roles = ["agent", "iphone"]) {
   for (const role of roles) {
     sockets[role] = new MemoryMediaSocket(role);
     sockets[role].attachment.callUUID = replayCall.call_uuid;
+    sockets[role].attachment.callID = replayCall.call_id;
+    sockets[role].attachment.generation = replayCall.generation;
   }
   const state = new MemoryMediaState(Object.values(sockets));
   const session = new CallMediaSession(state, {});
@@ -1435,6 +1437,8 @@ test("media stats identify missing uplink after ACTIVE, then count recovery with
   session.webSocketMessage(agent, packet);
   const [report] = stats();
   assert.equal(report.elapsed_ms, 5000);
+  assert.equal(report.carrier_phase, "active");
+  assert.equal(report.uplink_observation, "no_ingress");
   assert.equal(report.owner, "iphone");
   assert.equal(report.call_tag, "d9b59660");
   assert.equal(report.claimed, 1);
@@ -1460,6 +1464,89 @@ test("media stats identify missing uplink after ACTIVE, then count recovery with
   for (const value of [sensitive, replayCall.call_uuid, "audio-private", JSON.parse(replayAnswer).command_id]) {
     assert.ok(!text.includes(value), "private information in a media trace");
   }
+});
+
+test("media stats split early audio, active, hold and resumed audio without replaying control", t => {
+  const { agent, iphone, session, stats } = mediaFixture(t);
+  let now = 1_000;
+  t.mock.method(Date, "now", () => now);
+  const pcm = new ArrayBuffer(320);
+  const status = (status, extra = {}) => {
+    const json = JSON.stringify({ ...replayCall, status, ...extra });
+    session.webSocketMessage(agent, json);
+    assert.equal(iphone.sent.at(-1), json);
+  };
+  session.webSocketMessage(iphone, replayAnswer);
+  status("early_media_ready_v1");
+  session.webSocketMessage(agent, pcm);
+  now += 4900;
+  status("active");
+  status("active"); // Replayed ACTIVE must not restart the observation interval.
+  status("early_media_ready_v1"); // A late packet must not demote an active call.
+  now += 100;
+  session.webSocketMessage(agent, pcm);
+  assert.equal(stats().length, 1);
+  assert.equal(stats()[0].carrier_phase, "early");
+  assert.equal(stats()[0].downlink.rx_frames, 1);
+  assert.equal(stats()[0].uplink_observation, "unclassified");
+  session.webSocketMessage(iphone, pcm);
+  status("active", { carrier_state: "held" });
+  session.webSocketMessage(agent, pcm);
+  now += 5000;
+  status("active", { carrier_state: "active" });
+  session.webSocketMessage(agent, pcm);
+  session.webSocketClose(iphone, 1000, "");
+  assert.deepEqual(stats().map(s => s.carrier_phase), ["early", "active", "held", "active"]);
+  assert.deepEqual(stats().map(s => s.uplink.rx_frames), [0, 1, 0, 0]);
+  assert.ok(stats().every(s => s.uplink_observation === "unclassified"));
+  assert.equal(stats()[1].elapsed_ms, 100);
+  assert.equal(agent.sent.filter(s => s === pcm).length, 1);
+});
+
+test("media stats never infer carrier state from answer, client messages or an unrelated Agent call", t => {
+  const { agent, iphone, session, stats } = mediaFixture(t);
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(iphone, JSON.stringify({ ...replayCall, status: "active" }));
+  for (const values of [{ status: "answer_ok" }, { status: "active", generation: 4 },
+    { status: "active", carrier_state: "dialing" }, { status: "active", action: "answer" },
+    { status: "active", call_uuid: "wrong" }, { status: "active", call_id: "wrong" }]) {
+    session.webSocketMessage(agent, JSON.stringify({ ...replayCall, ...values }));
+  }
+  session.webSocketMessage(agent, "{");
+  session.webSocketMessage(agent, JSON.stringify({ status: "active" }));
+  session.webSocketMessage(agent, new ArrayBuffer(320));
+  session.webSocketClose(agent, 1000, "");
+  assert.equal(stats().length, 1);
+  assert.equal(stats()[0].carrier_phase, "unknown");
+  assert.equal(stats()[0].uplink_observation, "unclassified");
+});
+
+test("media observations distinguish sparse input, failed forwarding, normal frames and a replaced agent", t => {
+  const { agent, iphone, session, state, stats } = mediaFixture(t);
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const active = JSON.stringify({ ...replayCall, status: "active" });
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(agent, active);
+  const frame = new ArrayBuffer(320);
+  const interval = (count) => {
+    for (let i = 0; i < 250; i++) {
+      if (i < count) session.webSocketMessage(iphone, frame);
+      now += 20;
+      session.webSocketMessage(agent, frame);
+    }
+  };
+  interval(12);
+  interval(250);
+  agent.send = () => { throw new Error("failed"); };
+  interval(250);
+  assert.deepEqual(stats().map(s => s.uplink_observation), ["sparse", "enqueued", "send_failed"]);
+  session.webSocketClose(agent, 1000, "");
+  const replacement = new MemoryMediaSocket("agent");
+  state.sockets.push(replacement);
+  session.webSocketMessage(replacement, frame);
+  session.webSocketClose(replacement, 1000, "");
+  assert.equal(stats().at(-1).carrier_phase, "unknown");
 });
 
 test("media stats separate missing owner, different owner and missing peer, while retaining the same routing", t => {
@@ -2070,7 +2157,7 @@ async function withCapturedPushes(run) {
 test("healthz advertises end-to-end encrypted SMS support", async () => {
   const health = await worker.fetch(new Request("https://relay.example/healthz"), testEnvironment());
   const body = await health.json();
-  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1 });
+  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1, media_phase_stats: 1 });
   assert.equal(body.version, "0.2.1");
 });
 

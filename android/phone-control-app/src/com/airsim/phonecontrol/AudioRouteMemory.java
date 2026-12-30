@@ -13,6 +13,11 @@ record AudioRouteMemory(int hint, int last) {
         return AudioRoutePlan.decode(value).tx() != AudioRoutePlan.Tx.NONE;
     }
 
+    // A demoted (high bit set) preference may be stored, but is never a live path.
+    static boolean isActivePath(long value) {
+        return value > 0 && value < 128 && valid((int) value);
+    }
+
     static String label(int id) {
         return switch (AudioRoutePlan.decode(id).tx()) {
             case SAMSUNG -> "三星 VOICE_TX";

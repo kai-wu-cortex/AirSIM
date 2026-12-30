@@ -3,7 +3,196 @@ import XCTest
 import UIKit
 @testable import AirSIM
 
+final class PhoneTabExchangeTests: XCTestCase {
+    private let t0 = Date(timeIntervalSinceReferenceDate: 123)
+
+    func testOnlyMovingBetweenTheTwoGroupsStartsAnExchange() throws {
+        for from in PhoneTab.allCases {
+            for to in PhoneTab.allCases {
+                let motion = PhoneTabExchange(from: from, to: to)
+                if (from == .settings) != (to == .settings) {
+                    let exchange = try XCTUnwrap(motion)
+                    XCTAssertEqual(exchange.communicationTab, from == .settings ? to : from)
+                    XCTAssertEqual(exchange.destination, to)
+                } else {
+                    XCTAssertNil(motion)
+                }
+            }
+        }
+    }
+
+    func testPressExpandsAndTheSeamTravelsInBothDirectionsWithoutResizingTheBar() throws {
+        guard #available(iOS 17, *) else { throw XCTSkip("SwiftUI spring") }
+        var enter = try XCTUnwrap(PhoneTabExchange(from: .messages, to: .settings))
+        var leave = try XCTUnwrap(PhoneTabExchange(from: .settings, to: .messages))
+        // A cold destination may not be ready at tap time.
+        XCTAssertEqual(enter.sample(at: t0.addingTimeInterval(2)).position, 0)
+        enter.start(at: t0)
+        leave.start(at: t0)
+        let initial = enter.sample(at: t0)
+        XCTAssertEqual(initial.width(leading: false, available: 380), 62)
+        XCTAssertEqual(initial.width(leading: true, available: 380), 310)
+        XCTAssertEqual(initial.pressScale(leading: true, available: 380), 1)
+        XCTAssertGreaterThan(initial.pressScale(leading: false, available: 380), 1.15)
+        XCTAssertGreaterThan(leave.sample(at: t0).pressScale(leading: true, available: 380), 1.15)
+        XCTAssertEqual(initial.settingsOpacity, 0)
+        let mid = enter.sample(at: t0.addingTimeInterval(0.07))
+        XCTAssertTrue((0.25...0.75).contains(mid.fraction))
+        XCTAssertGreaterThan(mid.height(leading: false), mid.height(leading: true))
+        XCTAssertEqual(mid.pressScale(leading: false, available: 380), 1)
+        XCTAssertLessThan(mid.gap, initial.gap)
+        let near = enter.sample(at: t0.addingTimeInterval(0.16))
+        XCTAssertGreaterThan(near.fraction, 0.90)
+        XCTAssertEqual(near.settingsOpacity, 1)
+        for index in 0...45 {
+            let instant = t0.addingTimeInterval(Double(index) / 120)
+            let a = enter.sample(at: instant)
+            let b = leave.sample(at: instant)
+            XCTAssertGreaterThanOrEqual(a.gap, 0)
+            XCTAssertEqual(a.settingsOpacity + b.settingsOpacity, 1, accuracy: 0.0001)
+            for width in [280.0, 335, 350, 380, 400] {
+                let left = a.width(leading: true, available: width)
+                let right = a.width(leading: false, available: width)
+                let overhang = left * (a.pressScale(leading: true, available: width) - 1) / 2
+                    + right * (a.pressScale(leading: false, available: width) - 1) / 2
+                XCTAssertLessThan(overhang, a.gap)
+                XCTAssertEqual(PhoneTabExchange.Sample.groupWidth(available: width), width - 70)
+                XCTAssertGreaterThanOrEqual(min(left, right), 62)
+                XCTAssertEqual(left + right + a.gap, width, accuracy: 0.001)
+                XCTAssertEqual(left, b.width(leading: false, available: width), accuracy: 0.001)
+            }
+        }
+        let end = enter.sample(at: t0.addingTimeInterval(PhoneTabExchange.duration + 0.01))
+        XCTAssertEqual(end.width(leading: true, available: 380), 62)
+        XCTAssertEqual(end.width(leading: false, available: 380), 310)
+        XCTAssertEqual(end.velocity, 0)
+    }
+
+    func testFastReturnContinuesFromTheDisplayedPositionAndVelocity() throws {
+        guard #available(iOS 17, *) else { throw XCTSkip("SwiftUI spring") }
+        var enter = try XCTUnwrap(PhoneTabExchange(from: .contacts, to: .settings))
+        enter.start(at: t0)
+        let turn = t0.addingTimeInterval(0.065)
+        enter.start(at: turn) // Duplicate presentation must not restart a spring.
+        let current = enter.sample(at: turn)
+        XCTAssertGreaterThan(current.velocity, 0)
+        var leave = try XCTUnwrap(PhoneTabExchange(from: .settings, to: .contacts, previous: enter, now: turn))
+        XCTAssertNotEqual(enter.id, leave.id)
+        leave.start(at: turn)
+        XCTAssertEqual(leave.sample(at: turn).position, current.position, accuracy: 0.001)
+        XCTAssertEqual(leave.sample(at: turn).velocity, current.velocity, accuracy: 0.001)
+        XCTAssertEqual(leave.sample(at: turn.addingTimeInterval(0.4)).position, 0)
+    }
+}
+
 final class InboxToolbarMotionTests: XCTestCase {
+    func testSeparationOvershootsBeforeSettlingAndFusionRecoils() throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Requires Liquid Glass") }
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        var split = try XCTUnwrap(InboxToolbarMotion(from: .messages, to: .recents))
+        split.advance(id: split.id, at: start)
+        XCTAssertEqual(split.sample(at: start).distance, 0, accuracy: 0.01)
+        let peak = split.sample(at: start.addingTimeInterval(0.23))
+        XCTAssertGreaterThan(peak.distance, 61)
+        XCTAssertLessThan(peak.distance, 67)
+        XCTAssertGreaterThan(peak.mailScale.width, 1)
+        let settled = split.sample(at: start.addingTimeInterval(0.72))
+        XCTAssertEqual(settled.distance, 56)
+        XCTAssertEqual(settled.velocity, 0)
+
+        var merge = try XCTUnwrap(InboxToolbarMotion(from: .recents, to: .messages))
+        merge.advance(id: merge.id, at: start)
+        let recoil = merge.sample(at: start.addingTimeInterval(0.22))
+        XCTAssertEqual(recoil.distance, 0)
+        XCTAssertGreaterThan(recoil.primaryScale.width, 1)
+        let joined = merge.sample(at: start.addingTimeInterval(0.72))
+        XCTAssertEqual(joined.distance, 0)
+        XCTAssertEqual(joined.primaryScale, CGSize(width: 1, height: 1))
+    }
+
+    func testReversalPreservesPositionAndVelocityIncludingInstantTabChanges() throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Requires Liquid Glass") }
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        var split = try XCTUnwrap(InboxToolbarMotion(from: .messages, to: .recents))
+        split.advance(id: split.id, at: start)
+        let change = start.addingTimeInterval(0.08)
+        let before = split.sample(at: change)
+        XCTAssertGreaterThan(before.velocity, 0)
+        var merge = try XCTUnwrap(InboxToolbarMotion(from: .recents, to: .messages, previous: split, now: change))
+        XCTAssertEqual(merge.sample(at: change).separation, before.separation)
+        let immediate = try XCTUnwrap(InboxToolbarMotion(from: .messages, to: .recents, previous: merge, now: change))
+        XCTAssertEqual(immediate.sample(at: change).velocity, before.velocity)
+        merge.advance(id: merge.id, at: change)
+        XCTAssertEqual(merge.sample(at: change).distance, before.distance, accuracy: 0.01)
+        XCTAssertEqual(merge.sample(at: change).velocity, before.velocity, accuracy: 0.001)
+        XCTAssertEqual(merge.sample(at: change.addingTimeInterval(0.75)).distance, 0)
+    }
+
+    func testCommunicationTabsStayTogetherAndOnlySettingsIsProminent() {
+        XCTAssertEqual(PhoneTab.allCases.filter { !$0.isProminent }, [.dial, .recents, .messages, .contacts])
+        XCTAssertEqual(PhoneTab.allCases.filter(\.isProminent), [.settings])
+        XCTAssertEqual(PhoneTab.allCases.last, .settings)
+    }
+
+    func testSettingsHomeCanOnlyReturnToACommunicationTab() {
+        for tab in PhoneTab.allCases where tab != .settings {
+            XCTAssertEqual(tab.communicationDestination, tab)
+        }
+        XCTAssertEqual(PhoneTab.settings.communicationDestination, .dial)
+    }
+
+    @MainActor func testSettingsHasOneCaptionedHomeAndFourSections() {
+        XCTAssertEqual(AirSIMSettingsTab.allCases, [.home, .devices, .communication, .appearance, .support])
+        for tab in AirSIMSettingsTab.allCases {
+            XCTAssertNotNil(UIImage(systemName: tab.symbol))
+            XCTAssertFalse(tab.title.isEmpty)
+            for selected in [false, true] {
+                let icon = tab.tabImage(selected: selected)
+                let captioned = tab.tabImage(selected: selected, embeddedTitle: "首页")
+                XCTAssertEqual(captioned.renderingMode, .alwaysTemplate)
+                if tab == .home {
+                    let english = tab.tabImage(selected: selected, embeddedTitle: "Home")
+                    XCTAssertEqual(captioned.size, english.size)
+                    XCTAssertNotEqual(captioned.pngData(), english.pngData())
+                    XCTAssertGreaterThan(captioned.size.height, icon.size.height)
+                } else {
+                    XCTAssertTrue(captioned === icon)
+                }
+            }
+        }
+    }
+
+    @MainActor func testTabSymbolsResolveInBothStatesAndKeepTemplateTint() throws {
+        for selected in [false, true] {
+            for tab in PhoneTab.allCases {
+                let name = tab.symbolName
+                XCTAssertNotNil(UIImage(systemName: name), name)
+                let image = tab.tabImage(selected: selected)
+                XCTAssertEqual(image.renderingMode, .alwaysTemplate)
+                XCTAssertGreaterThan(image.size.height, 0)
+            }
+        }
+    }
+
+    @MainActor func testCircularSettingsCaptionFitsBothLanguagesAndKeepsSystemTint() {
+        for selected in [false, true] {
+            let tab = PhoneTab.settings
+            let plain = tab.tabImage(selected: selected)
+            let chinese = tab.tabImage(selected: selected, embeddedTitle: "设置")
+            let english = tab.tabImage(selected: selected, embeddedTitle: "Settings")
+            XCTAssertGreaterThan(chinese.size.height, plain.size.height)
+            XCTAssertEqual(chinese.size, english.size)
+            XCTAssertNotEqual(chinese.pngData(), english.pngData())
+            XCTAssertEqual(chinese.renderingMode, .alwaysTemplate)
+            XCTAssertEqual(english.renderingMode, .alwaysTemplate)
+            XCTAssertTrue(tab.tabImage(selected: selected, embeddedTitle: "") === plain)
+            XCTAssertTrue(tab.tabImage(selected: selected, embeddedTitle: String(repeating: "W", count: 20)) === plain)
+            for other in PhoneTab.allCases where !other.isProminent {
+                XCTAssertTrue(other.tabImage(selected: selected, embeddedTitle: other.tabTitle) === other.tabImage(selected: selected))
+            }
+        }
+    }
+
     func testOnlyDirectInboxSwitchesAnimateAndOnlyOnDestination() throws {
         for from in PhoneTab.allCases {
             for to in PhoneTab.allCases {

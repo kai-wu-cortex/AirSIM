@@ -27,11 +27,16 @@ struct SMSNavigationFixture {
         let isUnitTestHost = NSClassFromString("XCTestCase") != nil
         guard isUnitTestHost || ProcessInfo.processInfo.environment["AIRSIM_UI_FIXTURE"] == "sms-navigation" else { return nil }
         var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let previewDevice = !isUnitTestHost && ProcessInfo.processInfo.environment["AIRSIM_UI_DEVICE_PREVIEW"] == "1"
         // The unit-test host also uses this inert root view. Its routing tests
         // must be able to write preferences; reserve UI overrides for UI runners.
         if !isUnitTestHost {
-            arguments[ConnectionModePreference.key] = AirSIMConnectionMode.bluetooth.rawValue
+            arguments[ConnectionModePreference.key] = (previewDevice ? AirSIMConnectionMode.cloud : .bluetooth).rawValue
             arguments[CloudSignalingPreference.key] = false
+            if previewDevice {
+                arguments[AndroidAgentBindingPreference.key] = "preview-device"
+                arguments["airsim.sim-account.preview-device"] = "example-b"
+            }
         }
         if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_SIM"] == "1" {
             let agentID = "sms-sim-fixture"
@@ -112,8 +117,30 @@ struct SMSNavigationFixture {
         }
         let contactCache = ContactCacheStore(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-UI-contacts-\(UUID().uuidString).json"))
+        if previewDevice {
+            PairedAndroidDeviceStore.remember(.init(id: "preview-device", deviceName: "Xiaomi 14",
+                agentKind: "standalone", customName: "工作手机"), defaults: defaults)
+            PairedAndroidDeviceStore.remember(.init(id: "second-device", deviceName: "Samsung Galaxy",
+                agentKind: "standalone"), defaults: defaults)
+        }
         let model = AppModel(contactStore: ContactStore(fetcher: NavigationContactFetcher(), cache: contactCache),
                              historyStore: history, pairedDeviceDefaults: defaults)
+        if previewDevice {
+            let time = Int(Date().timeIntervalSince1970 * 1000)
+            let status = Data("""
+            {"cloud_online":true,"active_agent_id":"preview-device",
+             "agents":[{"agent_id":"preview-device","agent_kind":"standalone","device_name":"Xiaomi 14",
+               "manufacturer":"Xiaomi","model":"14","cloud_online":true,
+               "battery":{"percent":82,"charging":false,"observed_at_ms":\(time)},
+               "sim_slots":[
+                {"id":"example-a","slot_index":0,"label":"SIM 1 · 中国移动","number":"2025550101",
+                 "carrier_name":"中国移动","signal":{"level":3,"observed_at_ms":\(time)}},
+                {"id":"example-b","slot_index":1,"label":"SIM 2 · 中国电信","number":"2025550102",
+                 "carrier_name":"中国电信","signal":{"level":4,"observed_at_ms":\(time)}}
+               ]}]}
+            """.utf8)
+            model.acceptCloudDiagnosticStatus(try! JSONDecoder().decode(CloudAgentStatus.self, from: status))
+        }
         model.messages = history.loadMessages()
         if ProcessInfo.processInfo.environment["AIRSIM_UI_SMS_NOTIFICATION"] == "1" {
             IncomingSMSPresentationRequest.markPending(sender: "sms-navigation-fixture")
