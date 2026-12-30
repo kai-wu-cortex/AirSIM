@@ -180,7 +180,7 @@ final class LocalPhonePanel {
     callState.setOnClickListener(
         v -> {
           String id = CallRepository.firstId();
-          if (!id.isEmpty())
+          if (!id.isEmpty() && BackgroundCalls.defaultDialer(activity))
             activity.startActivity(
                 new Intent(activity, CallScreenActivity.class)
                     .putExtra(CallScreenActivity.EXTRA_CALL_ID, id));
@@ -251,12 +251,14 @@ final class LocalPhonePanel {
 
   View messages() {
     root.addView(LocalPhoneUI.title(activity, "短信"));
+    boolean background = BackgroundCalls.enabled(activity);
     TextView role =
         LocalPhoneUI.button(
-            activity, DefaultSMSRole.held(activity) ? "已是默认短信应用 · 管理默认应用" : "设为默认短信应用", false);
+            activity, background ? "后台模式 · 管理系统默认应用"
+                : DefaultSMSRole.held(activity) ? "已是默认短信应用 · 管理默认应用" : "设为默认短信应用", false);
     role.setOnClickListener(
         v -> {
-          if (DefaultSMSRole.held(activity))
+          if (background || DefaultSMSRole.held(activity))
             activity.startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
           else DefaultSMSRole.request(activity);
         });
@@ -358,7 +360,8 @@ final class LocalPhonePanel {
 
   private void refreshCallState() {
     if (callState != null)
-      callState.setVisibility(CallRepository.firstId().isEmpty() ? View.GONE : View.VISIBLE);
+      callState.setVisibility(!CallRepository.firstId().isEmpty() && BackgroundCalls.defaultDialer(activity)
+          ? View.VISIBLE : View.GONE);
     if (dialObservation != null && dialCallID.isEmpty())
       dialCallID = dialObservation.matchingCallID();
     int state = dialCallID.isEmpty() ? -1 : CallRepository.state(dialCallID);
@@ -368,9 +371,11 @@ final class LocalPhonePanel {
         && state != -1
         && state != android.telecom.Call.STATE_DISCONNECTED) {
       callScreenOpened = true;
-      activity.startActivity(
-          new Intent(activity, CallScreenActivity.class)
-              .putExtra(CallScreenActivity.EXTRA_CALL_ID, dialCallID));
+      if (BackgroundCalls.defaultDialer(activity)) {
+        activity.startActivity(
+            new Intent(activity, CallScreenActivity.class)
+                .putExtra(CallScreenActivity.EXTRA_CALL_ID, dialCallID));
+      }
     }
     dialFeedback.update(
         SystemClock.elapsedRealtime(), state != -1, TelecomStateMapper.toWireState(state));

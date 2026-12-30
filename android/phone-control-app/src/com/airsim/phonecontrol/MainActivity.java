@@ -673,6 +673,80 @@ public final class MainActivity extends Activity {
         return scroll(root);
     }
 
+    private void addCallModeSettings(LinearLayout card) {
+        boolean background = BackgroundCalls.enabled(this);
+        if (Build.VERSION.SDK_INT >= 31) {
+            card.addView(label("电话与短信工作模式", 15, TEXT, Gravity.START));
+            card.addView(description(BackgroundCalls.status(this)), matchWithTop(5));
+            TextView mode = secondaryButton(background ? "切换至标准模式" : "启用 Root 后台模式（实验）");
+            mode.setOnClickListener(v -> showCallModeDialog(false));
+            card.addView(mode, matchWithTop(10));
+        }
+        if (background) {
+            if (!BackgroundCalls.available(this)) {
+                TextView retry = secondaryButton("重试 Root 后台授权");
+                retry.setOnClickListener(v -> setCallMode(true));
+                card.addView(retry, matchWithTop(8));
+            }
+            if (DefaultSMSRole.held(this))
+                card.addView(description("请在系统默认应用中将短信切回原短信应用。"), matchWithTop(8));
+            TextView defaults = secondaryButton("管理系统默认应用");
+            defaults.setOnClickListener(v -> openDefaultAppsSettings());
+            card.addView(defaults, matchWithTop(8));
+            card.addView(description("系统拨号器显示来电。请先用普通来电验证回调，再测试远程拨号和双向声音。"), matchWithTop(8));
+            return;
+        }
+        if (BackgroundCalls.pendingRestore(this)) {
+            TextView retry = secondaryButton("重试恢复后台授权");
+            retry.setOnClickListener(v -> setCallMode(false));
+            card.addView(retry, matchWithTop(8));
+        }
+        TextView dial = secondaryButton(dialerRoleHeld() ? "已是默认电话应用" : "设为默认电话应用");
+        dial.setOnClickListener(v -> requestDialerRole());
+        card.addView(dial, matchWithTop(8));
+        TextView sms = secondaryButton(DefaultSMSRole.held(this) ? "已是默认短信应用" : "设为默认短信应用");
+        sms.setOnClickListener(v -> DefaultSMSRole.request(this));
+        card.addView(sms, matchWithTop(8));
+        card.addView(description("默认短信应用为可选项。彩信下载与发送可能产生运营商费用。"), matchWithTop(8));
+    }
+
+    private void showCallModeDialog(boolean startup) {
+        boolean background = BackgroundCalls.enabled(this);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(background ? "切换至标准模式？" : "电话与短信工作模式")
+                .setMessage(background
+                        ? "停用后台通话服务，恢复 AirSIM 修改的通话授权。标准模式会在下次启动时申请默认电话角色。"
+                        : "标准模式会申请默认电话角色，已有 Root 或 Shizuku 授权时可能自动设置。\n\n"
+                        + "Root 后台模式保留原来的默认应用，使用 Root 授予 AirSIM 管理通话的权限，可向已配对设备转发并控制通话。部分系统可能不支持。"
+                        + "已允许读取短信时，Root 通道还会查询收件箱补收。\n\n"
+                        + "如果 AirSIM 已是默认应用，请自行在系统设置中切回原应用。")
+                .setPositiveButton(background ? "切换至标准模式" : "Root 后台模式", (d, which) ->
+                        setCallMode(!background));
+        if (startup) {
+            dialog.setNegativeButton("标准模式", (d, which) -> {
+                BackgroundCalls.chooseStandard(this);
+                startupSetupInFlight = false;
+                continueStartupSetup();
+            }).setNeutralButton("稍后", (d, which) -> completeStartupSetup())
+                    .setOnCancelListener(d -> completeStartupSetup());
+        } else {
+            dialog.setNegativeButton("取消", null);
+        }
+        dialog.show();
+    }
+
+    private void setCallMode(boolean background) {
+        startupSetupInFlight = true;
+        startupSetupPending = false;
+        BackgroundCalls.change(this, background, detail -> {
+            if (isDestroyed() || isFinishing()) return;
+            completeStartupSetup();
+            toast(detail);
+            if (currentPage == Page.SETTINGS || currentPage == Page.STATUS) showPage(currentPage);
+            refreshStatus();
+        });
+    }
+
     private View settingsPage() {
         LinearLayout root = pageRoot();
         root.addView(pageTitle("设置", null));
@@ -681,9 +755,8 @@ public final class MainActivity extends Activity {
         if(standaloneRuntime){
             root.addView(sectionTitle("本机电话与短信"),matchWithTop(18));
             LinearLayout nativeCard=card(SURFACE,22);nativeCard.setOrientation(LinearLayout.VERTICAL);nativeCard.setPadding(dp(16),dp(16),dp(16),dp(16));
-            TextView dialRole=secondaryButton(dialerRoleHeld()?"已是默认电话应用":"设为默认电话应用");dialRole.setOnClickListener(v->requestDialerRole());nativeCard.addView(dialRole);
-            TextView smsRole=secondaryButton(DefaultSMSRole.held(this)?"已是默认短信应用":"设为默认短信应用");smsRole.setOnClickListener(v->DefaultSMSRole.request(this));nativeCard.addView(smsRole,matchWithTop(8));
-            nativeCard.addView(description("由系统确认后接管本机电话或短信；可随时在系统默认应用设置中更改。彩信下载与发送可能产生运营商费用。"),matchWithTop(8));TextView licenses=secondaryButton("彩信组件开源许可");licenses.setOnClickListener(v->{int res=getResources().getIdentifier("aosp_mms_license","raw",getPackageName());try(java.io.InputStream in=getResources().openRawResource(res)){java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);new AlertDialog.Builder(this).setTitle("Apache License 2.0").setMessage(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).setPositiveButton("关闭",null).show();}catch(java.io.IOException error){toast("许可文本暂时无法打开");}});nativeCard.addView(licenses,matchWithTop(8));root.addView(nativeCard,matchWithTop(10));
+            addCallModeSettings(nativeCard);
+            TextView licenses=secondaryButton("彩信组件开源许可");licenses.setOnClickListener(v->{int res=getResources().getIdentifier("aosp_mms_license","raw",getPackageName());try(java.io.InputStream in=getResources().openRawResource(res)){java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);new AlertDialog.Builder(this).setTitle("Apache License 2.0").setMessage(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).setPositiveButton("关闭",null).show();}catch(java.io.IOException error){toast("许可文本暂时无法打开");}});nativeCard.addView(licenses,matchWithTop(8));root.addView(nativeCard,matchWithTop(10));
         }
         root.addView(sectionTitle(RuntimeMode.agentLabel(this)), matchWithTop(18));
         LinearLayout agentCard = card(SURFACE, 22);
@@ -1008,7 +1081,7 @@ public final class MainActivity extends Activity {
         root.addView(networkCard, matchWithTop(10));
 
         root.addView(sectionTitle("电话角色与诊断"), matchWithTop(22));
-        TextView dialer = secondaryButton("设为默认电话应用");
+        TextView dialer = secondaryButton(BackgroundCalls.enabled(this) ? "管理系统默认应用" : "设为默认电话应用");
         dialer.setOnClickListener(ignored -> requestDialerRole());
         root.addView(dialer, matchWithTop(10));
         TextView agent = secondaryButton("刷新 Agent 状态");
@@ -1653,7 +1726,7 @@ public final class MainActivity extends Activity {
     private boolean placeSystemCall() {
         String value = number == null ? "" : number.getText().toString().trim();
         if (value.isEmpty()) { toast("请输入号码"); return false; }
-        if (!dialerRoleHeld()) {
+        if (!BackgroundCalls.enabled(this) && !dialerRoleHeld()) {
             toast("请先将 AirSIM 设为默认电话应用");
             requestDialerRole();
             return false;
@@ -1696,6 +1769,16 @@ public final class MainActivity extends Activity {
         startupSetupPending = true;
         if (!resumed || localPhonePage()) return;
         if (appUpdates.showStartupNotes(this::continueStartupSetup)) return;
+        if (BackgroundCalls.enabled(this)) {
+            checkAVFEnvironmentAtStartup();
+            return;
+        }
+        if (BackgroundCalls.needsChoice(this)) {
+            startupSetupInFlight = true;
+            startupSetupPending = false;
+            showCallModeDialog(true);
+            return;
+        }
         ShizukuBridgeManager shizuku = ShizukuBridgeManager.get(this);
         ShizukuBridgeManager.StartupSnapshot snapshot = shizuku.startupSnapshot();
         ShizukuStartupPolicy.Prompt prompt = shizukuStartupPolicy.inspect(
@@ -1803,6 +1886,10 @@ public final class MainActivity extends Activity {
     }
 
     private void requestDialerRole() {
+        if (BackgroundCalls.enabled(this)) {
+            openDefaultAppsSettings();
+            return;
+        }
         RoleManager manager = getSystemService(RoleManager.class);
         if (manager == null || !manager.isRoleAvailable(RoleManager.ROLE_DIALER)) {
             toast("设备不支持默认拨号器角色");
@@ -1818,6 +1905,7 @@ public final class MainActivity extends Activity {
     }
 
     private void continueAfterSystemRoleRequest() {
+        if (BackgroundCalls.enabled(this)) { completeStartupSetup(); return; }
         if(localPhonePage()){startupSetupInFlight=false;if(!dialerRoleHeld())toast("未更改默认电话应用，可稍后重新选择");return;}
         ShizukuBridgeManager shizuku = ShizukuBridgeManager.get(this);
         switch (DialerRoleSetupPolicy.afterSystemRequest(
@@ -1830,7 +1918,9 @@ public final class MainActivity extends Activity {
     }
 
     private void attemptPrivilegedDialerRole(boolean requestPermission) {
+        if (BackgroundCalls.enabled(this)) { completeStartupSetup(); return; }
         ShizukuBridgeManager.get(this).ensureDialerRole(requestPermission, (success, detail) -> {
+            if (BackgroundCalls.enabled(this)) { completeStartupSetup(); return; }
             if (isFinishing() || isDestroyed()) return;
             refreshStatus();
             DialerRoleSetupPolicy.Action next = DialerRoleSetupPolicy.afterPrivilegedAttempt(
@@ -1858,7 +1948,8 @@ public final class MainActivity extends Activity {
     }
 
     private void localCall(String action) {
-        if (!dialerRoleHeld()) {
+        if (!BackgroundCalls.available(this)) {
+            if (BackgroundCalls.enabled(this)) { toast("后台通话授权不可用"); return; }
             toast("当前通话属于其他默认电话应用；请先选择 AirSIM");
             requestDialerRole();
             return;
@@ -2685,6 +2776,7 @@ public final class MainActivity extends Activity {
     }
 
     private String roleText() {
+        if (BackgroundCalls.enabled(this)) return "Root 后台模式 · " + BackgroundCalls.status(this);
         return "默认电话角色：" + (dialerRoleHeld() ? "已启用" : "未启用");
     }
 
@@ -2702,9 +2794,9 @@ public final class MainActivity extends Activity {
     private boolean vowlanReady() {
         String state = VoWLANGatewayService.currentDiagnosticState();
         return (!RuntimeMode.isStandalone(this) || pcmBridgeRunning())
-                && dialerRoleHeld() && VoWLANPairingStore.configured(this) && !VoWLANGatewayService.localListeners().isEmpty()
+                && BackgroundCalls.available(this) && VoWLANPairingStore.configured(this) && !VoWLANGatewayService.localListeners().isEmpty()
                 && state.contains("paired=true") && state.contains("agent_ready=true")
-                && state.contains("pcm_ready=true") && state.contains("dialer_role=true")
+                && state.contains("pcm_ready=true")
                 && !state.contains("avf=missing");
     }
 
@@ -2945,7 +3037,7 @@ public final class MainActivity extends Activity {
         if (request == ROLE_REQUEST) {
             continueAfterSystemRoleRequest();
         } else if (request == DEFAULT_APPS_REQUEST) {
-            if (dialerRoleHeld()) checkAVFEnvironmentAtStartup();
+            if (BackgroundCalls.enabled(this) || dialerRoleHeld()) checkAVFEnvironmentAtStartup();
             else {
                 toast("AirSIM 仍未获得默认电话角色");
                 completeStartupSetup();

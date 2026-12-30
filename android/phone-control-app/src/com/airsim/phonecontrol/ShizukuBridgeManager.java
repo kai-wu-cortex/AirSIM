@@ -559,6 +559,10 @@ final class ShizukuBridgeManager {
     }
 
     void ensureDialerRole(boolean requestPermission, DialerRoleCallback callback) {
+        if (BackgroundCalls.enabled(app)) {
+            callback.onResult(false, "后台模式保留系统默认电话应用");
+            return;
+        }
         synchronized (roleLock) {
             pendingRoleCallback = callback;
         }
@@ -605,6 +609,7 @@ final class ShizukuBridgeManager {
         }
         worker.execute(() -> {
             try {
+                if (BackgroundCalls.enabled(app)) throw new IllegalStateException("background mode");
                 String result = root.ensureDialerRole();
                 BridgeLog.info("root_dialer_role_applied result=" + result);
                 finishDialerRoleRequest(callback, true, result);
@@ -624,6 +629,7 @@ final class ShizukuBridgeManager {
         }
         worker.execute(() -> {
             try {
+                if (BackgroundCalls.enabled(app)) throw new IllegalStateException("background mode");
                 String result = client.ensureDialerRole();
                 BridgeLog.info("shizuku_dialer_role_applied result=" + result);
                 finishDialerRoleRequest(callback, true, result);

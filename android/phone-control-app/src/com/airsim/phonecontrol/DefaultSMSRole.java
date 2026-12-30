@@ -12,6 +12,11 @@ final class DefaultSMSRole {
   }
 
   static void request(Activity activity) {
+    if (BackgroundCalls.enabled(activity)) {
+      android.widget.Toast.makeText(activity, "后台模式保留原短信应用，可在设置中切换为标准模式",
+          android.widget.Toast.LENGTH_LONG).show();
+      return;
+    }
     RoleManager roles = activity.getSystemService(RoleManager.class);
     if (roles == null || !roles.isRoleAvailable(RoleManager.ROLE_SMS)) {
       android.widget.Toast.makeText(activity, "此设备没有可用的默认短信应用设置", android.widget.Toast.LENGTH_LONG)
