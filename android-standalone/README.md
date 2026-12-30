@@ -177,13 +177,45 @@ AIRSIM_ANDROID_KEY_PASSWORD='从 Secret Store 注入' \
 
 ## 安装与首次配置
 
-1. 安装 APK，并启动 Shizuku；无线调试重启后通常需要重新启动 Shizuku。
-2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并按页面提示设为默认电话 App。可选择授权「读取短信」作为收件箱兜底。首次扫描范围见[短信补收与提醒](#短信补收与提醒)。拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
+1. 安装 APK，准备 Root 或 Shizuku 音频桥。通过无线调试启动 Shizuku 的设备重启后通常需要重新启动 Shizuku。
+2. 打开 AirSIM Standalone，授予电话、短信和通知权限，并选择工作模式。标准模式按提示设为默认电话 App。已有 Root 且希望保留系统电话和短信的用户可选择下方的实验模式。可选择授权「读取短信」作为收件箱兜底。首次扫描范围见[短信补收与提醒](#短信补收与提醒)。拒绝时仍通过短信广播接收。部分安装来源可能因 Android 受限权限策略无法授予此权限。
    `读取手机状态/号码` 权限用于把 SIM 号码显示在 iPhone 的已配对 Agent 列表；运营商未写入本机号码或拒绝号码权限时，iPhone 会显示“号码未提供”。指定默认通话卡需要电话状态权限。
-3. 小米 HyperOS 无法弹出默认电话选择页时，先在 Shizuku 中授权 AirSIM，再让 App 自动执行系统角色设置；无需手动运行 ADB 命令。
+3. 标准模式下，小米 HyperOS 无法弹出默认电话选择页时，先在 Shizuku 中授权 AirSIM，再让 App 自动执行系统角色设置；无需手动运行 ADB 命令。
 4. **Shizuku 13.6.0 在 HyperOS 3 上存在 PCM 启动回归**：PCM 子进程会反复启动即退出，必须使用 Shizuku 13.5.4 或等待上游修复。详见 [Shizuku 13.6.0 PCM 回归](../docs/shizuku-13.6.0-pcm-regression.md)。
 5. 在 Android 页面填写自己的 Relay 地址、设备标识与配对资料；使用自己的 Apple Bundle ID 时，Relay 的 `ALLOWED_BUNDLE_ID` 和 APNs topic 必须一致。
 6. iPhone 与 Android 在同一热点或局域网时优先验证 VoWLAN；随后再验证 Relay 远程模式。
+
+### Root 后台模式
+
+当前源码中的实验功能，适用于 Android 12 及以上的 Standalone。Android 10、11 和旧 AVF 版仍使用默认电话角色。已发布安装包可能不包含这个入口。
+
+1. 在没有通话时，首次配置选择「Root 后台模式」，或进入「设置 → 本机电话与短信 → 启用 Root 后台模式（实验）」。允许 Root 请求。音频桥继续使用原有的权限通道选择，建议选「自动」或「仅 Root」。
+2. 如果原先已把 AirSIM 设为默认电话或短信应用，点「管理系统默认应用」，手动切回原应用。切换工作模式不会代选其他应用。系统切换默认应用后，请复查电话和短信权限。
+3. 设置页显示「已授权，等待首次通话回调」后，先从另一台手机拨入普通电话。确认 Android 只有原拨号器的来电界面，iPhone 收到来电，回到设置页看到「本次运行已收到后台通话回调」。进程重启后此标记会重置。如果只有授权、没有回调，请先在原机确认通话状态，避免重复拨号。
+4. 确认音频桥运行后，再分别测试锁屏接听、拒接、双向语音、挂断、外拨的 DTMF、双卡选择、同网及云端收发短信。测试本机接听应正常出声，远程接听应按所选音频策略处理。重启后检查默认应用没有改变，并复测一次来电。
+5. 返回「标准模式」会停用后台服务，并尝试恢复本次由 AirSIM 修改的 AppOps 设置。恢复失败时可在设置页重试清理。标准模式下次启动时会重新申请默认电话角色。
+
+后台模式使用独立的非 UI `InCallService`。仅在用户启用或重试时，尝试通过 Root 为当前用户的 Standalone 包设置 `MANAGE_ONGOING_CALLS`，通过系统 Telecom 检查后启用组件。设备可能拒绝授权、重置授权或不绑定服务。失败时不会自动改默认应用，可点「重试 Root 后台授权」。媒体就绪仍取决于机型和音频桥。默认拨号器的响铃及锁屏行为由它自己决定。
+
+短信通过 `SMS_RECEIVED` 广播及系统发信接口工作。后台模式下，即使通话授权或音频桥未就绪，已配对的 VoWLAN 网关仍允许认证后的短信请求。在主用户已授权「读取短信」且 Root 通道已连接时，使用系统收件箱补收，失败时回落到应用可读的记录。短信数据库写入、删除和本机彩信等功能仍受默认短信角色限制。
+
+#### 远程通话时的本机声音和亮屏
+
+在「设置 → 本机电话与短信」启用 Root 后台模式后，可在空闲时分别试用以下开关。两项默认关闭，切回标准模式会清除这两项偏好。来电尚未接听时的响铃和显示仍由系统处理。
+
+- **远程通话静音听筒和扬声器**。仅在一通远端通话的身份和音频连接都已确认时，尝试把内置听筒和扬声器的通话输出设为零，保留麦克风与转发音量设置，通话结束或失去远端音频时恢复。系统拒绝时可能回退到最低非零档。已开启「兼容上行」的设备优先使用原有的兼容上行策略。先测试双方都能听清，再确认安卓端是否仍有声音。若 iPhone 听不到对方，请挂断后关闭此开关。
+- **远程接管后自动息屏**。需要已连接的 Root 权限通道和系统锁屏。系统拨号器可能先亮屏。在远程接听或外拨取得音频控制权后，若检测到原先处于息屏状态且当前仍锁屏，尝试让屏幕休眠一次。使用屏幕状态变化与通话事件的时间差判断，无法精确区分同时手动点亮的屏幕。已解锁、出现第二通电话或失去媒体归属时不执行。系统可能拒绝休眠或再次亮屏。
+
+实机验证时先分别打开两个开关，测试锁屏远程接听和外拨，再测试主动解锁、本机接听和挂断后恢复。音频诊断中的 `output_policy=output_only` 表示已请求设备输出隔离，`output_fallback=true` 代表发生回退。
+
+在 LineageOS 24 上，Root 进程使用 `KeyguardManager` 可能抛出 `IllegalStateException`。此时 AirSIM 会改向窗口管理服务确认锁屏状态。无法确认时跳过息屏。应用日志中，`remote_screen_result requested` 表示息屏调用已返回，`remote_screen_check interactive=false` 表示约 750 毫秒后设备处于非交互状态，可能仍有息屏显示。若出现 `failed stage=keyguard`，说明锁屏检查失败。
+
+调试包支持单独测试 Root 息屏。启用自动息屏并确认 Root 通道已连接，在没有通话和远程音频会话时点亮锁屏，保持未解锁，然后执行以下命令。第一条会请求息屏，第二条可在约一秒后查看结果。此测试不拨号，也不验证实际通话的远端归属和系统拨号器是否再次亮屏。
+
+```sh
+adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim.phonecontrol.StandaloneAgentService test-locked-screen
+adb shell run-as com.airsim.phonecontrol.standalone grep remote_screen_ files/airsim-debug.log | tail -5
+```
 
 ### 默认通话卡（双卡 / 多卡）
 
@@ -205,12 +237,12 @@ Android 13 及以上的 Standalone 支持尝试虚拟免提。「兼容上行（
 
 VoBLE 是设置中的独立模式，不要求先建立 VoWLAN，也不会改变已有 VoWLAN/Relay 配置：
 
-1. Android 保持 AirSIM Standalone 为默认电话 App，授予附近设备/蓝牙与通知权限，并确认 Shizuku PCM 音频桥显示运行中。
+1. Android 保持默认电话角色或已验证的 Root 后台通话授权，授予附近设备/蓝牙与通知权限，并确认 PCM 音频桥显示运行中。
 2. 在 Android 状态页启用 VoBLE；在 iPhone AirSIM 设置中选择“蓝牙直连”，扫描并选择目标 Android。
 3. 两端核对同一个短码后确认配对。长期密钥仅保存在 Android Keystore 和 iOS Keychain，不应截图、记录或写入日志。
 4. 配对完成后先做一通拨出和一通呼入，分别检查接听、拒接、挂断、静音、扬声器和 DTMF，再检查双向音频。
 
-蓝牙模式通过 BLE GATT 传送控制与 G.711 μ-law 8 kHz 单声道音频，帧使用 AES-256-GCM 认证加密。它不使用 Relay、PushKit 或云端注册参数，也不提供 Bluetooth PAN 网络共享；iPhone 的互联网连接需要单独配置。Android PCM 桥、默认电话角色和系统 Telecom 仍是必需条件。三秒内的短暂断链只恢复同一 `call_id`/generation，超过三秒会结束本次媒体会话，防止旧包进入下一通电话。
+蓝牙模式通过 BLE GATT 传送控制与 G.711 μ-law 8 kHz 单声道音频，帧使用 AES-256-GCM 认证加密。它不使用 Relay、PushKit 或云端注册参数，也不提供 Bluetooth PAN 网络共享；iPhone 的互联网连接需要单独配置。语音通话要求 Android PCM 桥和可用的 Telecom 控制权限。三秒内的短暂断链只恢复同一 `call_id`/generation，超过三秒会结束本次媒体会话，防止旧包进入下一通电话。
 
 VoBLE 拨号时，iPhone 创建的临时 `call_id` 与 Android Telecom 随后发布的权威 `call_id` 属于同一个 generation；Android 只替换 ID，不推进 generation。这样媒体启动、DTMF 与挂断不会被误判为上一通电话的 `call_mismatch`。
 

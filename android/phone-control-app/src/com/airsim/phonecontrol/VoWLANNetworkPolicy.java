@@ -131,6 +131,12 @@ public final class VoWLANNetworkPolicy {
     public static boolean shouldAdvertise(
             boolean hotspotReady, boolean paired, boolean agentReady, boolean pcmReady,
             boolean dialerRoleHeld) {
-        return hotspotReady && paired && agentReady && pcmReady && dialerRoleHeld;
+        return shouldAdvertise(hotspotReady, paired, agentReady, pcmReady, dialerRoleHeld, false);
+    }
+
+    public static boolean shouldAdvertise(boolean networkReady, boolean paired, boolean agentReady,
+            boolean pcmReady, boolean dialerRoleHeld, boolean background) {
+        // The authenticated gateway also carries SMS. Each call request checks Telecom separately.
+        return networkReady && paired && agentReady && (background || (pcmReady && dialerRoleHeld));
     }
 }

@@ -99,11 +99,13 @@ public final class LocalSMSActivity extends Activity {
     header.addView(identity, tp);
     TextView more = LocalPhoneUI.button(this, "⋮", false);
     more.setContentDescription("会话选项");
+    boolean background = BackgroundCalls.enabled(this);
     more.setOnClickListener(
         v ->
             new AlertDialog.Builder(this)
                 .setItems(
-                    new String[] {"添加到联系人", "设为默认短信应用", "删除此会话"},
+                    background ? new String[] {"添加到联系人"}
+                        : new String[] {"添加到联系人", "设为默认短信应用", "删除此会话"},
                     (d, i) -> {
                       if (i == 0)
                         startActivity(
@@ -219,7 +221,7 @@ public final class LocalSMSActivity extends Activity {
     root.addView(controls);
     setContentView(root);
     if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED)
-      notice.setText("未授权读取短信；可在短信首页授权，或设为默认短信应用。");
+      notice.setText("未授权读取短信，可在短信首页授权。");
   }
 
   private void chooseSIM() {

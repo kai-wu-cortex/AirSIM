@@ -44,6 +44,14 @@ public final class PrivilegedInboxTests {
         equal(1, manager.releases, "provider released");
         cases++;
 
+        Process.uid = 0;
+        equal("[{\"address\":\"10010\",\"body\":\"test-body\",\"date\":1000,\"date_sent\":900,\"id\":7387,\"sub_id\":2}]",
+                recent(7386, 0, 100), "Root inbox preserves date, body and subscription");
+        equal(0, provider.source.getUid(), "Root attribution UID");
+        equal("root", provider.source.getPackageName(), "Root attribution package");
+        equal(2, manager.releases, "Root provider released");
+        cases++;
+
         provider = new RowsProvider(List.of());
         install(provider);
         equal("[]", recent(-1, 5000, 100), "first scan returns an empty batch");
@@ -108,11 +116,13 @@ public final class PrivilegedInboxTests {
         Uri uri;
         String[] projection;
         Bundle queryArgs;
+        AttributionSource source;
 
         RowsProvider(List<Object[]> rows) { this.rows = rows; }
 
         public Cursor query(AttributionSource source, Uri uri, String[] projection, Bundle queryArgs,
                 ICancellationSignal cancellation) {
+            this.source = source;
             this.uri = uri;
             this.projection = projection;
             this.queryArgs = queryArgs;

@@ -17,6 +17,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.io.File;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * KernelSU root process. It hosts the same ShizukuBridgeUserService protocol
@@ -25,6 +28,16 @@ import java.io.File;
  */
 public final class RootBridgeMain {
     private RootBridgeMain() {}
+
+    // At most one SMS query, no backlog. A slow provider cannot hold up PCM control
+    // or isolation lease renewals on the supervisor socket.
+    private static final ThreadPoolExecutor INBOX = new ThreadPoolExecutor(0, 1, 15,
+            TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+                Thread thread = new Thread(task, "airsim-root-inbox");
+                thread.setDaemon(true);
+                return thread;
+            });
+    private enum Outcome { CONTINUE, SHUTDOWN, HANDED_OFF }
 
     public static void main(String[] args) {
         try {
@@ -53,14 +66,27 @@ public final class RootBridgeMain {
                 ownerMonitor.setDaemon(true);
                 ownerMonitor.start();
                 while (!server.isClosed()) {
-                    try (Socket client = server.accept()) {
+                    Socket client;
+                    try { client = server.accept(); }
+                    catch (java.io.IOException error) {
+                        if (server.isClosed()) break;
+                        throw error;
+                    }
+                    Outcome outcome = Outcome.CONTINUE;
+                    try {
                         client.setSoTimeout(6_000);
-                        if (!handle(client, service, token)) break;
-                    } catch (Throwable error) {
-                        // A malformed or timed-out client must not take down PCM.
+                        outcome = handle(client, service, token);
+                        if (outcome == Outcome.SHUTDOWN) break;
+                    } catch (Exception error) {
+                        // Includes a busy inbox. The scanner can fall back to the local view.
+                    } finally {
+                        if (outcome != Outcome.HANDED_OFF) {
+                            try { client.close(); } catch (java.io.IOException ignored) {}
+                        }
                     }
                 }
             } finally {
+                INBOX.shutdownNow();
                 service.shutdown();
                 service.awaitShutdown();
                 new File(args[2]).delete();
@@ -72,21 +98,36 @@ public final class RootBridgeMain {
         }
     }
 
-    private static boolean handle(Socket client, ShizukuBridgeUserService service, String token)
+    private static Outcome handle(Socket client, ShizukuBridgeUserService service, String token)
             throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(
                 client.getInputStream(), StandardCharsets.UTF_8));
         BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
                 client.getOutputStream(), StandardCharsets.UTF_8));
         String line = reader.readLine();
-        if (line == null) return true;
+        if (line == null) return Outcome.CONTINUE;
         JSONObject request = new JSONObject(line);
         if (!RootBridgeTransport.sameToken(token, request.optString("token", ""))) {
             writer.write(new JSONObject().put("error", "unauthorized").toString());
             writer.newLine();
             writer.flush();
-            return true;
+            return Outcome.CONTINUE;
         }
+        if ("recent_sms".equals(request.optString("op"))) {
+            INBOX.execute(() -> {
+                try (client) {
+                    respond(writer, service, request);
+                } catch (Exception ignored) {
+                    // The client may have timed out. Never log message content.
+                }
+            });
+            return Outcome.HANDED_OFF;
+        }
+        return respond(writer, service, request);
+    }
+
+    private static Outcome respond(BufferedWriter writer, ShizukuBridgeUserService service,
+                                   JSONObject request) throws Exception {
         JSONObject response = new JSONObject();
         boolean shutdown = "shutdown".equals(request.optString("op", ""));
         try {
@@ -100,7 +141,7 @@ public final class RootBridgeMain {
         writer.write(response.toString());
         writer.newLine();
         writer.flush();
-        return !shutdown;
+        return shutdown ? Outcome.SHUTDOWN : Outcome.CONTINUE;
     }
 
     private static boolean ownerAlive(int pid, String start, String leasePath) {
@@ -165,6 +206,15 @@ public final class RootBridgeMain {
                 case "audio_snapshot" -> code = PrivilegedBridgeProtocol.TRANSACTION_AUDIO_SNAPSHOT;
                 case "renew_isolation" -> code = PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE;
                 case "ensure_dialer_role" -> code = PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE;
+                case "sleep_locked_screen" -> {
+                    return service.sleepLockedScreen(request.getLong("uptime"));
+                }
+                case "recent_sms" -> {
+                    code = PrivilegedBridgeProtocol.TRANSACTION_RECENT_SMS;
+                    data.writeLong(request.getLong("after_id"));
+                    data.writeLong(request.getLong("cutoff"));
+                    data.writeInt(request.getInt("limit"));
+                }
                 case "send_sms" -> {
                     // Retired: SMS now uses a separate helper with App-owned sent
                     // callbacks. Do not block this PCM supervisor waiting for SMS.

@@ -21,6 +21,24 @@ if "android.permission.USE_FULL_SCREEN_INTENT" not in permissions:
     print("FAIL: built Standalone APK cannot request a full-screen incoming-call UI", file=sys.stderr)
     sys.exit(1)
 
+if "android.permission.MANAGE_ONGOING_CALLS" not in permissions:
+    sys.exit("FAIL: background call management permission missing")
+
+for service, ui, enabled in (("AirSIMInCallService", "true", "true"),
+                             ("BackgroundInCallService", "false", "false")):
+    node = next(item for item in root.findall("./application/service")
+                if component_name(item) == "com.airsim.phonecontrol." + service)
+    metadata = {item.get(ANDROID + "name"): item.get(ANDROID + "value")
+                for item in node.findall("meta-data")}
+    actions = {item.get(ANDROID + "name") for item in node.findall("intent-filter/action")}
+    if (node.get(ANDROID + "enabled", "true") != enabled
+            or node.get(ANDROID + "exported") != "true"
+            or node.get(ANDROID + "permission") != "android.permission.BIND_INCALL_SERVICE"
+            or "android.telecom.InCallService" not in actions
+            or metadata.get("android.telecom.IN_CALL_SERVICE_UI") != ui
+            or metadata.get("android.telecom.IN_CALL_SERVICE_RINGING") != "false"):
+        sys.exit("FAIL: incorrect Telecom service configuration for " + service)
+
 call_activity = next((item for item in root.findall("./application/activity")
     if component_name(item) == "com.airsim.phonecontrol.CallScreenActivity"), None)
 if (call_activity is None

@@ -305,7 +305,7 @@ public final class PairingServer implements Closeable {
                     if (clientHash.isEmpty()) {
                         respond(peer, 200, response.toString());
                         listener.onFailed("密钥已保存，但直连网关未就绪，尚未完成手动配对。"
-                                + "请检查默认电话应用和 Shizuku/PCM 桥，待网关就绪后重新打开配对窗口。\n"
+                                + "请检查电话模式、网络和音频桥，待网关就绪后重新打开配对窗口。\n"
                                 + VoWLANGatewayService.currentDiagnosticState());
                         return true;
                     }

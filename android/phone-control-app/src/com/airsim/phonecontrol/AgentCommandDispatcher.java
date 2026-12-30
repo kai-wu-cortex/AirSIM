@@ -13,12 +13,12 @@ final class AgentCommandDispatcher {
 
     private AgentCommandDispatcher() {}
 
-    static Result execute(AgentCommand command, boolean dialerRoleHeld,
+    static Result execute(AgentCommand command, boolean callControlAvailable,
                           Executor telecom, Executor sms) {
         if (!command.isSupported()) return Result.failure("unsupported action");
         if ("send_sms".equals(command.action)) return sms.execute(command);
-        if (TelecomRolePolicy.requiresDialerRole(command.action) && !dialerRoleHeld) {
-            return Result.failure("AirSIM 不是默认电话应用；请在三星默认应用设置中选择 AirSIM");
+        if (!TelecomRolePolicy.canExecuteCallCommand(callControlAvailable, command.action)) {
+            return Result.failure("通话控制不可用，请检查电话模式、后台授权和音频桥");
         }
         return telecom.execute(command);
     }

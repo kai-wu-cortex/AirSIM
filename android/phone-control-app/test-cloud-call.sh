@@ -18,6 +18,9 @@ test "$(shasum -a 256 "$JSON_JAR" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e
   "$ROOT"/test/android/telecom/Call.java \
   "$ROOT"/test/cloud-call/com/airsim/phonecontrol/*.java \
   "$ROOT"/test/cloud-call/android/app/role/RoleManager.java \
+  "$ROOT"/test/cloud-call/android/app/AppOpsManager.java \
+  "$ROOT"/test/cloud-call/android/os/Process.java \
+  "$ROOT"/src/com/airsim/phonecontrol/BackgroundCalls.java \
   "$ROOT"/test/com/airsim/phonecontrol/RuntimeMode.java \
   "$ROOT"/test/com/airsim/phonecontrol/RemoteCallHangupGuard.java \
   "$ROOT"/test/cloud-call/android/os/SystemClock.java \
@@ -34,3 +37,4 @@ test "$(shasum -a 256 "$JSON_JAR" | awk '{print $1}')" = 3cf6cd6892e32e2b4c1c39e
   "$ROOT"/test/com/airsim/phonecontrol/CloudOutgoingObservationTests.java
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR" com.airsim.phonecontrol.CloudCallManagerTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR" com.airsim.phonecontrol.CloudOutgoingObservationTests
+"$TASK_JAVA_HOME/bin/java" -cp "$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR" com.airsim.phonecontrol.BackgroundCallsTests

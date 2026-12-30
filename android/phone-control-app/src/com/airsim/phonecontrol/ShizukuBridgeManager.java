@@ -485,9 +485,18 @@ final class ShizukuBridgeManager {
         catch (android.os.RemoteException | RuntimeException error) { return null; }
     }
 
-    /** Read recent inbox rows as shell (Shizuku); null when unavailable. */
+    /** ShellProviderQuery currently opens the provider for the helper UID's user (0).
+     * Never read the owner inbox for a secondary user or work profile. */
     String recentSms(long afterId, long cutoffMillis, int limit) {
-        if (rootTransport != null) return null; // Root inbox bridge is not implemented.
+        if (app.getApplicationInfo().uid / 100_000 != 0
+                || app.checkSelfPermission(android.Manifest.permission.READ_SMS)
+                != PackageManager.PERMISSION_GRANTED) return null;
+        RootBridgeTransport root = rootTransport;
+        if (root != null) {
+            if (!BackgroundCalls.enabled(app)) return null;
+            try { return root.recentSms(afterId, cutoffMillis, limit); }
+            catch (Exception unavailable) { return null; }
+        }
         if (channel == PrivilegeChannelPreference.Channel.ROOT) return null;
         PrivilegedBridgeClient client = privilegedClient;
         if (client == null) return null;
@@ -550,6 +559,10 @@ final class ShizukuBridgeManager {
     }
 
     void ensureDialerRole(boolean requestPermission, DialerRoleCallback callback) {
+        if (BackgroundCalls.enabled(app)) {
+            callback.onResult(false, "后台模式保留系统默认电话应用");
+            return;
+        }
         synchronized (roleLock) {
             pendingRoleCallback = callback;
         }
@@ -596,6 +609,7 @@ final class ShizukuBridgeManager {
         }
         worker.execute(() -> {
             try {
+                if (BackgroundCalls.enabled(app)) throw new IllegalStateException("background mode");
                 String result = root.ensureDialerRole();
                 BridgeLog.info("root_dialer_role_applied result=" + result);
                 finishDialerRoleRequest(callback, true, result);
@@ -615,6 +629,7 @@ final class ShizukuBridgeManager {
         }
         worker.execute(() -> {
             try {
+                if (BackgroundCalls.enabled(app)) throw new IllegalStateException("background mode");
                 String result = client.ensureDialerRole();
                 BridgeLog.info("shizuku_dialer_role_applied result=" + result);
                 finishDialerRoleRequest(callback, true, result);
@@ -642,6 +657,48 @@ final class ShizukuBridgeManager {
             roleRequestInFlight = false;
         }
         if (deliver) mainHandler.post(() -> callback.onResult(success, detail));
+    }
+
+    void sleepForRemoteCall(String id) {
+        requestLockedSleep(() -> RemoteScreen.valid(app, id));
+    }
+
+    void testLockedSleep() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        requestLockedSleep(() -> {
+            if ((app.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+                    || !BackgroundCalls.sleep(app) || BackgroundCalls.defaultDialer(app)
+                    || !CallRepository.callIDs().isEmpty() || RemoteAudioSessionRegistry.active()
+                    || app.getSystemService(android.telecom.TelecomManager.class).isInCall()
+                    || !app.getSystemService(android.app.KeyguardManager.class).isKeyguardLocked()
+                    || !app.getSystemService(android.os.PowerManager.class).isInteractive()
+                    || android.os.SystemClock.elapsedRealtime() - now > 500) {
+                BridgeLog.info("remote_screen_test skipped");
+                return false;
+            }
+            return true;
+        });
+    }
+
+    private void requestLockedSleep(java.util.function.BooleanSupplier valid) {
+        RootBridgeTransport root = rootTransport;
+        if (root == null) {
+            BridgeLog.info("remote_screen_skip reason=no_root");
+            return;
+        }
+        rootWorker.execute(() -> {
+            try {
+                if (rootTransport != root || !valid.getAsBoolean()) return;
+                String result = root.sleepLockedScreen();
+                BridgeLog.info("remote_screen_result " + result);
+                if (result.startsWith("requested")) mainHandler.postDelayed(() -> {
+                    android.os.PowerManager power = app.getSystemService(android.os.PowerManager.class);
+                    if (power != null) BridgeLog.info("remote_screen_check interactive=" + power.isInteractive());
+                }, 750);
+            } catch (Exception unavailable) {
+                BridgeLog.info("remote_screen_failed type=" + unavailable.getClass().getSimpleName());
+            }
+        });
     }
 
     void refreshCallAudioVolumePolicy() {

@@ -1,6 +1,5 @@
 package com.airsim.phonecontrol;
 
-import android.app.role.RoleManager;
 import android.content.Context;
 
 import org.json.JSONArray;
@@ -508,9 +507,7 @@ final class StandaloneAgentGateway {
     }
 
     private AgentCommandDispatcher.Result execute(AgentCommand command) {
-        RoleManager roles = context.getSystemService(RoleManager.class);
-        boolean dialer = roles != null && roles.isRoleHeld(RoleManager.ROLE_DIALER);
-        return AgentCommandDispatcher.execute(command, dialer,
+        return AgentCommandDispatcher.execute(command, BackgroundCalls.canExecute(context, command.action),
                 value -> {
                     CallRepository.ActionResult result = CallRepository.execute(
                             context, value);

@@ -14,7 +14,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
-public final class AirSIMInCallService extends InCallService {
+public class AirSIMInCallService extends InCallService {
+    protected boolean presentsUI() { return true; }
+
     private static volatile AirSIMInCallService instance;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -45,6 +47,7 @@ public final class AirSIMInCallService extends InCallService {
 		instance = this;
 		if (localAudio == null) localAudio = new LocalCallAudioController(this);
         String callId = CallRepository.add(call);
+        if (!presentsUI()) RemoteScreen.added(this, callId);
         BridgeLog.info("telecom_call_added call_id=" + DebugRedactor.safeIdentifier(callId)
                 + " direction=" + direction(call) + " state=" + TelecomStateMapper.toWireState(call.getState()));
         Call.Callback callback = new Call.Callback() {
@@ -55,13 +58,17 @@ public final class AirSIMInCallService extends InCallService {
         call.registerCallback(callback);
         AgentWatchdogService.start(this);
         emit(call, call.getState());
-        if ("incoming".equals(direction(call)) && call.getState() == Call.STATE_RINGING) {
+        if (presentsUI() && "incoming".equals(direction(call)) && call.getState() == Call.STATE_RINGING) {
             showFullScreenIncoming(callId);
         }
     }
 
     @Override
     public void onCallRemoved(Call call) {
+        if (!callbacks.containsKey(call)) { // A secondary service may have declined this call.
+            super.onCallRemoved(call);
+            return;
+        }
         String callId = CallRepository.id(call);
         CallRepository.revokeEarlyMedia(callId);
         CallDiagnostics.changed(this, callId, direction(call), "ended");
@@ -80,7 +87,7 @@ public final class AirSIMInCallService extends InCallService {
         Call.Callback callback = callbacks.remove(call);
         if (callback != null) call.unregisterCallback(callback);
         CallRepository.remove(call);
-        BridgeNotification.clearCall(this, callId);
+        if (presentsUI()) BridgeNotification.clearCall(this, callId);
         super.onCallRemoved(call);
     }
 
@@ -93,7 +100,7 @@ public final class AirSIMInCallService extends InCallService {
         String callId = CallRepository.id(call);
         String callDirection = direction(call);
         String callNumber = number(call);
-        BridgeNotification.showCall(this, callId, callDirection,
+        if (presentsUI()) BridgeNotification.showCall(this, callId, callDirection,
                 AppConfig.mode(this), wireState, callNumber);
         Call.Details details = call.getDetails();
         DisconnectCause disconnect = details == null ? null : details.getDisconnectCause();
@@ -143,6 +150,7 @@ public final class AirSIMInCallService extends InCallService {
         boolean shouldSilence = relayingAudio && ownsRemoteCall;
         String policyTransport = RemoteAudioSessionRegistry.streamPolicy();
         Call sole = callStates.size() == 1 ? callStates.keySet().iterator().next() : null;
+        if (!presentsUI()) RemoteScreen.update(this, sole, ownsRemoteCall);
         boolean terminal = sole != null && (sole.getState() == Call.STATE_DISCONNECTING
                 || sole.getState() == Call.STATE_DISCONNECTED);
         boolean retaining = !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
@@ -163,7 +171,12 @@ public final class AirSIMInCallService extends InCallService {
                 liveCalls.toString() + transports, transports);
 	}
 
-    @Override public void onBringToForeground(boolean showDialpad){super.onBringToForeground(showDialpad);String id=CallRepository.firstId();if(!id.isEmpty())showFullScreenIncoming(id);}
+    @Override public void onBringToForeground(boolean showDialpad) {
+        super.onBringToForeground(showDialpad);
+        if (!presentsUI()) return;
+        String id = CallRepository.firstId();
+        if (!id.isEmpty()) showFullScreenIncoming(id);
+    }
 
     private void showFullScreenIncoming(String callId) {
         try {
@@ -240,6 +253,11 @@ public final class AirSIMInCallService extends InCallService {
     }
 
     @Override public void onDestroy() {
+        // A revoked background grant can unbind Telecom without per-call removal.
+        // Retire stale handles without disconnecting the user's native call.
+        if (!presentsUI()) {
+            for (Call call : new java.util.ArrayList<>(callbacks.keySet())) onCallRemoved(call);
+        }
         outputTail.clear();
 		BridgeLog.info("incall_service_destroyed");
 		if (localAudio != null) {
@@ -247,7 +265,7 @@ public final class AirSIMInCallService extends InCallService {
             localAudio.update(false);
         }
         if (instance == this) instance = null;
-        network.shutdownNow();
+        network.shutdown();
         super.onDestroy();
     }
 }

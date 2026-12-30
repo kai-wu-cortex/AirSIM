@@ -132,6 +132,15 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
         return request("handsfree_permit", new JSONObject().put("port", port));
     }
 
+    String sleepLockedScreen() throws Exception {
+        return request("sleep_locked_screen", new JSONObject().put("uptime", SystemClock.uptimeMillis()));
+    }
+
+    String recentSms(long afterId, long cutoffMillis, int limit) throws Exception {
+        return request("recent_sms", new JSONObject().put("after_id", afterId)
+                .put("cutoff", cutoffMillis).put("limit", limit));
+    }
+
     String ensureDialerRole() throws Exception {
         return request("ensure_dialer_role", new JSONObject());
     }
