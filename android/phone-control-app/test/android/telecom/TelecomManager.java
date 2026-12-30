@@ -9,6 +9,9 @@ public class TelecomManager {
     public java.util.List<PhoneAccountHandle> enabled = java.util.List.of();
     public Bundle lastExtras;
     public int dialCount;
+    public boolean ongoingPermission, inCall;
+    public boolean hasManageOngoingCallsPermission() { return ongoingPermission; }
+    public boolean isInCall() { return inCall; }
     public PhoneAccountHandle defaultOutgoing;
     public PhoneAccountHandle getDefaultOutgoingPhoneAccount(String scheme) { return defaultOutgoing; }
     public java.util.List<PhoneAccountHandle> getCallCapablePhoneAccounts() { return enabled; }

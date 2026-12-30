@@ -20,6 +20,7 @@ public final class RemoteCallMuteLifecycleTests {
             destroyRestoresOriginalVolume();
             queuedRefreshCannotRemuteAfterDestroy();
         } finally { AppConfig.volumePolicy = "minimum_nonzero_volume"; }
+        backgroundService();
         dialingWaitsForAnswerBeforeReducingSamsungOutput();
         ordinaryCallsStayAudible();
         routeChangePreservesUserCaptureVolume();
@@ -42,6 +43,33 @@ public final class RemoteCallMuteLifecycleTests {
         vobleKeepsDownlinkCaptureAlive();
         transportSwitchRestoresPreviousPolicySnapshot();
         System.out.println("RemoteCallMuteLifecycleTests passed: " + passed + " scenarios");
+    }
+
+    private static void backgroundService() {
+        int shown = BridgeNotification.shown;
+        Call call = new Call(Call.STATE_RINGING);
+        var service = new BackgroundInCallService();
+        BackgroundCalls.enabled = false;
+        service.onCallAdded(call);
+        service.onCallRemoved(call);
+        check(CallRepository.id(call).isEmpty(), "disabled component must ignore calls");
+        BackgroundCalls.enabled = true;
+        BackgroundCalls.defaultDialer = true;
+        service.onCallAdded(call);
+        service.onCallRemoved(call);
+        check(CallRepository.id(call).isEmpty(), "default UI must remain sole owner");
+        BackgroundCalls.defaultDialer = false;
+        service.onCallAdded(call);
+        String id = CallRepository.id(call);
+        check(BackgroundCalls.observed && !id.isEmpty(), "non-UI service records a real call");
+        service.onBringToForeground(true);
+        call.setStateForTest(Call.STATE_ACTIVE);
+        check(CallRepository.state(id) == Call.STATE_ACTIVE, "background control retains the same ID");
+        service.onDestroy();
+        check(CallRepository.id(call).isEmpty() && call.getState() == Call.STATE_ACTIVE,
+                "lost service must not disconnect native call or leave stale ID");
+        check(service.launches == 0 && BridgeNotification.shown == shown, "no duplicate call presentation");
+        passed++;
     }
 
     private static void isolationLifecycle(String transport, boolean outputOnly) {
