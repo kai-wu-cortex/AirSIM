@@ -1,0 +1,140 @@
+package com.airsim.phonecontrol;
+
+import android.content.Context;
+import java.util.Arrays;
+import java.util.Base64;
+import org.json.JSONObject;
+
+/** Exercise both encrypted directions and the real stores. Only network and service startup are simulated. */
+public final class PrivateRelaySetupTests {
+    private static final String PHONE = "test-standalone";
+    private static final String DID = "4".repeat(32);
+    private static final String ORIGIN = "https://relay.example:8443";
+    private static final byte[] KEY = "e".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    private static final byte[] SECRET = "p".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    private static String encode(byte[] bytes) { return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes); }
+
+    private static JSONObject registration() throws Exception {
+        return new JSONObject().put("cloud_enabled",true).put("local_mode",false)
+                .put("android_agent_id",PHONE).put("android_device_name","fixture").put("android_agent_kind","standalone")
+                .put("android_phone_number","fixture").put("device_id", DID).put("device_secret", "7".repeat(64))
+                .put("relay_url",ORIGIN).put("bundle_id","com.example.test").put("environment","sandbox")
+                .put("relay_mode","private_v1");
+    }
+    private static JSONObject command(String op) throws Exception {
+        JSONObject result = new JSONObject().put("op",op).put("request_id","a".repeat(32));
+        if (!op.equals("probe")) result.put("agent_id",PHONE).put("device_id",DID);
+        if (op.equals("apply")) result.put("registration",registration()).put("e2e_key",encode(KEY));
+        return result;
+    }
+
+    static class Fake implements PrivateRelaySetup.Endpoint {
+        final Context context = new Context();
+        final StandaloneAgentStore store = new StandaloneAgentStore(context);
+        boolean busy, fail, blockedDuringPreflight, changeDuringPreflight;
+        int preflights, writes;
+        public boolean busy() { return busy; }
+        public boolean confirm(JSONObject registration, JSONObject request, RelayEgressGate.Generation generation)
+                throws Exception {
+            preflights++;
+            assert request.getString("device_id").equals(DID);
+            assert request.getString("relay_mode").equals("private_v1");
+            assert !request.has("e2e_key") && !request.has("relay_url") && !request.has("private_pairing");
+            assert !request.has("android_agent_id") && !request.has("alert_token") && !request.has("voip_token");
+            if (blockedDuringPreflight) {
+                RelayEgressGate.shared.disableAndDrain(1000);
+                RelayEgressGate.shared.enableAfterRestore();
+            }
+            if (changeDuringPreflight) store.setCloudEnabled(false);
+            return !fail;
+        }
+        public void apply(JSONObject value) throws Exception {
+            assert Arrays.equals(E2EKeyStore.forRegistration(context,value), KEY) : "key must precede registration";
+            writes++;
+            store.saveRegistration(value.toString());
+        }
+        public void restored() { assert !StandaloneAgentStore.isPrivate(store.registration()); }
+        JSONObject invoke(JSONObject command, byte[] secret) throws Exception {
+            String id = VoWLANPairingStore.pairingID(encode(secret));
+            JSONObject request = PrivateRelayWire.seal(secret,false,command);
+            JSONObject response = PrivateRelaySetup.dispatch(context, PHONE, id, secret, request, this);
+            JSONObject answer = PrivateRelayWire.open(secret,true,response);
+            assert answer.getString("request_id").equals(command.getString("request_id"));
+            assert answer.getString("op").equals(command.getString("op"));
+            assert answer.getString("agent_id").equals(PHONE);
+            assert !answer.has("device_secret") && !answer.has("e2e_key");
+            return answer;
+        }
+        JSONObject run(String op) throws Exception { return invoke(command(op),SECRET); }
+    }
+    private interface Action { void run() throws Exception; }
+    private static void rejected(Action action) {
+        try { action.run(); } catch (Exception expected) { return; }
+        throw new AssertionError("unexpected configuration success");
+    }
+
+    public static void main(String[] args) throws Exception {
+        Fake f = new Fake();
+        JSONObject original = registration().put("relay_mode",(Object)null).put("device_id","before")
+                .put("relay_url","https://previous.example").put("alert_token","ab".repeat(32));
+        f.store.saveRegistration(original.toString());
+        E2EKeyStore.save(f.context,"before","https://previous.example",new byte[32]);
+        VoWLANPairingStore.saveEncoded(f.context,encode(SECRET));
+        rejected(()->f.run("apply")); // Persisted pure-local restriction.
+        RelayEgressGate.shared.enableAfterRestore();
+        assert !f.run("probe").has("device_id");
+        rejected(()->f.invoke(command("apply").put("agent_id","wrong"),SECRET));
+        rejected(()->f.invoke(command("apply").put("e2e_key",""),SECRET));
+        rejected(()->f.invoke(command("apply"),new byte[32]));
+        f.busy=true; rejected(()->f.run("apply")); f.busy=false;
+        assert f.preflights==0;
+        f.fail=true; rejected(()->f.run("apply")); f.fail=false;
+        f.blockedDuringPreflight=true; rejected(()->f.run("apply")); f.blockedDuringPreflight=false;
+        f.changeDuringPreflight=true; rejected(()->f.run("apply")); f.changeDuringPreflight=false;
+        assert !f.store.cloudEnabled();
+        f.store.setCloudEnabled(true);
+        assert f.writes==0 && f.store.registration().getString("device_id").equals("before");
+        assert E2EKeyStore.forRegistration(f.context,registration())==null;
+        JSONObject oldEndpoint = f.store.registration();
+        f.store.recordHeartbeat(oldEndpoint);
+        assert f.store.pushStatus().getLong("last_heartbeat_ms") > 0;
+        assert f.run("apply").getString("relay_url").equals(ORIGIN);
+        assert f.store.lastHeartbeat()==0 : "old server heartbeat is not proof of new server readiness";
+        f.store.recordHeartbeat(oldEndpoint);
+        assert f.store.pushStatus().getLong("last_heartbeat_ms") == 0 : "ignore late callback from previous relay";
+        f.store.recordHeartbeat(f.store.registration());
+        assert f.run("apply").getBoolean("configured") : "retry after lost acknowledgment";
+        assert f.store.lastHeartbeat()>0 : "same-identity retry keeps the current heartbeat";
+        assert new StandaloneAgentStore(f.context.reopen()).pushStatus().getString("relay_mode").equals("private_v1");
+        JSONObject moved = command("apply");
+        moved.getJSONObject("registration").put("relay_url","https://moved.example");
+        rejected(()->f.invoke(moved,SECRET));
+        byte[] second = new byte[32];
+        VoWLANPairingStore.saveEncoded(f.context,encode(second));
+        rejected(()->f.invoke(command("restore"),second));
+        rejected(()->f.invoke(command("apply"),second));
+        assert f.run("restore").getBoolean("configured");
+        assert f.store.lastHeartbeat()==0 : "restoring requires a fresh heartbeat";
+        assert f.run("restore").getBoolean("configured") : "lost restore acknowledgment";
+        JSONObject previous = new StandaloneAgentStore(f.context.reopen()).registration();
+        assert previous.getString("device_id").equals("before");
+        assert previous.getString("alert_token").equals(original.getString("alert_token"));
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,previous),new byte[32]);
+        assert E2EKeyStore.forRegistration(f.context,registration())==null;
+        f.store.recordHeartbeat(previous);
+        f.store.saveRegistration(previous.put("android_device_name","Renamed").toString());
+        assert f.store.lastHeartbeat() > 0 : "renaming should not erase heartbeat";
+        f.store.setCloudEnabled(false);
+        f.store.recordHeartbeat(previous);
+        assert f.store.pushStatus().getLong("last_heartbeat_ms") == 0;
+        f.store.setCloudEnabled(true);
+        assert f.store.lastHeartbeat() == 0 : "resuming requires a new heartbeat";
+        f.store.recordHeartbeat(f.store.registration());
+        f.store.saveRegistration(previous.put("relay_url","https://changed.example").toString());
+        assert f.store.lastHeartbeat() == 0 : "standard relay change must reset heartbeat";
+        f.store.saveRegistration(original.put("local_mode",true).put("cloud_enabled",false).toString());
+        rejected(()->f.run("apply"));
+        assert f.store.registration().getBoolean("local_mode");
+        System.out.println("PrivateRelaySetupTests passed");
+    }
+}

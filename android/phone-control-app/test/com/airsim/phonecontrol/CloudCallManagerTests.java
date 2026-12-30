@@ -783,6 +783,7 @@ public final class CloudCallManagerTests {
             RelayEgressGate.shared.enableAfterRestore();
             StandaloneWebSocket.attempts = 0;
             StandaloneWebSocket.next = () -> {
+                check(RelayPower.held == 1, "call must acquire CPU guard before dialing media");
                 android.os.SystemClock.now = StandaloneWebSocket.attempts == 1 ? 0 : 60_000;
                 throw new RelayHTTPException(401, "fixture expired");
             };
@@ -831,14 +832,19 @@ public final class CloudCallManagerTests {
             Object session = f.active();
             StandaloneWebSocket.attempts = 0;
             StandaloneWebSocket.next = () -> {
+                check(RelayPower.held == 1, "call must acquire CPU guard before dialing media");
                 android.os.SystemClock.now = StandaloneWebSocket.attempts == 1 ? 0 : 60_000;
                 throw new RelayHTTPException(401, "call authentication failed");
             };
             ((Runnable) session).run();
             check(StandaloneWebSocket.attempts == 2, "401 must retry, then stop at budget");
+            check(RelayPower.held == 0, "guard released on budget exhaustion");
+            int released = RelayPower.released;
             check(f.active() == session && !(boolean)field(session, "running"), "exhaustion must retain live slot but stop media");
             f.manager.abandonCallEvent(event(id, "incoming", "ended").toString());
             check(f.active() == null, "ended must release stopped session");
+            check(RelayPower.held == 0 && RelayPower.released == released,
+                    "later hangup must not double release the CPU guard");
         } finally { CallRepository.remove(call); StandaloneWebSocket.next = null; }
     }
 
@@ -848,6 +854,7 @@ public final class CloudCallManagerTests {
             StandaloneWebSocket.attempts = 0;
             var socket = new StandaloneWebSocket(() -> {
                 set(session, "running", false);
+                check(RelayPower.held == 1, "CPU guard must survive the reconnect");
                 throw new java.io.IOException("test read complete");
             });
             StandaloneWebSocket.next = () -> {
@@ -858,6 +865,7 @@ public final class CloudCallManagerTests {
                 return socket;
             };
             ((Runnable)session).run();
+            check(RelayPower.held == 0, "guard released on reader exit");
             check(StandaloneWebSocket.attempts == 2 && socket.closed, "temporary 401 must recover and clean socket");
             var retry = (CloudCallRetryPolicy.MediaRetry)field(session, "mediaRetry");
             check(retry.outcome(new RelayHTTPException(401, ""), 4, 120_000) == CloudCallRetryPolicy.MediaOutcome.RECONNECT,

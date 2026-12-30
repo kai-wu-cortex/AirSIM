@@ -50,6 +50,12 @@ final class UNUserNotificationCenter {
     static func isEnabled() -> Bool { enabled }
 }
 struct Readiness { var alertTokenReady: Bool }
+@MainActor final class PrivateRelayController {
+    static let shared = PrivateRelayController()
+    struct Status { var wakeEnabled: Bool }
+    var active: Status?
+    var isSelected = false
+}
 @MainActor final class VoIPPushController {
     static let shared = VoIPPushController()
     var ready = false
@@ -123,6 +129,15 @@ enum IncomingSMSNotificationTarget {
         check(reopened.claimRemotePresentation(agentID: "A", deliveryID: "legacy") == .ignore, "legacy claim is retained")
         CloudSignalingPreference.enabled = true
         VoIPPushController.shared.ready = true
+        precondition(c.cloudOwnsNotifications())
+        PrivateRelayController.shared.isSelected = true
+        precondition(!c.cloudOwnsNotifications())
+        PrivateRelayController.shared.active = .init(wakeEnabled: false)
+        precondition(!c.cloudOwnsNotifications())
+        PrivateRelayController.shared.active = .init(wakeEnabled: true)
+        precondition(c.cloudOwnsNotifications())
+        PrivateRelayController.shared.isSelected = false
+        PrivateRelayController.shared.active = nil
         let cloud = SMSMessage(id: "cloud", sourceAgentID: "A", deliveryID: "cloud")
         let pushedContent = UNMutableNotificationContent()
         pushedContent.userInfo = IncomingSMSNotificationTarget.localUserInfo(for: cloud)

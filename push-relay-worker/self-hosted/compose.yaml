@@ -1,0 +1,28 @@
+# Use ./start.sh to select public HTTPS or a loopback port for an existing proxy.
+services:
+  relay:
+    image: ${AIRSIM_PRIVATE_IMAGE:-airsim-private-relay:local}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      PRIVATE_ORIGIN: ${PRIVATE_ORIGIN:?Run ./start.sh with your hostname}
+      ALLOWED_BUNDLE_ID: ${ALLOWED_BUNDLE_ID:-com.eric3u.airsim}
+      RELAY_TLS_MODE: ${RELAY_TLS_MODE:-auto}
+      WAKE_GATEWAY_URL: ${WAKE_GATEWAY_URL:-}
+    volumes:
+      - private_state:/var/lib/airsim
+    healthcheck:
+      test: ["CMD", "node", "/app/self-hosted/container.mjs", "health"]
+      start_period: 120s
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    stop_grace_period: 12s
+volumes:
+  private_state:

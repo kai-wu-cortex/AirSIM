@@ -2193,6 +2193,15 @@ public final class MainActivity extends Activity {
         cloudEnabled = enabled;
         cloudRelayConfigured = enabled && result.optBoolean("configured", false) && !relay.isEmpty();
         cloudLastError = DebugRedactor.sanitize(lastError);
+        if (StandaloneAgentStore.isPrivate(result)) {
+            pushConfigured = cloudRelayConfigured;
+            pushDetail = !enabled ? "自建已暂停" : pushConfigured ? "自建已配置" : "自建未配置";
+            pushDiagnostic = "自建 Relay\n" + (relay.isEmpty() ? "未配置" : relay)
+                    + "\n安卓连接" + (enabled ? "已开启" : "已暂停")
+                    + "\n请在 iPhone 的「云端 Relay」查看前台收取和官方唤醒状态。"
+                    + (lastError.isEmpty() ? "" : "\n最近错误 " + cloudLastError);
+            return;
+        }
         pushConfigured = enabled && calls && messages;
         pushDetail = !enabled ? "云端已关闭" : pushConfigured ? "推送已配置" : "配置不完整";
         pushDiagnostic = "云端开关：" + (enabled ? "开启" : "关闭")
@@ -2206,15 +2215,36 @@ public final class MainActivity extends Activity {
     }
 
     private void showFeatureDetails(Feature feature) {
+        if (feature != Feature.PUSH) {
+            showDiagnostics(feature);
+            return;
+        }
+        RelayPathPanel panel = new RelayPathPanel(this, DIAGNOSTIC_WORKER);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("云端 Relay")
+                .setView(panel)
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("诊断详情", (ignored, which) -> showDiagnostics(feature))
+                .setNegativeButton("刷新", null)
+                .show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.InsetDrawable(
+                    LocalPhoneUI.shape(this, LocalPhoneUI.bg(this), 28), LocalPhoneUI.dp(this, 12)));
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(
+                ignored -> panel.setScenario(RelayPathStatus.Scenario.LIVE));
+    }
+
+    private void showDiagnostics(Feature feature) {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(featureTitle(feature))
                 .setMessage(featureDetails(feature, ""))
                 .setPositiveButton("关闭", null)
-                .setNeutralButton("重新检查", (ignored, which) -> showFeatureDetails(feature))
+                .setNeutralButton("重新检查", (ignored, which) -> showDiagnostics(feature))
                 .create();
         dialog.show();
         if (feature != Feature.AGENT && feature != Feature.PUSH) return;
-        Executors.newSingleThreadExecutor().execute(() -> {
+        DIAGNOSTIC_WORKER.execute(() -> {
             String live;
             try {
                 AgentClient client = new AgentClient(this);

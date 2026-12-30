@@ -15,5 +15,5 @@ extension = (root/'AirSIMNotificationService/NotificationService.swift').read_te
     .replace('// PRODUCTION_EXTENSION', extension).replace('// PRODUCTION_NOTIFIERS', production))
 PY
 xcrun swiftc -parse-as-library "$OUT/main.swift" "$ROOT/AirSIM/E2ESMS.swift" \
-  "$ROOT/AirSIM/E2EKeyStore.swift" "$ROOT/AirSIM/E2ESMSPush.swift" -o "$OUT/checks"
+  "$ROOT/AirSIM/E2EKeyStore.swift" "$ROOT/AirSIM/E2ESMSPush.swift" "$ROOT/AirSIM/PrivateRelay.swift" -o "$OUT/checks"
 "$OUT/checks"

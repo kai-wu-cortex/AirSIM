@@ -47,6 +47,10 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描你的自建 Relay 配置二维码。图像仅在本机识别。</string>
+	<key>AirSIMWakeGatewayURL</key>
+	<string>$(AIRSIM_WAKE_GATEWAY_URL)</string>
 	<key>AirSIMPushRelayURL</key>
 	<string>$(AIRSIM_PUSH_RELAY_URL)</string>
 	<key>AirSIMAPNSEnvironment</key>

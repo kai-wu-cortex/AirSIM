@@ -1,5 +1,7 @@
 # AirSIM Cloudflare Relay 部署手册
 
+个人用户可先看 [Docker 自建 Relay 与扫码配置](self-hosted/PRIVATE-RELAY.md)。此模式默认只使用自建服务器，支持前台来电与离线短信补收。可选的 [官方唤醒网关](wake-gateway/README.md) 由客户端签名方运营。下面的 Cloudflare 完整部署仍使用原来的注册和推送配置。
+
 > ECS / VPS 第二种部署方式：见 [独立 Relay 部署说明](self-hosted/README.md)。复用本目录业务代码，独立存储与域名；公网启用需另行验证 HTTPS/WSS、备案和推送。
 
 2026-10-29 未部署候选：[反馈仅允许手动上传](../docs/manual-feedback-policy.md)。`/v1/feedback` 仅接受 `trigger=manual`，其他触发类型在写入 Notion 前拒绝；线上需部署后生效，不改变 APNs、心跳或通话媒体。

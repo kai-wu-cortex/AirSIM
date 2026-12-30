@@ -51,11 +51,19 @@
 		A10000000000000000000007 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* AppModel.swift */; };
 		A1E2E0000000000000000001 /* E2ESMS.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000001 /* E2ESMS.swift */; };
 		A1E2E0000000000000000003 /* E2EKeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000003 /* E2EKeyStore.swift */; };
+		ABEDF0000000000000000004 /* PrivateRelaySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000004 /* PrivateRelaySettings.swift */; };
+		ABEDF0000000000000000008 /* PrivateRelayDeploymentPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000008 /* PrivateRelayDeploymentPrompt.swift */; };
+		ABEDF0000000000000000007 /* RelayPathView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000007 /* RelayPathView.swift */; };
+		ABEDF0000000000000000006 /* RelayPathState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000006 /* RelayPathState.swift */; };
+		ABEDF0000000000000000003 /* PrivateRelayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000003 /* PrivateRelayController.swift */; };
+		ABEDF0000000000000000002 /* PrivateRelayClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000002 /* PrivateRelayClient.swift */; };
+		ABEDF0000000000000000001 /* PrivateRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000001 /* PrivateRelay.swift */; };
 		A1E2E0000000000000000004 /* E2ESMSPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000004 /* E2ESMSPush.swift */; };
 		A1E2E0000000000000000006 /* E2EPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000006 /* E2EPairing.swift */; };
 		A1E2E0000000000000000007 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000007 /* NotificationService.swift */; };
 		A1E2E0000000000000000008 /* E2ESMS.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000001 /* E2ESMS.swift */; };
 		A1E2E0000000000000000009 /* E2EKeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000003 /* E2EKeyStore.swift */; };
+		ABEDF0000000000000000005 /* PrivateRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBEDF0000000000000000001 /* PrivateRelay.swift */; };
 		A1E2E000000000000000000A /* E2ESMSPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1E2E0000000000000000004 /* E2ESMSPush.swift */; };
 		A1E2E000000000000000000B /* AirSIMNotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B1E2E000000000000000000A /* AirSIMNotificationService.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000008 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* RootView.swift */; };
@@ -229,6 +237,13 @@
 		B10000000000000000000007 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000001 /* E2ESMS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2ESMS.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000003 /* E2EKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EKeyStore.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000004 /* PrivateRelaySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateRelaySettings.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000008 /* PrivateRelayDeploymentPrompt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateRelayDeploymentPrompt.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000007 /* RelayPathView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayPathView.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000006 /* RelayPathState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayPathState.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000003 /* PrivateRelayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateRelayController.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000002 /* PrivateRelayClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateRelayClient.swift; sourceTree = "<group>"; };
+		BBEDF0000000000000000001 /* PrivateRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateRelay.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000004 /* E2ESMSPush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2ESMSPush.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000006 /* E2EPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EPairing.swift; sourceTree = "<group>"; };
 		B1E2E0000000000000000007 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
@@ -396,6 +411,13 @@
 				BF8C00000000000000000001 /* NearbyPairingBrowser.swift */,
 				B1E2E0000000000000000001 /* E2ESMS.swift */,
 				B1E2E0000000000000000003 /* E2EKeyStore.swift */,
+				BBEDF0000000000000000004 /* PrivateRelaySettings.swift */,
+				BBEDF0000000000000000008 /* PrivateRelayDeploymentPrompt.swift */,
+				BBEDF0000000000000000007 /* RelayPathView.swift */,
+				BBEDF0000000000000000006 /* RelayPathState.swift */,
+				BBEDF0000000000000000003 /* PrivateRelayController.swift */,
+				BBEDF0000000000000000002 /* PrivateRelayClient.swift */,
+				BBEDF0000000000000000001 /* PrivateRelay.swift */,
 				B1E2E0000000000000000004 /* E2ESMSPush.swift */,
 				B1E2E0000000000000000006 /* E2EPairing.swift */,
 				B1000000000000000000002E /* SamsungPairingView.swift */,
@@ -681,7 +703,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		C1E2E0000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1E2E0000000000000000007 /* NotificationService.swift in Sources */, A1E2E0000000000000000008 /* E2ESMS.swift in Sources */, A1E2E0000000000000000009 /* E2EKeyStore.swift in Sources */, A1E2E000000000000000000A /* E2ESMSPush.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		C1E2E0000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1E2E0000000000000000007 /* NotificationService.swift in Sources */, A1E2E0000000000000000008 /* E2ESMS.swift in Sources */, A1E2E0000000000000000009 /* E2EKeyStore.swift in Sources */, ABEDF0000000000000000005 /* PrivateRelay.swift in Sources */, A1E2E000000000000000000A /* E2ESMSPush.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
         CE2000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AE2000000000000000000001,); runOnlyForDeploymentPostprocessing = 0; };
 		C10000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -739,6 +761,13 @@
 				AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */,
 				A1E2E0000000000000000001 /* E2ESMS.swift in Sources */,
 				A1E2E0000000000000000003 /* E2EKeyStore.swift in Sources */,
+				ABEDF0000000000000000004 /* PrivateRelaySettings.swift in Sources */,
+				ABEDF0000000000000000008 /* PrivateRelayDeploymentPrompt.swift in Sources */,
+				ABEDF0000000000000000007 /* RelayPathView.swift in Sources */,
+				ABEDF0000000000000000006 /* RelayPathState.swift in Sources */,
+				ABEDF0000000000000000003 /* PrivateRelayController.swift in Sources */,
+				ABEDF0000000000000000002 /* PrivateRelayClient.swift in Sources */,
+				ABEDF0000000000000000001 /* PrivateRelay.swift in Sources */,
 				A1E2E0000000000000000004 /* E2ESMSPush.swift in Sources */,
 				A1E2E0000000000000000006 /* E2EPairing.swift in Sources */,
 				A1000000000000000000002E /* SamsungPairingView.swift in Sources */,

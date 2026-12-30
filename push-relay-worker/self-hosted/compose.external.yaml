@@ -1,0 +1,5 @@
+# The local reverse proxy must terminate HTTPS and support WebSocket upgrades.
+services:
+  relay:
+    ports:
+      - "127.0.0.1:${RELAY_LOOPBACK_PORT:-8787}:8080"

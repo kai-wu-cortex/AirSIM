@@ -6,7 +6,14 @@
     "test": "node --test test/*.test.mjs",
     "configure": "node configure.mjs"
   },
-  "dependencies": { "workerd": "1.20261103.1" },
-  "devDependencies": { "ws": "8.18.3" },
-  "engines": { "node": ">=22" }
+  "dependencies": {
+    "qrcode-terminal": "0.12.0",
+    "workerd": "1.20261103.1"
+  },
+  "devDependencies": {
+    "ws": "8.18.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

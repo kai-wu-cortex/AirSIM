@@ -185,6 +185,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        PrivateRelayController.shared.receiver = self
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         IncomingCallNotification.registerCategory()
@@ -209,6 +210,10 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             : "[AirSIM APNs] 已启动普通通知与 PushKit 注册")
 #endif
         return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        PrivateRelayController.shared.stop()
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
@@ -250,6 +255,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             completionHandler(.noData)
             return
         }
+        guard let userInfo = PrivateRelayVault.unpack(userInfo) else { completionHandler(.noData); return }
         if userInfo["event"] as? String == "call_owner" {
             IncomingCallNotifier.shared.reconcilePush(userInfo)
         }
@@ -310,7 +316,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        let info = notification.request.content.userInfo
+        guard let info = PrivateRelayVault.unpack(notification.request.content.userInfo) else { completionHandler([]); return }
         if info["event"] as? String == "call_owner" {
             IncomingCallNotifier.shared.reconcilePush(info)
             completionHandler(CallNotificationTruth.isMissedPush(info) ? [.banner, .list] : [])
@@ -325,7 +331,7 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         if CloudAnswerFailureNotifier.presentsInForeground(info) {
             completionHandler([.banner, .list]); return
         }
-        guard notification.request.content.userInfo["event"] as? String == "incoming_sms" else {
+        guard info["event"] as? String == "incoming_sms" else {
             completionHandler([])
             return
         }
@@ -362,14 +368,15 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         }
         let request = response.notification.request
         let isRemoteSMS = request.trigger is UNPushNotificationTrigger
-        if request.content.userInfo["event"] as? String == "incoming_sms"
+        let smsInfo = PrivateRelayVault.unpack(request.content.userInfo) ?? [:]
+        if smsInfo["event"] as? String == "incoming_sms"
             || (!isRemoteSMS && request.identifier.hasPrefix("airsim.sms.")) {
             // Delivery, dismissal and unrelated actions are not evidence of reading.
             guard actionIdentifier == UNNotificationDefaultActionIdentifier else {
                 completionHandler(); return
             }
             let target = IncomingSMSNotificationTarget.resolve(
-                userInfo: request.content.userInfo, requestIdentifier: request.identifier,
+                userInfo: smsInfo, requestIdentifier: request.identifier,
                 isRemote: isRemoteSMS, storedMessages: isRemoteSMS ? [] : historyStore.notificationDeliveries() ?? [])
             if let pushed = target?.remoteSMS {
                 SMSNotificationCoordinator.shared.markPush(agentID: pushed.agentID,
@@ -459,6 +466,52 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
                 trigger: nil
             )
         )
+    }
+
+    // Foreground long-poll and APNs share the same CallKit and history identities.
+    // A duplicate already in durable storage is safe to acknowledge; a write failure isn't.
+    func acceptPrivateEvent(_ info: [AnyHashable: Any]) async -> Bool {
+        guard let agent = info["agent_id"] as? String else { return false }
+        // Discard a queued delivery for a device the user explicitly forgot.
+        guard PairedAndroidDeviceStore.permits(agent) else { return true }
+        guard PrivateRelayController.shared.active?.acceptsAgent(agent) == true else { return false }
+        switch info["event"] as? String {
+        case "incoming_call":
+            guard let call = try? IncomingVoIPCall(userInfo: info) else { return false }
+            let controller = CallKitController.shared
+            if controller.currentSystemCallUUID == call.uuid { return true }
+            return await withCheckedContinuation { continuation in
+                controller.reportIncomingPush(call) { error in
+                    if error == nil && controller.currentSystemCallUUID == call.uuid {
+                        WatchCallCoordinator.shared.publishIncoming(call)
+                    }
+                    continuation.resume(returning: error == nil)
+                }
+            }
+        case "call_owner":
+            return await withCheckedContinuation { continuation in
+                application(.shared, didReceiveRemoteNotification: info) { result in
+                    continuation.resume(returning: result != .failed)
+                }
+            }
+        case "incoming_sms":
+            guard let pushed = try? IncomingRemoteSMS(userInfo: info) else { return false }
+            if pushed.contentTruncated {
+                // Another transport may already have delivered the complete SMS.
+                guard let id = pushed.message.deliveryID, !id.isEmpty else { return false }
+                return historyStore.loadMessages().contains { $0.deliveryID == id && $0.sourceAgentID == agent }
+            }
+            guard let saved = PairedAndroidDeviceStore.withSMSIdentitySnapshot({ current in
+                historyStore.ingestMessages([pushed.message], legacySourceAgentID: current.uniqueAgentID)
+            }) else { return false }
+            if saved.changed {
+                refreshSMSWidgetSnapshot()
+                NotificationCenter.default.post(name: .airsimRemoteSMSReceived, object: nil)
+            }
+            return true
+        default:
+            return false
+        }
     }
 
     private func persistRemoteSMS(_ pushed: IncomingRemoteSMS) -> Bool {
@@ -1177,6 +1230,7 @@ final class SMSNotificationCoordinator {
     /// notifications are only the owner for local/BLE-only operation.
     func cloudOwnsNotifications() -> Bool {
         CloudSignalingPreference.isEnabled()
+            && (!PrivateRelayController.shared.isSelected || PrivateRelayController.shared.active?.wakeEnabled == true)
             && VoIPPushController.shared.registrationReadiness().alertTokenReady
     }
 

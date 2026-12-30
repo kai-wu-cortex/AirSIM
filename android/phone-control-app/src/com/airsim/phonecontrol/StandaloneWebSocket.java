@@ -35,6 +35,8 @@ final class StandaloneWebSocket implements Closeable {
     private final OutputStream output;
     private final RelayEgressGate.Lease relayLease;
     private final SecureRandom random = new SecureRandom();
+    private Runnable received;
+    void onInbound(Runnable observer) { received = observer; }
 
     private StandaloneWebSocket(SSLSocket socket, BufferedInputStream input, OutputStream output,
                                RelayEgressGate.Lease relayLease) {
@@ -133,6 +135,7 @@ final class StandaloneWebSocket implements Closeable {
             byte[] mask = (second & 0x80) == 0 ? null : readExactly(4);
             byte[] payload = readExactly((int) length);
             if (mask != null) for (int index = 0; index < payload.length; index++) payload[index] ^= mask[index & 3];
+            if (received != null && opcode != 8) received.run();
             if (opcode == 9) { write(10, payload); continue; }
             if (opcode == 10) continue;
             if (opcode >= 8 && ((first & 0x80) == 0 || length > 125)) throw new IOException("Invalid control frame");

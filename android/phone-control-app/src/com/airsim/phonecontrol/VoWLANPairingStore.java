@@ -68,6 +68,12 @@ public final class VoWLANPairingStore {
         saveEncoded(context, encoded, "");
     }
 
+    static String pairingID(String encoded) {
+        byte[] secret = decode(encoded);
+        try { return fingerprint(secret); }
+        finally { Arrays.fill(secret, (byte) 0); }
+    }
+
     /** Rotate just this installation. Legacy clients lack an ID and remain independent. */
     static synchronized void saveEncoded(Context context, String encoded, String clientHash) {
         byte[] decoded = decode(encoded);

@@ -104,7 +104,11 @@ final class StandaloneAgentGateway {
                 .put("transport", "in_process").toString();
     }
 
-    String pushStatus() throws Exception { return store.pushStatus().toString(); }
+    String pushStatus() throws Exception {
+        JSONObject status = store.pushStatus();
+        StandaloneAgentService.describeChannels(status);
+        return status.toString();
+    }
 
     String registrationSnapshot() { JSONObject value = store.registration(); return value == null ? "" : value.toString(); }
     void restoreRegistrationSnapshot(String snapshot) throws Exception { store.restoreSnapshot(snapshot); }
@@ -203,7 +207,9 @@ final class StandaloneAgentGateway {
         if (!"POST".equalsIgnoreCase(method)) return error(405, "method_not_allowed");
         JSONObject input = body == null || body.isBlank() ? new JSONObject() : new JSONObject(body);
         return switch (path) {
-            case "/api/push/register" -> ok(registerPairing(input.toString()));
+            // Only the sealed pairing or private configuration route may change a private profile.
+            case "/api/push/register" -> StandaloneAgentStore.isPrivate(input) || StandaloneAgentStore.isPrivate(store.registration())
+                    ? error(409, "encrypted_configuration_required") : ok(registerPairing(input.toString()));
             case "/api/push/mode" -> ok(store.setCloudEnabled(
                     input.optBoolean("enabled", false)).toString());
             case "/api/calls/resolve" -> {

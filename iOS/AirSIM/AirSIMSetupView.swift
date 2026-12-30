@@ -913,6 +913,7 @@ struct AirSIMSettingsView: View {
     @AppStorage(FeedbackUploader.remarkKey) private var feedbackRemark = ""
     @State private var feedbackUploadStatus = ""
     @State private var feedbackUploading = false
+    @ObservedObject private var privateRelay = PrivateRelayController.shared
     @State private var relayURL = RelayConfiguration.effectiveURL(
         stored: UserDefaults.standard.string(forKey: "airsim.push-relay-url"),
         buildSetting: Bundle.main.object(forInfoDictionaryKey: "AirSIMPushRelayURL") as? String,
@@ -1098,7 +1099,7 @@ struct AirSIMSettingsView: View {
             deviceListSection
             Section {
                 link(.mode, "arrow.triangle.branch", detail: selectedMode.title)
-                link(.relay, "cloud", detail: "服务器地址与音频缓冲")
+                link(.relay, "cloud", detail: "连接状态、唤醒与音频缓冲")
                 link(.status, "waveform.path.ecg")
             }
         case .mode:
@@ -1408,6 +1409,18 @@ struct AirSIMSettingsView: View {
 
     private var relaySections: some View {
         Group {
+            PrivateRelaySettings(pureLocal: pureLocalEnabled, blocked: pureLocalEnabled || updateCallBusy || relaySaving,
+                                 signaling: cloudSignalingEnabled, enableSignaling: {
+                cloudSignalingEnabled = true
+                model.setCloudSignalingEnabled(true)
+            }, didChange: {
+                relayURL = VoIPPushController.shared.configuredRelayURL()
+                selfTestTask?.cancel(); selfTestReport = nil; selfTestPhase = .idle
+                diagnosticCloudOnline = nil
+                message = nil
+                Task { await model.refreshCloudStatusForDiagnostics() }
+            })
+            if !privateRelay.isSelected {
             Section {
                 LabeledContent("云端通话", value: pureLocalEnabled ? "纯本地已阻止" : runtimePolicy.startsCloud ? "当前模式启用" : "当前未使用")
                 TextField("https://relay.example.com", text: $relayURL)
@@ -1418,6 +1431,7 @@ struct AirSIMSettingsView: View {
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             } footer: {
                 Text(pureLocalEnabled ? "纯本地模式已阻止 Relay，请先关闭纯本地模式。" : "保存地址与设备注册是不同步骤。当前未使用云端通话，也可手动自检。")
+            }
             }
             cloudAudioBufferSection
             Section { link(.cloudCheck, "stethoscope") }
@@ -1496,13 +1510,24 @@ struct AirSIMSettingsView: View {
             return
         }
         relaySaving = true
-        VoIPPushController.shared.updateRelayURL(value)
-        relayURL = VoIPPushController.shared.configuredRelayURL()
-        selfTestTask?.cancel(); selfTestReport = nil; selfTestPhase = .idle
-        diagnosticCloudOnline = nil
-        message = "地址已保存；设备注册状态请运行自检确认。"
         Task { @MainActor in
             defer { relaySaving = false }
+            // Recognize a private server before the legacy path can send APNs
+            // tokens or invalidate the previous SMS keys.
+            if let origin = URLComponents(string: value), origin.scheme?.lowercased() == "https",
+               let host = origin.host?.lowercased() {
+                let base = "https://" + host + (origin.port.flatMap { $0 == 443 ? nil : ":\($0)" } ?? "")
+                if (try? await PrivateRelayClient().health(base)) != nil {
+                    message = "这台自建 Relay 需要一次性配置码，请在上方扫码或粘贴配置链接。"
+                    return
+                }
+            }
+            guard !pureLocalEnabled, !updateCallBusy, !privateRelay.isSelected else { return }
+            VoIPPushController.shared.updateRelayURL(value)
+            relayURL = VoIPPushController.shared.configuredRelayURL()
+            selfTestTask?.cancel(); selfTestReport = nil; selfTestPhase = .idle
+            diagnosticCloudOnline = nil
+            message = "地址已保存，设备注册状态请运行自检确认。"
             if let (api, _) = await model.readyVoWLANRoute() {
                 await VoIPPushController.shared.syncRegistration(with: api)
             }

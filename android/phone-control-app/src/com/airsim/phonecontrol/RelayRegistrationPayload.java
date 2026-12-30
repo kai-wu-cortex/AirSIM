@@ -22,7 +22,10 @@ final class RelayRegistrationPayload {
 
     static JSONObject forRelay(JSONObject stored) throws JSONException {
         JSONObject payload = new JSONObject();
+        boolean privateRelay = "private_v1".equals(stored.optString("relay_mode", ""));
+        if (privateRelay) payload.put("relay_mode", "private_v1");
         for (String field : FIELDS) {
+            if (privateRelay && (field.endsWith("_token") || "watch_bundle_id".equals(field))) continue;
             if (stored.has(field)) payload.put(field, stored.get(field));
         }
         return payload;

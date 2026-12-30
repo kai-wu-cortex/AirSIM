@@ -446,7 +446,9 @@ struct DeviceSMSKeyStatus: View {
         LabeledContent("云端短信加密", value: label)
             .task(id: agentID) {
                 let id = agentID
-                let result = await Task.detached { Self.status(agentID: id) }.value
+                let expected = PrivateRelayController.shared.active?.deviceID ??
+                    UserDefaults.standard.string(forKey: "airsim.push-device-id")
+                let result = await Task.detached { Self.status(agentID: id, expectedDeviceID: expected) }.value
                 if !Task.isCancelled { label = result }
             }
     }

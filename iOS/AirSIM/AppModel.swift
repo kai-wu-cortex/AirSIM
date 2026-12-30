@@ -1737,6 +1737,7 @@ final class AppModel: ObservableObject {
         }
         // Block before awaiting unpair, so delayed discovery/status callbacks cannot restore it.
         PairedAndroidDeviceStore.forget(agentID, defaults: pairedDeviceDefaults)
+        PrivateRelayController.shared.forget(agentID)
         SMSSIMPreference.forget(agentID: agentID)
         voWLANSIMTelemetry.removeValue(forKey: agentID)
         if CloudAgentTargetStore.last() == agentID {
@@ -1838,6 +1839,7 @@ final class AppModel: ObservableObject {
         }
         let credential = try VoWLANCredential(encodedSecret: encoded, clockOffset: clockOffset)
         let proven = registrationConfirmed || endpoint != nil
+        if proven { try PrivateRelayController.shared.notePairing(agentID, registration: registration) }
         let previous = VoWLANPairingRecordStore.records().first { $0.agentID == agentID }
         let recorded = PairedAndroidDeviceStore.records(defaults: self.pairedDeviceDefaults).first { $0.id == agentID }
         // Only an explicit pairing operation, never Bonjour, can undo "Forget".
@@ -2639,6 +2641,7 @@ final class AppModel: ObservableObject {
         guard !hasStarted else { return }
         hasStarted = true
         appIsActive = sceneIsActive
+        if sceneIsActive { PrivateRelayController.shared.foregroundChanged() }
         requestMicrophoneOnForegroundIfNeeded()
         startCloudStatusQueryIfNeeded()
         let storedValue = UserDefaults.standard.object(forKey: backgroundStandbyKey)
@@ -2662,6 +2665,8 @@ final class AppModel: ObservableObject {
     /// 每次从锁屏或后台回来都舍弃旧连接，避免休眠前的超时结果覆盖新状态。
     func didBecomeActive() {
         appIsActive = true
+        // The private inbox is independent of local discovery and its permissions.
+        PrivateRelayController.shared.foregroundChanged()
         vobleHub.setApplicationIsBackground(false)
         if voble.state == .ready {
             Task { await voble.refreshDeviceInformation(preserveCachedUntilResponse: true) }
@@ -2720,10 +2725,14 @@ final class AppModel: ObservableObject {
     }
 
     func willResignActive() {
+        // A short inactive interval (including a system prompt) need not reach
+        // .background. Retire the old poll before the next active notification.
+        PrivateRelayController.shared.stop()
         backgroundStandby.prepareForBackground()
     }
 
     func didEnterBackground() {
+        PrivateRelayController.shared.stop()
         appIsActive = false
         Task {
             await AgentVerboseTraceRecorder.shared.recordEvent(
@@ -2837,6 +2846,9 @@ final class AppModel: ObservableObject {
         }
         Task { [weak self] in
             guard let self, let (api, _) = await self.readyVoWLANRoute() else { return }
+            // Private activation is committed only by the authenticated, sealed
+            // configuration method. A bare mode switch could revive a previous server.
+            if enabled && PrivateRelayController.shared.isSelected { return }
             try? await api.setPushCloudEnabled(enabled)
         }
     }

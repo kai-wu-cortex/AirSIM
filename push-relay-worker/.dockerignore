@@ -1,0 +1,15 @@
+**
+!src/
+src/**
+!src/*.mjs
+!self-hosted/
+self-hosted/**
+!self-hosted/package.json
+!self-hosted/package-lock.json
+!self-hosted/configure.mjs
+!self-hosted/entry.mjs
+!self-hosted/kv.mjs
+!self-hosted/outbound.mjs
+!self-hosted/private-state.mjs
+!self-hosted/container.mjs
+!self-hosted/pair

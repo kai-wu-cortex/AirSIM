@@ -110,6 +110,17 @@ public final class VoWLANControlGateway implements Closeable {
                 finally { Arrays.fill(secret, (byte) 0); }
                 return;
             }
+            if ("/api/push/private".equals(request.path)) {
+                byte[] secret = matched.secretCopy();
+                try {
+                    var result = PrivateRelaySetup.handle(context, matched.id(), secret,
+                            new org.json.JSONObject(new String(request.body, StandardCharsets.UTF_8)));
+                    respond(peer, 200, result.toString());
+                } catch (Exception failure) {
+                    respond(peer, 409, "{\"error\":\"private_configuration_unavailable\"}");
+                } finally { Arrays.fill(secret, (byte) 0); }
+                return;
+            }
             if ("/api/local-mode".equals(request.path)) {
                 byte[] statusSecret = matched.secretCopy();
                 try {

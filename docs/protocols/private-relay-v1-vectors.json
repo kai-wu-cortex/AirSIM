@@ -1,0 +1,22 @@
+{
+  "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "device_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "device_secret": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "agent_id": "agent-fixture",
+  "request": {
+    "v": 1,
+    "box": "BwcHBwcHBwcHBwcHxRxukO77KqO/CVZVFMBCKSLvjWhI6ZixTWAc1aQVhfts5I+1rFeLCx1tKActIisXed2/3K75r56bp2U2p25rp8QvhcietCyFu5mc071i"
+  },
+  "reply": {
+    "v": 1,
+    "box": "BQUFBQUFBQUFBQUFwNS1PZHsqiTVmipq3EdyYFYQeO7/1qTmxSybmH02gSz/brfwyZrUx3QfVg44SXO25vKZ40Yuu+MCMpUNnrtwtpx7de1Gz1Fej8BjzTftbnHq1GAGRuvmYxr+gQiDbaGwdzfABpIimz7N"
+  },
+  "event": {
+    "v": 1,
+    "box": "BQUFBQUFBQUFBQUFC6Y43KBvSBUEn7kltAgrGJlQcTMwFLTMau_O4qEs07o28OASRMdeaLiWtuK9tsJLjcDEocssJ-gFrEZ5zNGYRjVI5vd9BnJLwuZHo56L7SEUSa7D3WnhuHAq9jRsedk",
+    "kind": "sms",
+    "id": "1111111111111111111111111111111111111111111111111111111111111111",
+    "exp": 1924992000000
+  }
+}

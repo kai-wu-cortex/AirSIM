@@ -13,9 +13,14 @@ import java.util.Locale;
 final class StandaloneAgentStore {
     private static final String FILE = "standalone_agent";
     private static final String REGISTRATION = "registration";
+    private static final String BEFORE_PRIVATE = "before_private_relay";
     private static final String LAST_ERROR = "last_error";
     private static final String LAST_HEARTBEAT = "last_heartbeat";
     private static final String LAST_SEEN = "last_seen";
+
+    // The service that posts heartbeats and the UI gateway use different
+    // store instances backed by the same registration preferences.
+    private static final Object CONNECTION_LOCK = new Object();
 
     private final Context context;
     private final SharedPreferences preferences;
@@ -25,18 +30,20 @@ final class StandaloneAgentStore {
         preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
-    synchronized JSONObject registration() {
-        String encoded = preferences.getString(REGISTRATION, "");
-        if (encoded == null || encoded.isBlank()) return null;
-        try {
-            JSONObject value = new JSONObject(encoded);
-            if (normalizeIdentity(value)) {
-                preferences.edit().putString(REGISTRATION, value.toString()).apply();
+    JSONObject registration() {
+        synchronized (CONNECTION_LOCK) {
+            String encoded = preferences.getString(REGISTRATION, "");
+            if (encoded == null || encoded.isBlank()) return null;
+            try {
+                JSONObject value = new JSONObject(encoded);
+                if (normalizeIdentity(value)) {
+                    preferences.edit().putString(REGISTRATION, value.toString()).apply();
+                }
+                return value;
+            } catch (Exception error) {
+                BridgeLog.error("standalone_registration_corrupt", error);
+                return null;
             }
-            return value;
-        } catch (Exception error) {
-            BridgeLog.error("standalone_registration_corrupt", error);
-            return null;
         }
     }
 
@@ -60,35 +67,71 @@ final class StandaloneAgentStore {
         return changed;
     }
 
-    synchronized JSONObject saveRegistration(String encoded) throws Exception {
-        JSONObject value = new JSONObject(encoded);
-        validateRegistration(value);
-        normalizeIdentity(value);
-        boolean localMode = value.optBoolean("local_mode", false);
-        if (localMode) value.put("cloud_enabled", false);
-        if (value.has("device_id")) value.put("device_id", value.optString("device_id", "").trim());
-        value.put("relay_url", trimTrailingSlash(value.optString("relay_url", "").trim()));
-        for (String key : new String[]{"voip_token", "alert_token", "watch_voip_token",
-                "live_activity_push_to_start_token"}) {
-            if (value.has(key)) value.put(key, value.optString(key, "").toLowerCase(Locale.ROOT));
+    JSONObject saveRegistration(String encoded) throws Exception {
+        synchronized (CONNECTION_LOCK) {
+            JSONObject value = new JSONObject(encoded);
+            validateRegistration(value);
+            normalizeIdentity(value);
+            boolean localMode = value.optBoolean("local_mode", false);
+            if (localMode) value.put("cloud_enabled", false);
+            if (value.has("device_id")) value.put("device_id", value.optString("device_id", "").trim());
+            value.put("relay_url", trimTrailingSlash(value.optString("relay_url", "").trim()));
+            for (String key : new String[]{"voip_token", "alert_token", "watch_voip_token",
+                    "live_activity_push_to_start_token"}) {
+                if (value.has(key)) value.put(key, value.optString(key, "").toLowerCase(Locale.ROOT));
+            }
+            var editor = preferences.edit().putString(REGISTRATION, value.toString()).remove(LAST_ERROR);
+            JSONObject previous = registration();
+            if (!sameConnection(previous, value)) editor.remove(LAST_HEARTBEAT).remove(LAST_SEEN);
+            if (isPrivate(value)) {
+                if (!isPrivate(previous)) editor.putString(BEFORE_PRIVATE, previous == null ? "" : previous.toString());
+                if (!editor.commit()) throw new IllegalStateException("private_registration_save_failed");
+            } else {
+                editor.remove(BEFORE_PRIVATE).apply();
+            }
+            return value;
         }
-        preferences.edit().putString(REGISTRATION, value.toString()).remove(LAST_ERROR).apply();
-        return value;
+    }
+
+    // A SIM, display name or push-token update is not a new connection.
+    private static boolean sameConnection(JSONObject old, JSONObject next) {
+        return old != null && next != null && isPrivate(old) == isPrivate(next)
+                && old.optBoolean("cloud_enabled", true) == next.optBoolean("cloud_enabled", true)
+                && old.optBoolean("local_mode") == next.optBoolean("local_mode")
+                && old.optString("device_id").equals(next.optString("device_id"))
+                && old.optString("android_agent_id").equals(next.optString("android_agent_id"))
+                && old.optString("relay_url").equals(next.optString("relay_url"))
+                && old.optString("device_secret").equals(next.optString("device_secret"));
     }
 
     static boolean isPrivate(JSONObject value) {
         return value != null && "private_v1".equals(value.optString("relay_mode", ""));
     }
 
-    synchronized void restoreSnapshot(String encoded) throws Exception {
-        if (encoded == null || encoded.isBlank()) {
-            if (!preferences.edit().remove(REGISTRATION).commit()) throw new IllegalStateException("registration_restore_failed");
-            return;
+    void restoreBeforePrivate(String deviceID) throws Exception {
+        synchronized (CONNECTION_LOCK) {
+            JSONObject current = registration();
+            if (!isPrivate(current)) return; // Retry a lost acknowledgement.
+            if (!deviceID.equals(current.getString("device_id"))) throw new IllegalStateException("profile_changed");
+            String previous = preferences.getString(BEFORE_PRIVATE, "");
+            restoreSnapshot(previous);
+            preferences.edit().remove(BEFORE_PRIVATE).remove(LAST_HEARTBEAT).remove(LAST_SEEN).remove(LAST_ERROR).apply();
         }
-        JSONObject value = new JSONObject(encoded);
-        validateRegistration(value);
-        if (!preferences.edit().putString(REGISTRATION, value.toString()).commit()) {
-            throw new IllegalStateException("registration_restore_failed");
+    }
+
+    void restoreSnapshot(String encoded) throws Exception {
+        synchronized (CONNECTION_LOCK) {
+            var editor = preferences.edit();
+            JSONObject value = null;
+            if (encoded == null || encoded.isBlank()) {
+                editor.remove(REGISTRATION);
+            } else {
+                value = new JSONObject(encoded);
+                validateRegistration(value);
+                editor.putString(REGISTRATION, value.toString());
+            }
+            if (!sameConnection(registration(), value)) editor.remove(LAST_HEARTBEAT).remove(LAST_SEEN).remove(LAST_ERROR);
+            if (!editor.commit()) throw new IllegalStateException("registration_restore_failed");
         }
     }
 
@@ -114,24 +157,30 @@ final class StandaloneAgentStore {
                 && value.optBoolean("cloud_enabled", true);
     }
 
-    synchronized JSONObject setCloudEnabled(boolean enabled) throws Exception {
-        if (enabled && RelayEgressGate.shared.isBlocked()) throw new IllegalStateException("纯本地模式禁止云端连接");
-        JSONObject value = registration();
-        if (value == null) throw new IllegalStateException("尚未完成配对");
-        if (enabled && value.optBoolean("local_mode", false)) {
-            throw new IllegalArgumentException("本地模式不能启用云端模式");
+    JSONObject setCloudEnabled(boolean enabled) throws Exception {
+        synchronized (CONNECTION_LOCK) {
+            if (enabled && RelayEgressGate.shared.isBlocked()) throw new IllegalStateException("纯本地模式禁止云端连接");
+            JSONObject value = registration();
+            if (value == null) throw new IllegalStateException("尚未完成配对");
+            if (enabled && value.optBoolean("local_mode", false)) {
+                throw new IllegalArgumentException("本地模式不能启用云端模式");
+            }
+            value.put("cloud_enabled", enabled);
+            return saveRegistration(value.toString());
         }
-        value.put("cloud_enabled", enabled);
-        return saveRegistration(value.toString());
     }
 
     void recordSuccess() {
         preferences.edit().putLong(LAST_SEEN, System.currentTimeMillis()).remove(LAST_ERROR).apply();
     }
 
-    void recordHeartbeat() {
-        preferences.edit().putLong(LAST_HEARTBEAT, System.currentTimeMillis())
-                .putLong(LAST_SEEN, System.currentTimeMillis()).remove(LAST_ERROR).apply();
+    void recordHeartbeat(JSONObject sent) {
+        synchronized (CONNECTION_LOCK) {
+            JSONObject current = registration();
+            if (!cloudEnabled(current) || !sameConnection(current, sent)) return;
+            long now = System.currentTimeMillis();
+            preferences.edit().putLong(LAST_HEARTBEAT, now).putLong(LAST_SEEN, now).remove(LAST_ERROR).apply();
+        }
     }
 
     void recordError(String error) {
@@ -143,25 +192,29 @@ final class StandaloneAgentStore {
     long lastHeartbeat() { return preferences.getLong(LAST_HEARTBEAT, 0L); }
 
     JSONObject pushStatus() throws Exception {
-        JSONObject registration = registration();
-        boolean configured = registration != null;
-        boolean localMode = configured && registration.optBoolean("local_mode", false);
-        JSONObject result = new JSONObject()
-                .put("local_mode", localMode)
-                .put("cloud_enabled", !RelayEgressGate.shared.isBlocked() && configured && !localMode
-                        && registration.optBoolean("cloud_enabled", true))
-                .put("configured", configured)
-                .put("call_push_ready", configured && (!registration.optString("voip_token", "").isEmpty()
-                        || !registration.optString("watch_voip_token", "").isEmpty()))
-                .put("message_push_ready", configured && !registration.optString("alert_token", "").isEmpty())
-                .put("last_error", lastError())
-                .put("wan_interface", "android-default");
-        if (configured) {
-            result.put("device_id", registration.optString("device_id", ""));
-            result.put("environment", registration.optString("environment", ""));
-            result.put("relay_url", registration.optString("relay_url", ""));
+        synchronized (CONNECTION_LOCK) {
+            JSONObject registration = registration();
+            boolean configured = registration != null;
+            boolean localMode = configured && registration.optBoolean("local_mode", false);
+            JSONObject result = new JSONObject()
+                    .put("local_mode", localMode)
+                    .put("cloud_enabled", !RelayEgressGate.shared.isBlocked() && configured && !localMode
+                            && registration.optBoolean("cloud_enabled", true))
+                    .put("configured", configured)
+                    .put("call_push_ready", configured && (!registration.optString("voip_token", "").isEmpty()
+                            || !registration.optString("watch_voip_token", "").isEmpty()))
+                    .put("message_push_ready", configured && !registration.optString("alert_token", "").isEmpty())
+                    .put("last_heartbeat_ms", cloudEnabled(registration) ? lastHeartbeat() : 0L)
+                    .put("last_error", lastError())
+                    .put("wan_interface", "android-default");
+            if (configured) {
+                if (isPrivate(registration)) result.put("relay_mode", "private_v1");
+                result.put("device_id", registration.optString("device_id", ""));
+                result.put("environment", registration.optString("environment", ""));
+                result.put("relay_url", registration.optString("relay_url", ""));
+            }
+            return result;
         }
-        return result;
     }
 
     /** The current cloud registration's E2E SMS key, or null (AVF, local mode, or no key yet). */
@@ -177,6 +230,8 @@ final class StandaloneAgentStore {
         // Local claim metadata never belongs in the stored or relayed registration.
         value.remove("e2e_key");
         value.remove("pairing_client_id");
+        if (value.has("relay_mode") && (!isPrivate(value) || value.optBoolean("local_mode", false)))
+            throw new IllegalArgumentException("不支持的中继模式");
         if (value.optBoolean("local_mode", false)) {
             if (value.optBoolean("cloud_enabled", false)) {
                 throw new IllegalArgumentException("本地模式不能启用云端模式");
@@ -210,7 +265,16 @@ final class StandaloneAgentStore {
                 }
             }
         }
-        if (!hasToken) throw new IllegalArgumentException("至少需要一个 APNs token");
+        if (isPrivate(value)) {
+            if (!value.getString("device_id").matches("[0-9a-f]{32}") || !secret.matches("[0-9a-f]{64}") ||
+                    !relayURL.matches("https://[a-z0-9.-]+(:[0-9]{1,5})?") ||
+                    relay.getPort() == 0 || relay.getPort() > 65535 || relay.getHost().endsWith(".") ||
+                    !relayURL.equals(value.getString("relay_url"))) throw new IllegalArgumentException("自建中继配置无效");
+            for (String field : new String[]{"voip_token", "alert_token", "watch_voip_token", "watch_bundle_id",
+                    "live_activity_push_to_start_token", "invite", "ticket", "vowlan_secret", "wake_gateway"}) {
+                if (value.has(field)) throw new IllegalArgumentException("自建中继不能接收推送凭据");
+            }
+        } else if (!hasToken) throw new IllegalArgumentException("至少需要一个 APNs token");
         String watchToken = value.optString("watch_voip_token", "");
         if (!watchToken.isEmpty() && !(bundleID + ".watchkitapp").equals(value.optString("watch_bundle_id", ""))) {
             throw new IllegalArgumentException("watch_bundle_id 与主应用不匹配");

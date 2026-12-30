@@ -2,6 +2,8 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, realpathSync } fro
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { privateOrigin } from '../src/private-relay.mjs';
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const q = JSON.stringify;
 export function generateConfig({ config, dataDir, httpPort = 8787, maintenancePort = 8789, apnsPort = 8790 }) {
@@ -13,9 +15,21 @@ export function generateConfig({ config, dataDir, httpPort = 8787, maintenancePo
   if (!config.DASHBOARD_TOKEN || config.DASHBOARD_TOKEN.length < 32) throw new Error('DASHBOARD_TOKEN must contain at least 32 characters');
   if (!config.ALLOWED_BUNDLE_ID) throw new Error('ALLOWED_BUNDLE_ID is required');
   if (config.WEBRTC_TRANSPORT_READY === 'true') throw new Error('This deployment only implements legacy_pcm');
-  const modules = ['self-hosted/entry.mjs', 'self-hosted/kv.mjs',
+  const privateMode = config.PRIVATE_ORIGIN !== undefined;
+  if (privateMode) {
+    const origin = privateOrigin(config.PRIVATE_ORIGIN);
+    const gateway = config.WAKE_GATEWAY_URL ? privateOrigin(config.WAKE_GATEWAY_URL) : "";
+    if (!origin || gateway === null || gateway === origin) throw new Error('invalid private origin or wake gateway');
+    if (Object.keys(config).some(k => /^(APNS_|NOTION_)/.test(k) && config[k])) {
+      throw new Error("Private Relay does not accept APNs or Notion credentials");
+    }
+    config = {...config, PRIVATE_ORIGIN: origin, WAKE_GATEWAY_URL: gateway};
+    names.push('PRIVATE_ORIGIN', 'WAKE_GATEWAY_URL');
+  } else if (config.WAKE_GATEWAY_URL) throw new Error("Wake requires private mode");
+  const modules = ['self-hosted/entry.mjs', 'self-hosted/kv.mjs', 'self-hosted/private-state.mjs',
     ...readdirSync(join(root, 'src')).filter(f => f.endsWith('.mjs')).map(f => 'src/' + f)];
   const classes = ['CallMediaSession', 'AgentStatusRegistry', 'DeviceCommandSession', 'LocalKV'];
+  if (privateMode) classes.push("PrivateRelayState");
   return `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [
@@ -27,6 +41,7 @@ const config :Workerd.Config = (
     (name = "MEDIA", durableObjectNamespace = "CallMediaSession"),
     (name = "STATUS", durableObjectNamespace = "AgentStatusRegistry"),
     (name = "COMMANDS", durableObjectNamespace = "DeviceCommandSession"),
+    ${privateMode ? '(name = "PRIVATE", durableObjectNamespace = "PrivateRelayState"),' : ''}
     (name = "KV_STORE", durableObjectNamespace = "LocalKV")
    ],
    durableObjectNamespaces = [${classes.map(c => `(className = ${q(c)}, uniqueKey = ${q('airsim-ecs-v1-' + c)}, enableSql = true)`).join(',\n')}],

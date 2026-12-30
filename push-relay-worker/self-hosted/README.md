@@ -1,5 +1,7 @@
 # AirSIM ECS 独立 Relay
 
+**想要 Docker 一键启动并用 iPhone 扫码，请看 [自建 Relay 快速开始](PRIVATE-RELAY.md)。** 本页介绍需要自行配置 Apple 服务端凭据的完整部署。两种模式使用不同的注册方式和数据目录。
+
 这是现有 Cloudflare Relay 的第二种部署方式。`../src/` 原有业务代码保持不变；独立入口提供 Workers KV 所需接口、磁盘持久化、APNs HTTP/2 出口和每日清理。它不会把 API 或音频转发回 Cloudflare。
 
 ## 能力与边界

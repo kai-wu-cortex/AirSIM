@@ -34,6 +34,7 @@ https://t.me/+TRDazm-qnXlhNGRl
 
 | 想做什么 | 操作方法 |
 | --- | --- |
+| 自建 Relay 并扫码配置 | 在服务器的仓库根目录执行 `./push-relay-worker/self-hosted/start.sh relay.example.com`，将示例域名换成自己的域名。新版 iPhone 和 Android Standalone 可在没有 Apple 服务端密钥的情况下使用前台收取。官方唤醒需另行启用。[Docker 部署及扫码说明](push-relay-worker/self-hosted/PRIVATE-RELAY.md) |
 | 快速配对 | 两端使用更新后的源码构建，连接同一 Wi-Fi 或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。选择相同的临时编号，核对两端的六位数字后分别确认。[靠近配对步骤](docs/nearby-pairing.md) |
 | 排查发现失败 | 允许 iPhone 访问本地网络，检查热点或路由器是否开启客户端隔离。蓝牙只辅助发现，VoWLAN 仍需要可达的局域网。也可使用[手动地址配对](docs/manual-ip-pairing.md)。 |
 | 分清哪台手机、哪张卡收到短信 | 同一发件人的短信按设备和线路区分。优先匹配本机号码，缺失时再使用订阅标识或卡槽。回复时无法唯一确认原卡，可点「选择回复线路」手动指定。[iPhone 操作说明](iOS/README.md#当前源码中的-iphone-功能) |

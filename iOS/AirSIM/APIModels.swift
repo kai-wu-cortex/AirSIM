@@ -149,6 +149,8 @@ struct AgentHealth: Codable, Sendable {
 
 /// Relay 最近一次收到的 Agent 心跳。该对象只包含可展示状态，不包含设备密钥。
 struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
+    var heartbeatAgeMS: Int? = nil
+    var commandConnected: Bool? = nil
     var signalDBM: Int? = nil
     var signalObservedAtMS: Double? = nil
     var simSlots: [AndroidSIMSlot]? = nil
@@ -166,6 +168,8 @@ struct CloudAndroidAgent: Codable, Equatable, Sendable, Identifiable {
     var id: String { agentID }
 
     enum CodingKeys: String, CodingKey {
+        case heartbeatAgeMS = "heartbeat_age_ms"
+        case commandConnected = "command_connected"
         case signalDBM = "signal_dbm"
         case signalObservedAtMS = "signal_observed_at_ms"
         case battery

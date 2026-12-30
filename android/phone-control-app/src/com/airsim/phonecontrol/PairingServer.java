@@ -247,6 +247,11 @@ public final class PairingServer implements Closeable {
             if (vowlanSecret.isEmpty()) throw new GeneralSecurityException("VoWLAN secret missing");
             // Removed in every mode before registerPairing: neither store nor the Relay may see it.
             byte[] e2eKey = E2EPairingKey.take(registration, RuntimeMode.isStandalone(context));
+            if (StandaloneAgentStore.isPrivate(registration)) {
+                if (e2eKey == null || RelayEgressGate.shared.isBlocked())
+                    throw new GeneralSecurityException("private SMS key and cloud permission required");
+                registration.put("private_pairing", VoWLANPairingStore.pairingID(vowlanSecret));
+            }
             String clientHash = VoWLANPairingStore.takeClientHash(registration);
             registration.put("android_agent_id", AndroidAgentIdentity.agentID(context));
             registration.put("android_device_name", AndroidAgentIdentity.deviceName());

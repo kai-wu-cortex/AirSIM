@@ -16,6 +16,9 @@ import javax.crypto.spec.SecretKeySpec;
 final class E2ESMSCrypto {
     /** Plaintext cap that keeps the base64url envelope inside a 4096-byte APNs payload. */
     static final int PLAINTEXT_LIMIT = 2400;
+    // Private inbox ciphertext can use the full 8192 base64url characters.
+    // Reserve the 16-byte GCM tag. The wake alert omits a box that cannot fit.
+    static final int PRIVATE_PLAINTEXT_LIMIT = 8192 * 3 / 4 - 16;
     private static final String INFO_PREFIX = "AirSIM-E2E/v1/";
     private static final String AAD_PREFIX = "AirSIM-E2E/v1|incoming_sms|";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -53,6 +56,12 @@ final class E2ESMSCrypto {
 
     static String plaintext(String sender, String content, String timestamp, String simSlot,
                             int subID, String number, String carrier) {
+        return plaintext(sender, content, timestamp, simSlot, subID, number, carrier, false);
+    }
+
+    static String plaintext(String sender, String content, String timestamp, String simSlot,
+                            int subID, String number, String carrier, boolean privateInbox) {
+        int limit = privateInbox ? PRIVATE_PLAINTEXT_LIMIT : PLAINTEXT_LIMIT;
         StringBuilder fields = new StringBuilder();
         if (simSlot != null && !simSlot.isEmpty()) {
             fields.append(",\"sim_slot\":");
@@ -71,7 +80,7 @@ final class E2ESMSCrypto {
         String line = fields.toString();
         String body = content == null ? "" : content;
         String whole = json(sender, body, timestamp, false, line);
-        if (utf8Length(whole) <= PLAINTEXT_LIMIT) return whole;
+        if (utf8Length(whole) <= limit) return whole;
         int[] points = body.codePoints().toArray();
         String fitted = json(sender, "…", timestamp, true, line);
         int low = 0;
@@ -79,7 +88,7 @@ final class E2ESMSCrypto {
         while (low < high) {
             int middle = (low + high + 1) >>> 1;
             String candidate = json(sender, new String(points, 0, middle) + "…", timestamp, true, line);
-            if (utf8Length(candidate) <= PLAINTEXT_LIMIT) {
+            if (utf8Length(candidate) <= limit) {
                 fitted = candidate;
                 low = middle;
             } else {

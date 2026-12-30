@@ -11,6 +11,20 @@ public final class StandaloneCommandLifecycleTests {
     static void check(boolean value,String reason) { if (!value) throw new AssertionError(reason); }
     static void await(CountDownLatch latch) throws Exception { check(latch.await(2,TimeUnit.SECONDS),"latch timeout"); }
     public static void main(String[] args) throws Exception {
+        var heartbeat = new RelayHeartbeatSchedule();
+        check(heartbeat.due(1, 100), "first heartbeat");
+        heartbeat.succeeded(1, 150);
+        check(!heartbeat.due(1, 120149) && heartbeat.due(1, 120150), "retain normal two-minute interval");
+        heartbeat.failed(1, 120151, 3_600_000);
+        check(!heartbeat.due(1, 120200), "honor retry on current relay");
+        check(heartbeat.due(2, 120200), "do not inherit previous relay retry after QR switch");
+        heartbeat.succeeded(1, 120201);
+        check(heartbeat.due(2, 120202), "late old success cannot postpone new heartbeat");
+        heartbeat.succeeded(2, 120203);
+        heartbeat.failed(1, 120204, 3_600_000);
+        check(!heartbeat.due(2, 120205) && heartbeat.due(2, 240203), "ignore stale failure");
+        heartbeat.succeeded(2, 240204);
+        check(heartbeat.due(3, 240205) && !heartbeat.due(2, 500000), "restore registers immediately, old epoch stays inactive");
         var deniedSocket = new BlockingSocket("none");
         try {
             StandaloneWebSocket.connect(URI.create("wss://127.0.0.1/connect"), "test-only",

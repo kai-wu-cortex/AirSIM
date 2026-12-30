@@ -39,11 +39,17 @@ final class RelayEgressGate: @unchecked Sendable {
         try await send(request, transport: transport)
     }
 
+    func poll(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        try await send(request, transport: transport, cancelWithCaller: true)
+    }
+
     func send(_ request: URLRequest, using session: URLSession) async throws -> (Data, URLResponse) {
         try await send(request, transport: { try await session.data(for: $0) })
     }
 
-    private func send(_ request: URLRequest, transport: @escaping Transport) async throws -> (Data, URLResponse) {
+    private func send(_ request: URLRequest, transport: @escaping Transport,
+                      cancelWithCaller: Bool = false) async throws -> (Data, URLResponse) {
+        if cancelWithCaller { try Task.checkCancellation() }
         let id = UUID()
         lock.lock()
         guard !blocked else { lock.unlock(); throw RelayEgressError.disabled }
@@ -55,7 +61,14 @@ final class RelayEgressGate: @unchecked Sendable {
         operations[id] = { operation.cancel() }
         lock.unlock()
         defer { finish(id) }
-        let result = try await operation.value
+        // A foreground long poll must release its connection when the scene
+        // resigns active. The inner task is also independently drained by pure-local mode.
+        let result = try await withTaskCancellationHandler {
+            try await operation.value
+        } onCancel: {
+            if cancelWithCaller { operation.cancel() }
+        }
+        if cancelWithCaller { try Task.checkCancellation() }
         guard isCurrent(admittedEpoch) else { throw RelayEgressError.stale }
         return result
     }

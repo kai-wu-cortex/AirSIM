@@ -126,6 +126,10 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/src/com/airsim/phonecontrol/CloudCallTarget.java \
   "$ROOT"/src/com/airsim/phonecontrol/RelayCommandRetryState.java \
   "$ROOT"/src/com/airsim/phonecontrol/RelayCommandConfiguration.java \
+  "$ROOT"/src/com/airsim/phonecontrol/RelayHeartbeatSchedule.java \
+  "$ROOT"/src/com/airsim/phonecontrol/RelayNetworkState.java \
+  "$ROOT"/src/com/airsim/phonecontrol/RelayPowerLease.java \
+  "$ROOT"/test/com/airsim/phonecontrol/RelayStandbyTests.java \
   "$ROOT"/src/com/airsim/phonecontrol/StandaloneWebSocket.java \
   "$ROOT"/src/com/airsim/phonecontrol/RelayEgressGate.java \
   "$ROOT"/test/android/util/Base64.java \
@@ -137,6 +141,7 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.RelayCommandRetryTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.WebSocketPeerCloseTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.StandaloneCommandLifecycleTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.RelayStandbyTests
 "$JAVAC" --release 17 -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/RelayHTTPException.java \
   "$ROOT"/src/com/airsim/phonecontrol/RelayRegistrationRecovery.java \

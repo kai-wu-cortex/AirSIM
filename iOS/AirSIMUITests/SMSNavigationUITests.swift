@@ -33,6 +33,95 @@ final class SMSNavigationUITests: XCTestCase {
         }
     }
 
+    /// Opt-in on the test phone. No fixture data and no writes to the live wake switch.
+    @MainActor func testLiveRelayStatusPreviewOnPhone() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AIRSIM_LIVE_RELAY_PREVIEW"] == "1")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.activate()
+        func control(_ id: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: id).firstMatch
+        }
+        let menu = control("relay.path.scenario")
+        if !menu.exists {
+            let settings = app.buttons["设置"].firstMatch
+            if settings.waitForExistence(timeout: 2), settings.isHittable { settings.tap() }
+            let link = app.buttons["settings.link.relay"].firstMatch
+            if !link.waitForExistence(timeout: 2) {
+                let devices = app.buttons["设备"].firstMatch
+                try XCTSkipUnless(devices.exists && devices.isHittable)
+                devices.tap()
+            }
+            try XCTSkipUnless(link.waitForExistence(timeout: 4) && link.isHittable)
+            link.tap()
+        }
+        XCTAssertTrue(menu.waitForExistence(timeout: 6))
+        try XCTSkipUnless(menu.label.contains("实时状态"))
+        let real = app.switches["relay.private.wake"].firstMatch
+        try XCTSkipUnless(real.waitForExistence(timeout: 3))
+        let before = try XCTUnwrap(real.value as? String)
+        let relay = control("relay.path.relay")
+        let agent = control("relay.path.agent")
+        let phone = control("relay.path.phone")
+        let wake = control("relay.path.wake")
+        for node in [relay, agent, phone, wake] {
+            XCTAssertTrue(node.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(node.frame.height, 44)
+        }
+        let probeDone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "NOT label CONTAINS %@ AND NOT label CONTAINS %@", "检查中", "待检查"),
+            object: relay)
+        XCTAssertEqual(XCTWaiter.wait(for: [probeDone], timeout: 9), .completed)
+        // The interactive poll, device query and APNs grant are independent.
+        // Resuming from the runner may still be connecting when the query returns.
+        func recordPath(_ stage: String) {
+            let phoneState = ["前台在线", "连接中", "重连中", "待补收", "等待连接", "已暂停"]
+                .first { phone.label.contains($0) } ?? "未确认"
+            let wakeState = ["已授权", "待确认", "不可用", "已关闭", "待续期", "待撤销", "已暂停", "未配置"]
+                .first { wake.label.contains($0) } ?? "未确认"
+            let agentState = ["心跳正常", "心跳超时", "待配对", "检查中", "未检查", "待同步"]
+                .first { agent.label.contains($0) } ?? "未确认"
+            print("relay_status \(stage) heartbeat=\(agentState) reachable=\(relay.label.contains("可达")) foreground=\(phoneState) wake=\(wakeState)")
+        }
+        recordPath("initial")
+        let requireConnection = ProcessInfo.processInfo.environment["AIRSIM_RELAY_REQUIRE_ONLINE"] == "1"
+        let requireHeartbeat = ProcessInfo.processInfo.environment["AIRSIM_RELAY_REQUIRE_HEARTBEAT"] == "1"
+        if requireConnection || requireHeartbeat {
+            let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                relay.label.contains("可达") && phone.label.contains("前台在线")
+                    && (before != "1" || wake.label.contains("已授权"))
+                    && (!requireHeartbeat || agent.label.contains("心跳正常"))
+            }, object: nil)
+            // A new Agent receipt can land during the monitor's 30 s refresh interval.
+            let outcome = XCTWaiter.wait(for: [settled], timeout: requireHeartbeat ? 43 : 26)
+            recordPath("settled")
+            XCTAssertEqual(outcome, .completed)
+        }
+        menu.tap()
+        let idle = app.buttons["安卓无心跳"].firstMatch
+        XCTAssertTrue(idle.waitForExistence(timeout: 4))
+        idle.tap()
+        XCTAssertTrue(agent.label.contains("心跳超时"))
+        XCTAssertTrue(relay.label.contains("可达") && phone.label.contains("前台在线"))
+        XCTAssertFalse(real.exists)
+        menu.tap()
+        let option = app.buttons["唤醒不可用"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 4))
+        option.tap()
+        let demo = app.switches["relay.path.exampleWake"].firstMatch
+        XCTAssertTrue(demo.waitForExistence(timeout: 4))
+        XCTAssertFalse(real.exists)
+        XCTAssertTrue(phone.label.contains("前台在线"))
+        XCTAssertTrue(wake.label.contains("不可用"))
+        demo.tap()
+        XCTAssertTrue(wake.label.contains("已关闭"))
+        control("relay.path.refresh").tap()
+        XCTAssertTrue(real.waitForExistence(timeout: 4))
+        XCTAssertFalse(demo.exists)
+        XCTAssertEqual(real.value as? String, before)
+        XCTAssertTrue(menu.label.contains("实时状态"))
+    }
+
     /// Inspect the current device without switching phones or capturing numbers.
     @MainActor func testLiveDeviceBrandOnPhone() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["AIRSIM_LIVE_BRAND"] == "1")
@@ -1055,6 +1144,42 @@ final class SMSNavigationUITests: XCTestCase {
 }
 
 final class SettingsJourneyUITests: XCTestCase {
+    #if targetEnvironment(simulator)
+    // A clipboard-writing test must never replace a tester's clipboard on a live phone.
+    @MainActor func testRelayPromptCopiesFromPreviewAndExpandsWithoutStartingSetup() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        open("relay", in: app)
+        let copy = app.buttons["relay.private.prompt.copy"]
+        let expand = app.buttons["relay.private.prompt.expand"]
+        let text = app.descendants(matching: .any).matching(identifier: "relay.private.prompt.text").firstMatch
+        for _ in 0..<6 where !copy.isHittable { app.swipeUp() }
+        XCTAssertTrue(copy.isHittable && expand.isHittable)
+        XCTAssertTrue(text.exists)
+        let height = text.frame.height
+        XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(expand.frame.height, 44)
+        XCTAssertFalse(copy.frame.intersects(expand.frame))
+        copy.tap()
+        let feedback = NSPredicate(format: "label CONTAINS %@", "已复制全文")
+        XCTAssertTrue(app.buttons.matching(feedback).firstMatch.waitForExistence(timeout: 2))
+        XCTAssertEqual(text.frame.height, height, accuracy: 1)
+        expand.tap()
+        let grown = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            text.frame.height > height + 60
+        }, object: text)
+        XCTAssertEqual(XCTWaiter.wait(for: [grown], timeout: 10), .completed)
+        XCTAssertTrue(copy.isHittable && expand.isHittable)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertFalse(app.buttons["relay.private.apply"].exists)
+        expand.tap()
+        let collapsed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            abs(text.frame.height - height) <= 1
+        }, object: text)
+        XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 10), .completed)
+    }
+    #endif
+
     @MainActor func testSettingsIconRowsKeepAlignedTapTargets() {
         let app = launchSettings()
         defer { app.terminate() }

@@ -2,3 +2,5 @@ node_modules/
 *.capnp
 config.json
 data/
+
+.private-relay.env*

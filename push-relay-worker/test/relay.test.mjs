@@ -136,6 +136,107 @@ class MemoryCommandState extends MemoryMediaState {
   }
 }
 
+test("self-hosted standby probes require an identified, opted-in socket and preserve command alarms", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "a";
+  const other = new MemoryMediaSocket("agent");
+  other.attachment.agent_id = "b";
+  const legacy = new MemoryMediaSocket("agent");
+  const state = new MemoryCommandState([agent, other, legacy]);
+  const subscribe = JSON.stringify({event:"standby_v1",enabled:true});
+  const classic = new DeviceCommandSession(state, {});
+  await classic.webSocketMessage(agent, subscribe);
+  assert.equal(state.storage.alarmAt, null);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(legacy, subscribe);
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:"true"}));
+  assert.equal(state.storage.alarmAt, null);
+  const t = Date.now();
+  await session.webSocketMessage(agent, subscribe);
+  assert.ok(state.storage.alarmAt >= t + 60000 && state.storage.alarmAt <= Date.now() + 60000);
+  const first = state.storage.alarmAt;
+  await session.webSocketMessage(agent, subscribe);
+  assert.equal(state.storage.alarmAt, first);
+  await session.scheduleAlarm({status:"pending",expires_at_ms:t+20000});
+  assert.ok(state.storage.alarmAt < first, "standby must not delay a command");
+  await session.webSocketMessage(other, subscribe);
+  assert.ok(state.storage.alarmAt < first);
+  await session.alarm();
+  assert.equal(agent.sent.length, 0);
+  agent.attachment.probe_at_ms = t-1;
+  await session.alarm();
+  assert.deepEqual(agent.sent.map(JSON.parse), [{event:"heartbeat_probe_v1"}]);
+  assert.equal(other.sent.length + legacy.sent.length, 0);
+  assert.equal(state.storage.values.size, 0, "probe cannot fabricate a heartbeat or persist a command");
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:false}));
+  other.close();
+  await session.alarm();
+  assert.equal(state.storage.alarmAt, null, "no recurring probes after resume/disconnect");
+  assert.equal(agent.sent.length, 1);
+});
+
+test("a failed standby probe releases only the broken lease and never spins the alarm", async () => {
+  const failed = new MemoryMediaSocket("agent");
+  const healthy = new MemoryMediaSocket("agent");
+  const now = Date.now();
+  for (const [socket, id] of [[failed, "a"], [healthy, "b"]]) {
+    Object.assign(socket.attachment, {agent_id: id, probe_at_ms: now - 1, probe_until_ms: now + 100_000});
+  }
+  failed.send = () => { throw new Error("socket closed during send"); };
+  const state = new MemoryCommandState([failed, healthy]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.alarm();
+  assert.equal(failed.attachment.probe_at_ms, undefined);
+  assert.equal(failed.attachment.probe_until_ms, undefined);
+  assert.equal(healthy.sent.length, 1);
+  assert.ok(state.storage.alarmAt >= now + 60_000);
+  healthy.attachment.probe_at_ms = now - 1;
+  healthy.attachment.probe_until_ms = now - 1;
+  await session.alarm();
+  assert.equal(state.storage.alarmAt, null);
+  assert.equal(healthy.sent.length, 1, "expired subscriptions cannot be replayed");
+});
+
+test("ending a standby lease cannot postpone an imminent command retry", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "a";
+  const state = new MemoryCommandState([agent]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:true}));
+  const due = Date.now() + 100;
+  await state.storage.put("command:queued", {status:"pending",expires_at_ms:due+25_000});
+  await state.storage.setAlarm(due);
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:false}));
+  assert.equal(state.storage.alarmAt, due);
+});
+
+test("an earlier standby probe does not redeliver a fresh answer command", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "android-test";
+  const state = new MemoryCommandState([agent]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:true}));
+  const command = {
+    command_id: "ffe5411d-6253-4d0b-aeb8-32f008046d65",
+    type: "call_control", action: "answer", target_agent_id: agent.attachment.agent_id,
+    expires_at: new Date(Date.now() + 30_000).toISOString(),
+    call: { call_uuid: "d9b59660-05bb-4ea8-9aeb-4505b35c93f9" },
+  };
+  assert.equal((await session.fetch(post("/enqueue", command))).status, 202);
+  const due = state.storage.alarmAt;
+  agent.attachment.probe_at_ms = Date.now() - 1;
+  await session.alarm();
+  assert.deepEqual(agent.sent.map(x => JSON.parse(x).action || JSON.parse(x).event),
+    ["answer", "heartbeat_probe_v1"]);
+  assert.equal(state.storage.alarmAt, due);
+  const record = await state.storage.get("command:" + command.command_id);
+  assert.equal(record.retry_count, 0);
+  record.retry_due_at_ms = Date.now() - 1;
+  await session.alarm();
+  assert.equal(record.retry_count, 1);
+  assert.equal(JSON.parse(agent.sent.at(-1)).action, "answer");
+});
+
 class MemoryCommandNamespace {
   constructor() { this.sessions = new Map(); }
   idFromName(name) { return name; }

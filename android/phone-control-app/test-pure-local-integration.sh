@@ -23,13 +23,27 @@ CP="$OUT:$JSON_JAR:$BASE:$BUILT:$ANDROID_JAR"
   "$ROOT/test/android/content/SharedPreferences.java" \
   "$ROOT/test/android/util/Base64.java" \
   "$ROOT/src/com/airsim/phonecontrol/VoWLANPairingStore.java" \
+  "$ROOT/src/com/airsim/phonecontrol/PrivateRelaySetup.java" \
+  "$ROOT/src/com/airsim/phonecontrol/E2EKeyStore.java" \
+  "$ROOT/src/com/airsim/phonecontrol/PrivateRelayWire.java" \
+  "$ROOT/src/com/airsim/phonecontrol/RelayRegistrationPayload.java" \
+  "$ROOT/src/com/airsim/phonecontrol/RelayPathStatus.java" \
+  "$ROOT/test/com/airsim/phonecontrol/RelayPathStatusTests.java" \
+  "$ROOT/test/com/airsim/phonecontrol/PrivateRelaySetupTests.java" \
+  "$ROOT/test/com/airsim/phonecontrol/PrivateRelayDockerPeer.java" \
+  "$ROOT/src/com/airsim/phonecontrol/CloudSMSEvent.java" \
+  "$ROOT/src/com/airsim/phonecontrol/E2ESMSCrypto.java" \
   "$ROOT/test/com/airsim/phonecontrol/VoWLANPairingStoreTests.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneAgentStore.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
   "$ROOT/src/com/airsim/phonecontrol/StandaloneSMSStore.java" \
   "$ROOT/src/com/airsim/phonecontrol/SMSRecentDeliveryIDs.java" \
   "$ROOT/test/com/airsim/phonecontrol/PureLocalSMSStoreTests.java" \
+  "$ROOT/test/com/airsim/phonecontrol/PrivateRelayTests.java" \
   "$ROOT/test/com/airsim/phonecontrol/RegistrationE2EKeyTests.java"
+"$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.PrivateRelayTests "$ROOT/../../docs/protocols/private-relay-v1-vectors.json"
+"$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.PrivateRelaySetupTests
+"$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.RelayPathStatusTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.PureLocalSMSStoreTests
 "$TASK_JAVA_HOME/bin/java" -ea -cp "$CP" com.airsim.phonecontrol.RegistrationE2EKeyTests
 "$TASK_JAVA_HOME/bin/javac" --release 17 -cp "$CP" -d "$OUT" \

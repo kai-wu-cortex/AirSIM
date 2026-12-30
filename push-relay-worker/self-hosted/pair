@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node /app/self-hosted/container.mjs pair "$@"
