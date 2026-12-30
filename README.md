@@ -140,7 +140,7 @@ VoBLE 是与 VoWLAN、云端 Relay 并列的模式选项，不是现有 Wi-Fi �
 ./android-standalone/build.sh
 ```
 
-安装 APK 后，将 AirSIM Standalone 设为默认电话 App，启动 Shizuku 并向 AirSIM 授权。小米 HyperOS 无法显示系统角色选择页时，App 会在 Shizuku 授权后自动设置。完整步骤见 [Android Standalone 文档](android-standalone/README.md)。
+标准模式需要将 AirSIM Standalone 设为默认电话 App。小米 HyperOS 无法显示系统角色选择页时，可由已授权的 Shizuku 设置。当前源码另提供 Android 12 及以上的 [Root 后台模式（实验）](android-standalone/README.md#root-后台模式)，可保留原电话和短信应用，需在目标 ROM 上验证后台来电及双向音频。
 
 ### 3. 可选：安装旧 Android AVF Agent
 
