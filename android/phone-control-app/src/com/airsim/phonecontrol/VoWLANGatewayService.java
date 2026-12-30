@@ -191,18 +191,21 @@ public final class VoWLANGatewayService extends Service {
                                 !standalone && portOpen(avf, 7580));
                     }
                 }
+                boolean background = BackgroundCalls.enabled(this);
                 if (VoWLANNetworkPolicy.shouldAdvertise(
-                        !network.addresses().isEmpty(), paired, agentReady, pcmReady, dialerRoleHeld)) {
+                        !network.addresses().isEmpty(), paired, agentReady, pcmReady, dialerRoleHeld, background)) {
                     syncGateways(network.addresses(), avf);
                     String local = localListeners();
-                    update(!local.isEmpty() ? "VoWLAN 就绪 · " + local
+                    update(background && hasListeners() && (!pcmReady || !BackgroundCalls.available(this))
+                            ? "VoWLAN 短信可用 · 请检查后台通话授权及音频桥"
+                            : !local.isEmpty() ? "VoWLAN 就绪 · " + local
                             : network.hasLocal() ? "局域网监听暂不可用，正在重试"
                             : hasListeners() ? "手动直连网关就绪 · 可通过 Tailscale 连接" : "VoWLAN 正在恢复");
-                } else if (paired && agentReady && dialerRoleHeld && hasVoWLANCall()) {
+                } else if (paired && agentReady && (dialerRoleHeld || background) && hasVoWLANCall()) {
                     update("通话控制保持连接 · PCM 音频桥待恢复");
                 } else {
                     stopGateways();
-                    update(!dialerRoleHeld ? "请将 AirSIM 设为默认电话应用"
+                    update(!dialerRoleHeld && !background ? "请将 AirSIM 设为默认电话应用"
                             : !paired ? "VoWLAN 未配对"
                             : !network.hasLocal() ? "正在等待同网 Wi-Fi 或热点"
                             : !agentReady ? RuntimeMode.agentLabel(this) + " 尚未就绪" : "PCM 音频桥尚未就绪");

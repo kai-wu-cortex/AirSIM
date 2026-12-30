@@ -570,13 +570,41 @@ public final class CoreTests {
 		} finally {
 			eventExecutor.shutdownNow();
 		}
+        String pkg = "com.airsim.phonecontrol.standalone";
+        String op = "android:manage_ongoing_calls";
+        for (int i = 0; i < 5; i++) {
+            String mode = new String[]{"allow", "ignore", "deny", "default", "foreground"}[i];
+            assertEquals("cmd appops set --user 10 " + pkg + " " + op + " " + mode,
+                    TelecomRolePolicy.appOpCommand(10, pkg, op, i));
+        }
+        for (Runnable invalid : java.util.List.<Runnable>of(
+                () -> TelecomRolePolicy.appOpCommand(-1, pkg, op, 0),
+                () -> TelecomRolePolicy.appOpCommand(0, pkg + ";id", op, 0),
+                () -> TelecomRolePolicy.appOpCommand(0, pkg, "android:read_sms", 0),
+                () -> TelecomRolePolicy.appOpCommand(0, pkg, op, 5))) {
+            try { invalid.run(); throw new AssertionError("unsafe AppOp accepted"); }
+            catch (IllegalArgumentException expected) { }
+        }
+        assertTrue(VoWLANNetworkPolicy.shouldAdvertise(true, true, true, false, false, true));
+        assertTrue(!VoWLANNetworkPolicy.shouldAdvertise(true, false, true, true, false, true));
+        assertTrue(!VoWLANNetworkPolicy.shouldAdvertise(true, true, false, true, false, true));
+        assertTrue(!VoWLANNetworkPolicy.shouldAdvertise(false, true, true, true, false, true));
+        for (String action : new String[]{"dial", "answer", "end", "reject", "dtmf"}) {
+            AgentCommand testCommand = new AgentCommand("test", action, "id", "1");
+            assertTrue(!AgentCommandDispatcher.execute(testCommand, false,
+                    ignored -> { throw new AssertionError("missing authorization"); },
+                    ignored -> { throw new AssertionError("not SMS"); }).success());
+            assertTrue(AgentCommandDispatcher.execute(testCommand, true,
+                    ignored -> AgentCommandDispatcher.Result.success(0),
+                    ignored -> { throw new AssertionError("not SMS"); }).success());
+        }
 		assertTrue(TelecomRolePolicy.canExecuteCallCommand(true, "dial"));
 		assertTrue(TelecomRolePolicy.canExecuteCallCommand(true, "end"));
 		assertTrue(!TelecomRolePolicy.canExecuteCallCommand(false, "dial"));
 		assertTrue(!TelecomRolePolicy.canExecuteCallCommand(false, "end"));
-		assertTrue(TelecomRolePolicy.requiresDialerRole("dial"));
-		assertTrue(TelecomRolePolicy.requiresDialerRole("end"));
-		assertTrue(!TelecomRolePolicy.requiresDialerRole("send_sms"));
+		assertTrue(TelecomRolePolicy.requiresCallControl("dial"));
+		assertTrue(TelecomRolePolicy.requiresCallControl("end"));
+		assertTrue(!TelecomRolePolicy.requiresCallControl("send_sms"));
 		assertEquals(DialerRoleSetupPolicy.Action.COMPLETE,
 				DialerRoleSetupPolicy.initial(true, false));
 		assertEquals(DialerRoleSetupPolicy.Action.SHIZUKU,

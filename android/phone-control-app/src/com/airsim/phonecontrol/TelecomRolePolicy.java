@@ -18,7 +18,7 @@ public final class TelecomRolePolicy {
         return "cmd appops set --user " + user + " " + name + " " + op + " " + value;
     }
 
-    public static boolean requiresDialerRole(String action) {
+    public static boolean requiresCallControl(String action) {
         if (action == null) return false;
         return switch (action) {
             case "dial", "answer", "reject", "end", "dtmf" -> true;
@@ -26,7 +26,7 @@ public final class TelecomRolePolicy {
         };
     }
 
-    public static boolean canExecuteCallCommand(boolean dialerRoleHeld, String action) {
-        return dialerRoleHeld && requiresDialerRole(action);
+    public static boolean canExecuteCallCommand(boolean callControlAvailable, String action) {
+        return callControlAvailable && requiresCallControl(action);
     }
 }

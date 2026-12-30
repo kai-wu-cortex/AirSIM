@@ -21,6 +21,7 @@ import android.os.Looper;
 import com.airsim.phonecontrol.AndroidAgentIdentity;
 import com.airsim.phonecontrol.AppConfig;
 import com.airsim.phonecontrol.BridgeLog;
+import com.airsim.phonecontrol.BackgroundCalls;
 import com.airsim.phonecontrol.CallRepository;
 import com.airsim.phonecontrol.RuntimeMode;
 import com.airsim.phonecontrol.SMSCommandExecutor;
@@ -195,6 +196,8 @@ public final class VoBLEGatewayService extends Service implements VoBLEGattServe
         VoBLECredentialStore credentials = VoBLECredentialStore.androidPrivatePreferences(this);
         pairingManager = new VoBLEPairingManager(credentials);
         calls = new VoBLECallController(request -> {
+            if (BackgroundCalls.enabled(this) && !BackgroundCalls.canExecute(this, request.action()))
+                return VoBLECallController.Result.failure("telecom_failed", "请检查后台通话授权及音频桥");
             CallRepository.ActionResult result = CallRepository.executeRemote(
                     VoBLEGatewayService.this, request.requestId(), request.action(), request.callId(),
                     request.number(), request.simAccount());
