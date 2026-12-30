@@ -14,29 +14,7 @@ public final class OwnedDialGatewayTests {
         catch (Throwable failure) { if (first == null) first = failure; failure.printStackTrace(); }
         if (first != null) throw new AssertionError("owned dial regressions failed", first);
         answerProtectsOnlyTheOriginalCall();
-        weChatUpgradeStaysLocalAndSeparate();
         System.out.println("OwnedDialGatewayTests passed");
-    }
-    private static void weChatUpgradeStaysLocalAndSeparate() throws Exception {
-        var previous = AgentClient.transport;
-        AgentClient.transport = (method, path, body) -> {
-            throw new AssertionError("WeChat audio must never reach the call agent");
-        };
-        try (var gateway = new VoWLANControlGateway(new android.content.Context())) {
-            int port = gateway.start((Inet4Address) InetAddress.getByName("127.0.0.1"), 0);
-            String upgrade = "Connection: Upgrade\r\nUpgrade: airsim-wechat-v1\r\n";
-            String path = WeChatWire.PATH;
-            String body = "a".repeat(43);
-            request(port, "missing-upgrade", 404, path, body);
-            request(port, "wrong-path", 404, path + "?remote=1", body, upgrade, true);
-            request(port, "invalid-signature", 401, path, body, upgrade, false);
-            String nonce = "nonce-for-local-wifi-only";
-            request(port, nonce, 403, path, body, upgrade, true);
-            request(port, nonce, 401, path, body, upgrade, true);
-            check(!gateway.ownsCall(), "rejected audio must not claim a carrier call");
-        } finally {
-            AgentClient.transport = previous;
-        }
     }
     private static void unpublishedCallNeverReturnsUnownedSuccess() throws Exception {
         var call = new android.telecom.Call(android.telecom.Call.STATE_DIALING,
@@ -152,10 +130,6 @@ public final class OwnedDialGatewayTests {
                 "{\"number\":\"5550100\",\"operation_id\":\"operation-A\"}");
     }
     private static JSONObject request(int port, String nonce, int expectedStatus, String path, String body) throws Exception {
-        return request(port, nonce, expectedStatus, path, body, "", true);
-    }
-    private static JSONObject request(int port, String nonce, int expectedStatus, String path, String body,
-                                      String upgrade, boolean signed) throws Exception {
         byte[] payload = body.getBytes(StandardCharsets.UTF_8);
         long timestamp = System.currentTimeMillis() / 1000;
         String signature = VoWLANAuth.sign(new byte[32], VoWLANAuth.canonicalRequest(
@@ -163,8 +137,8 @@ public final class OwnedDialGatewayTests {
         try (Socket peer = new Socket("127.0.0.1", port)) {
             peer.setSoTimeout(5000);
             String headers = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + payload.length
-                + "\r\n" + upgrade + "X-AirSIM-VoWLAN-Version: 1\r\nX-AirSIM-VoWLAN-Timestamp: " + timestamp
-                + "\r\nX-AirSIM-VoWLAN-Nonce: " + nonce + "\r\nX-AirSIM-VoWLAN-Signature: " + (signed ? signature : "invalid") + "\r\n\r\n";
+                + "\r\nX-AirSIM-VoWLAN-Version: 1\r\nX-AirSIM-VoWLAN-Timestamp: " + timestamp
+                + "\r\nX-AirSIM-VoWLAN-Nonce: " + nonce + "\r\nX-AirSIM-VoWLAN-Signature: " + signature + "\r\n\r\n";
             peer.getOutputStream().write(headers.getBytes(StandardCharsets.US_ASCII));
             peer.getOutputStream().write(payload); peer.getOutputStream().flush();
             String response = new String(peer.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

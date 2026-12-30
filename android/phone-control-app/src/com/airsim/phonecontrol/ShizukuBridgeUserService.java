@@ -95,7 +95,6 @@ public final class ShizukuBridgeUserService extends Binder {
                 case PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE ->
                         data.dataAvail() > 0 ? startWithServer(data.readStrongBinder()) : ensureBridgeStarted();
                 case PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT -> handsfreePermit(data.readInt());
-                case PrivilegedBridgeProtocol.TRANSACTION_WECHAT_AUDIO -> weChatAudio(data);
                 case PrivilegedBridgeProtocol.TRANSACTION_STATUS -> status();
                 case PrivilegedBridgeProtocol.TRANSACTION_SET_LOCAL_OUTPUT_MUTED -> {
                     boolean target = data.readInt() != 0;
@@ -282,28 +281,6 @@ public final class ShizukuBridgeUserService extends Binder {
         } catch (Exception error) {
             Log.w(TAG, "shizuku_sms_inbox_failed type=" + error.getClass().getSimpleName());
             return "error:" + error.getClass().getSimpleName();
-        }
-    }
-
-    private final WeChatBridge weChat = new WeChatBridge();
-
-    private String weChatAudio(Parcel data) {
-        if (!standalonePCM || shuttingDown || Build.VERSION.SDK_INT < 33 || Process.myUid() != 2000
-                || serviceContext == null || Binder.getCallingUid() != serviceContext.getApplicationInfo().uid)
-            return "error:需要 Android 13 以上的独立版和 Shizuku";
-        long identity = Binder.clearCallingIdentity();
-        try {
-            String owner = data.readString();
-            WeChatRedirect hardware = new WeChatRedirect(serviceContext, shellAudioManager());
-            if ("".equals(owner)) return weChat.probe(hardware);
-            return weChat.open(owner, android.os.ParcelFileDescriptor.CREATOR.createFromParcel(data),
-                    hardware, () -> !shuttingDown);
-        } catch (SecurityException e) {
-            return "error:系统未允许 Shizuku 重定向音频或确认微信归属";
-        } catch (Exception | LinkageError e) {
-            return "error:此系统不支持微信双向音频重定向";
-        } finally {
-            Binder.restoreCallingIdentity(identity);
         }
     }
 

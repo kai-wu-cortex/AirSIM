@@ -100,7 +100,6 @@ public final class MainActivity extends Activity {
 
     private LiveStatusPoller pcmStatusPoller;
     private boolean resumed;
-    private AlertDialog weChatDialog;
     private AppUpdatePresenter appUpdates;
 
     private EditText endpoint;
@@ -923,12 +922,6 @@ public final class MainActivity extends Activity {
         volumeCard.addView(volumeChoices, matchWithTop(8));
         volumeCard.addView(volumeExplanation, matchWithTop(6));
         if (RuntimeMode.isStandalone(this)) {
-            TextView weChat = secondaryButton("微信语音接力 · 实验");
-            weChat.setEnabled(Build.VERSION.SDK_INT >= 33);
-            weChat.setOnClickListener(v -> showWeChatHandoff());
-            volumeCard.addView(weChat, matchWithTop(12));
-            volumeCard.addView(description("默认关闭 · 最低 Android 13 · 仅 Shizuku 和同一 Wi-Fi。每次通话单独允许。"),
-                    matchWithTop(2));
             addAudioCompatibilitySettings(volumeCard);
             Switch handsfree = new Switch(this);
             handsfree.setText("虚拟免提 · 系统音频重定向（实验，最低 Android 13）");
@@ -2517,67 +2510,6 @@ public final class MainActivity extends Activity {
         return NetworkSettings.isUsablePort(value) ? value : -1;
     }
 
-    private void showWeChatHandoff() {
-        if (weChatDialog != null || !resumed) return;
-        var state = WeChatHandoff.local;
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("微信语音接力")
-                .setMessage("请先在微信接通语音，并告知对方将使用已配对的 iPhone 通话。"
-                        + "允许后，去 iPhone 的 AirSIM → 设置 → 连接与设备输入接力码。\n\n"
-                        + "两端请保持此页面亮屏。接力期间请确认安卓已静音，退出后声音会回到安卓。")
-                .setPositiveButton("允许本次通话", null)
-                .setNegativeButton("取消", null)
-                .create();
-        weChatDialog = dialog;
-        dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE
-                | android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        Runnable refresh = new Runnable() {
-            @Override public void run() {
-                if (weChatDialog != dialog || !resumed) return;
-                long now = android.os.SystemClock.elapsedRealtime();
-                boolean enabled = state.enabled(now);
-                dialog.setMessage(state.status(now));
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setVisibility(enabled ? View.GONE : View.VISIBLE);
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setText(enabled ? "停止接力" : "关闭");
-                if (enabled) handler.postDelayed(this, 500);
-            }
-        };
-        dialog.setOnDismissListener(ignored -> {
-            handler.removeCallbacks(refresh);
-            if (weChatDialog == dialog) {
-                state.cancel();
-                weChatDialog = null;
-            }
-        });
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
-            button.setEnabled(false);
-            dialog.setMessage("正在确认 Shizuku 和微信语音通话…");
-            DIAGNOSTIC_WORKER.execute(() -> {
-                try {
-                    if (VoWLANPairingStore.records(getApplicationContext()).isEmpty())
-                        throw new java.io.IOException("请先通过 VoWLAN 配对 iPhone");
-                    String owner = ShizukuBridgeManager.get(getApplicationContext()).weChatClient()
-                            .weChatAudio("", null);
-                    if (!WeChatHandoff.validOwner(owner))
-                        throw new java.io.IOException("无法确认微信通话，请重新接通后再试");
-                    runOnUiThread(() -> {
-                        if (weChatDialog != dialog || !resumed || !dialog.isShowing()) return;
-                        button.setEnabled(true);
-                        state.arm(owner, android.os.SystemClock.elapsedRealtime());
-                        refresh.run();
-                    });
-                } catch (Exception e) {
-                    runOnUiThread(() -> {
-                        if (weChatDialog != dialog || !resumed) return;
-                        dialog.setMessage(e instanceof java.io.IOException ? e.getMessage() : "无法连接权限服务，请检查 Shizuku");
-                        button.setEnabled(true);
-                    });
-                }
-            });
-        });
-    }
-
     private void addAudioCompatibilitySettings(LinearLayout card) {
         var settings = new AudioCompatibilitySettings(this);
         Switch adaptive = new Switch(this);
@@ -3137,7 +3069,6 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
-        if (weChatDialog != null) weChatDialog.dismiss();
         pauseNearbyPairing();
         if (localPhonePanel != null) localPhonePanel.pause();
         if (appUpdates != null) appUpdates.pause();

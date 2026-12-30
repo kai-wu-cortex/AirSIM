@@ -71,7 +71,7 @@ public final class PCMOwnershipTests {
         check(!startFailure(owner, server).contains("ownership already held"), "owner could not acquire lock");
         var child = new Child();
         set(owner, "bridgeProcess", child);
-        check(startWithServer(owner, server).contains("service_revision=20"), "wrong service revision");
+        check(startWithServer(owner, server).contains("service_revision=18"), "wrong service revision");
         check(server.links == 1, "repeated start registered duplicate server callbacks");
         check(startFailure(owner, next).contains("still active"), "healthy server replaced by another server");
         server.die();

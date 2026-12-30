@@ -31,7 +31,6 @@ public final class VoWLANControlGateway implements Closeable {
     private final ExecutorService acceptor = Executors.newSingleThreadExecutor();
     private final ExecutorService clients = Executors.newCachedThreadPool();
     private volatile ServerSocket server;
-    private final Set<Socket> weChatPeers = ConcurrentHashMap.newKeySet();
     private final Set<Socket> callSetup = ConcurrentHashMap.newKeySet();
     private final Set<String> controlledCalls = ConcurrentHashMap.newKeySet();
 
@@ -76,9 +75,7 @@ public final class VoWLANControlGateway implements Closeable {
                 respond(peer, reply.status(), reply.body());
                 return;
             }
-            boolean weChat = WeChatWire.PATH.equals(request.path) && "POST".equals(request.method)
-                    && "airsim-wechat-v1".equals(request.headers.get("upgrade"));
-            if (!weChat && !VoWLANControlPolicy.allowed(request.method, request.path)) {
+            if (!VoWLANControlPolicy.allowed(request.method, request.path)) {
                 respond(peer, 404, "{\"error\":\"not_found\"}");
                 return;
             }
@@ -96,10 +93,6 @@ public final class VoWLANControlGateway implements Closeable {
                     context, signature, canonical, timestamp, now);
             if (matched == null || !replayCache.accept(nonce, now)) {
                 respond(peer, 401, "{\"error\":\"authentication_failed\"}");
-                return;
-            }
-            if (weChat) {
-                if (!serveWeChat(peer, matched, nonce, request.body)) respond(peer, 403, "{}");
                 return;
             }
             if (request.path.equals("/api/calls/early-media") || request.path.startsWith("/api/calls/early-media?")) {
@@ -273,27 +266,6 @@ public final class VoWLANControlGateway implements Closeable {
         });
     }
 
-    private boolean serveWeChat(Socket peer, VoWLANPairingStore.Record matched, String nonce, byte[] body) {
-        if (!WeChatWiFi.permits(peer) || !WeChatHandoff.local.enabled(android.os.SystemClock.elapsedRealtime()))
-            return false;
-        byte[] secret = matched.secretCopy();
-        weChatPeers.add(peer);
-        try {
-            ShizukuBridgeManager manager = ShizukuBridgeManager.get(context);
-            PrivilegedBridgeClient service = manager.weChatClient();
-            return WeChatStream.serve(WeChatHandoff.local, peer, secret, nonce, body,
-                    android.os.SystemClock::elapsedRealtime,
-                    () -> server != null && manager.ownsWeChatClient(service)
-                            && VoWLANPairingStore.isPaired(context, matched.id()),
-                    owner -> new WeChatLocalAudio(service, owner));
-        } catch (IOException unavailable) {
-            return false;
-        } finally {
-            weChatPeers.remove(peer);
-            Arrays.fill(secret, (byte) 0);
-        }
-    }
-
     private boolean canonicalCallIDsSupported() {
         if (RuntimeMode.isStandalone(context)) return true;
         try {
@@ -357,9 +329,6 @@ public final class VoWLANControlGateway implements Closeable {
         ServerSocket active = server;
         server = null;
         if (active != null) active.close();
-        for (Socket peer : weChatPeers) {
-            try { peer.close(); } catch (IOException ignored) {}
-        }
         acceptor.shutdownNow();
         clients.shutdownNow();
     }

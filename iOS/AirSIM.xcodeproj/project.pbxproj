@@ -102,9 +102,6 @@
 		AF8C00000000000000000001 /* NearbyPairingBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8C00000000000000000001 /* NearbyPairingBrowser.swift */; };
 		A1000000000000000000002E /* SamsungPairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002E /* SamsungPairingView.swift */; };
 		A1000000000000000000002F /* VoWLANAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002F /* VoWLANAuth.swift */; };
-		A7C470000000000000000001 /* WeChatWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7C470000000000000000001 /* WeChatWire.swift */; };
-		A7C470000000000000000002 /* WeChatTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7C470000000000000000002 /* WeChatTransport.swift */; };
-		A7C470000000000000000003 /* WeChatHandoffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7C470000000000000000003 /* WeChatHandoffView.swift */; };
 		A10000000000000000000030 /* VoWLANController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000030 /* VoWLANController.swift */; };
 		A10000000000000000000031 /* ConnectionModePreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* ConnectionModePreference.swift */; };
 		A1C0A1000000000000000001 /* CloudAgentRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C0A1000000000000000001 /* CloudAgentRouting.swift */; };
@@ -279,9 +276,6 @@
 		BF8C00000000000000000001 /* NearbyPairingBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyPairingBrowser.swift; sourceTree = "<group>"; };
 		B1000000000000000000002E /* SamsungPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SamsungPairingView.swift; sourceTree = "<group>"; };
 		B1000000000000000000002F /* VoWLANAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANAuth.swift; sourceTree = "<group>"; };
-		B7C470000000000000000001 /* WeChatWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeChatWire.swift; sourceTree = "<group>"; };
-		B7C470000000000000000002 /* WeChatTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeChatTransport.swift; sourceTree = "<group>"; };
-		B7C470000000000000000003 /* WeChatHandoffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeChatHandoffView.swift; sourceTree = "<group>"; };
 		B10000000000000000000030 /* VoWLANController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoWLANController.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* ConnectionModePreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionModePreference.swift; sourceTree = "<group>"; };
 		B1C0A1000000000000000001 /* CloudAgentRouting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudAgentRouting.swift; sourceTree = "<group>"; };
@@ -402,9 +396,6 @@
 				B1E2E0000000000000000006 /* E2EPairing.swift */,
 				B1000000000000000000002E /* SamsungPairingView.swift */,
 				B1000000000000000000002F /* VoWLANAuth.swift */,
-				B7C470000000000000000001 /* WeChatWire.swift */,
-				B7C470000000000000000002 /* WeChatTransport.swift */,
-				B7C470000000000000000003 /* WeChatHandoffView.swift */,
 				B10000000000000000000030 /* VoWLANController.swift */,
 				B10000000000000000000031 /* ConnectionModePreference.swift */,
                 BE1000000000000000000001,
@@ -744,9 +735,6 @@
 				A1E2E0000000000000000006 /* E2EPairing.swift in Sources */,
 				A1000000000000000000002E /* SamsungPairingView.swift in Sources */,
 				A1000000000000000000002F /* VoWLANAuth.swift in Sources */,
-				A7C470000000000000000001 /* WeChatWire.swift in Sources */,
-				A7C470000000000000000002 /* WeChatTransport.swift in Sources */,
-				A7C470000000000000000003 /* WeChatHandoffView.swift in Sources */,
 				A10000000000000000000030 /* VoWLANController.swift in Sources */,
 				A10000000000000000000031 /* ConnectionModePreference.swift in Sources */,
                 AE1000000000000000000001,
