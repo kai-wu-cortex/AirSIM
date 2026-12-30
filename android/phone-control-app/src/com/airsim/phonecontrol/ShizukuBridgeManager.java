@@ -659,6 +659,31 @@ final class ShizukuBridgeManager {
         if (deliver) mainHandler.post(() -> callback.onResult(success, detail));
     }
 
+    void sleepForRemoteCall(String id) {
+        requestLockedSleep(() -> RemoteScreen.valid(app, id));
+    }
+
+    private void requestLockedSleep(java.util.function.BooleanSupplier valid) {
+        RootBridgeTransport root = rootTransport;
+        if (root == null) {
+            BridgeLog.info("remote_screen_skip reason=no_root");
+            return;
+        }
+        rootWorker.execute(() -> {
+            try {
+                if (rootTransport != root || !valid.getAsBoolean()) return;
+                String result = root.sleepLockedScreen();
+                BridgeLog.info("remote_screen_result " + result);
+                if (result.startsWith("requested")) mainHandler.postDelayed(() -> {
+                    android.os.PowerManager power = app.getSystemService(android.os.PowerManager.class);
+                    if (power != null) BridgeLog.info("remote_screen_check interactive=" + power.isInteractive());
+                }, 750);
+            } catch (Exception unavailable) {
+                BridgeLog.info("remote_screen_failed type=" + unavailable.getClass().getSimpleName());
+            }
+        });
+    }
+
     void refreshCallAudioVolumePolicy() {
         worker.execute(() -> {
             try {

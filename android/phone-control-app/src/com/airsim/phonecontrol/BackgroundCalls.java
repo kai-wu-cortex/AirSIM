@@ -22,6 +22,7 @@ import java.util.function.Consumer;
 public final class BackgroundCalls {
     private static final String MODE = "background";
     private static final String QUIET_OUTPUT = "background_output_v1";
+    private static final String SLEEP = "background_sleep_v1";
     private static final String PREVIOUS = "previous_app_op";
     private static final AtomicBoolean changing = new AtomicBoolean();
     private static volatile boolean observed;
@@ -42,15 +43,23 @@ public final class BackgroundCalls {
     }
 
     static void chooseStandard(Context context) {
-        preferences(context).edit().putBoolean(MODE, false).remove(QUIET_OUTPUT).apply();
+        preferences(context).edit().putBoolean(MODE, false).remove(QUIET_OUTPUT).remove(SLEEP).apply();
     }
 
     static boolean quietOutput(Context context) {
         return preferences(context).getBoolean(QUIET_OUTPUT, false) && enabled(context);
     }
 
+    static boolean sleep(Context context) {
+        return preferences(context).getBoolean(SLEEP, false) && enabled(context);
+    }
+
     static void setQuietOutput(Context context, boolean on) {
         preferences(context).edit().putBoolean(QUIET_OUTPUT, on && enabled(context)).apply();
+    }
+
+    static void setSleep(Context context, boolean on) {
+        preferences(context).edit().putBoolean(SLEEP, on && enabled(context)).apply();
     }
 
     static boolean defaultDialer(Context context) {

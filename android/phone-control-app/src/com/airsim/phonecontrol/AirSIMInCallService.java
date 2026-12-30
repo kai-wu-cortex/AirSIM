@@ -47,6 +47,7 @@ public class AirSIMInCallService extends InCallService {
 		instance = this;
 		if (localAudio == null) localAudio = new LocalCallAudioController(this);
         String callId = CallRepository.add(call);
+        if (!presentsUI()) RemoteScreen.added(this, callId);
         BridgeLog.info("telecom_call_added call_id=" + DebugRedactor.safeIdentifier(callId)
                 + " direction=" + direction(call) + " state=" + TelecomStateMapper.toWireState(call.getState()));
         Call.Callback callback = new Call.Callback() {
@@ -149,6 +150,7 @@ public class AirSIMInCallService extends InCallService {
         boolean shouldSilence = relayingAudio && ownsRemoteCall;
         String policyTransport = RemoteAudioSessionRegistry.streamPolicy();
         Call sole = callStates.size() == 1 ? callStates.keySet().iterator().next() : null;
+        if (!presentsUI()) RemoteScreen.update(this, sole, ownsRemoteCall);
         boolean terminal = sole != null && (sole.getState() == Call.STATE_DISCONNECTING
                 || sole.getState() == Call.STATE_DISCONNECTED);
         boolean retaining = !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),

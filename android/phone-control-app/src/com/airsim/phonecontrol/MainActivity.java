@@ -695,7 +695,11 @@ public final class MainActivity extends Activity {
             card.addView(defaults, matchWithTop(8));
             card.addView(description("系统拨号器显示来电。请先用普通来电验证回调，再测试远程拨号和双向声音。"), matchWithTop(8));
             addBackgroundOption(card, "远程通话静音听筒和扬声器（实验）",
-                    "仅远端接管时尝试关闭本机通话输出，不静音麦克风。部分机型可能仍有漏音，或 iPhone 听不到对方。异常时挂断并关闭此项。");
+                    "仅远端接管时尝试关闭本机通话输出，不静音麦克风。部分机型可能仍有漏音，或 iPhone 听不到对方。异常时挂断并关闭此项。",
+                    true);
+            addBackgroundOption(card, "远程接管后自动息屏（实验）",
+                    "需要 Root 通道。仅在原本息屏、仍锁屏时尝试一次，系统电话界面可能先亮起。不会持续强制息屏。",
+                    false);
             return;
         }
         if (BackgroundCalls.pendingRestore(this)) {
@@ -712,22 +716,27 @@ public final class MainActivity extends Activity {
         card.addView(description("默认短信应用为可选项。彩信下载与发送可能产生运营商费用。"), matchWithTop(8));
     }
 
-    private void addBackgroundOption(LinearLayout card, String title, String hint) {
+    private void addBackgroundOption(LinearLayout card, String title, String hint, boolean audio) {
         Switch option = new Switch(this);
         option.setText(title);
         option.setMinHeight(dp(48));
         option.setTextColor(TEXT);
-        option.setChecked(BackgroundCalls.quietOutput(this));
+        option.setChecked(audio ? BackgroundCalls.quietOutput(this) : BackgroundCalls.sleep(this));
         option.setOnCheckedChangeListener((button, enabled) -> {
-            if (enabled == BackgroundCalls.quietOutput(this)) return;
+            if (enabled == (audio ? BackgroundCalls.quietOutput(this) : BackgroundCalls.sleep(this))) return;
             if (!CallRepository.callIDs().isEmpty()) {
                 button.setChecked(!enabled);
                 toast("请在通话结束后调整后台选项");
                 return;
             }
-            BackgroundCalls.setQuietOutput(this, enabled);
-            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
-            showPage(Page.SETTINGS);
+            if (audio) {
+                BackgroundCalls.setQuietOutput(this, enabled);
+                ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+                showPage(Page.SETTINGS);
+            } else {
+                BackgroundCalls.setSleep(this, enabled);
+                RemoteScreen.refresh(getApplicationContext());
+            }
         });
         card.addView(option, matchWithTop(12));
         card.addView(description(hint), matchWithTop(2));
@@ -762,6 +771,7 @@ public final class MainActivity extends Activity {
         startupSetupInFlight = true;
         startupSetupPending = false;
         BackgroundCalls.change(this, background, detail -> {
+            RemoteScreen.refresh(getApplicationContext());
             ShizukuBridgeManager.get(getApplicationContext()).refreshCallAudioVolumePolicy();
             if (isDestroyed() || isFinishing()) return;
             completeStartupSetup();
