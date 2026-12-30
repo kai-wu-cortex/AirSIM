@@ -314,13 +314,14 @@ struct ConnectionModePresentation: Equatable, Sendable {
         vowlanOnline: Bool,
         bluetoothReady: Bool = false,
         cloudModeEnabled: Bool,
-        cloudOnline: Bool
+        cloudOnline: Bool?,
+        cloudTargetKnown: Bool = false
     ) -> ConnectionModePresentation {
         let selected = DialRouteSelector.preferred(
             mode: selectedMode,
             vowlanReady: vowlanOnline,
             bluetoothReady: bluetoothReady,
-            cloudReady: cloudModeEnabled && cloudOnline
+            cloudReady: cloudModeEnabled && (cloudTargetKnown || cloudOnline == true)
         )
         if selectedMode == .localDual {
             return .init(mode: selected == .vowlan ? .vowlan : (selected == .bluetooth ? .bluetooth : .offline),
@@ -333,9 +334,9 @@ struct ConnectionModePresentation: Equatable, Sendable {
                 mode: .vowlan,
                 title: "VoWLAN",
                 status: "已连接",
-                detail: bluetoothReady || cloudOnline
-                    ? "自动模式优先使用同一 Wi-Fi / 三星热点"
-                    : "同一 Wi-Fi / 三星热点"
+                detail: selectedMode == .automatic
+                    ? "自动模式优先使用已验证的 VoWLAN，断开后依次尝试蓝牙和云端。"
+                    : "已通过 Wi-Fi、热点或 VPN 直连设备。"
             )
         }
         if selected == .bluetooth {
@@ -347,6 +348,10 @@ struct ConnectionModePresentation: Equatable, Sendable {
             )
         }
         if selected == .cloud {
+            guard let cloudOnline else {
+                return .init(mode: .cloud, title: "云端", status: "心跳待确认",
+                             detail: "已保存云端设备，尚未收到该设备的心跳状态。")
+            }
             return ConnectionModePresentation(
                 mode: .cloud,
                 title: "云端",

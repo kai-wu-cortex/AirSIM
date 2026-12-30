@@ -3,13 +3,15 @@ package com.airsim.phonecontrol;
 /** Whitelisted, non-audio evidence from the privileged helper for local TXT diagnostics. */
 final class PCMHealthEvidence {
     private static final java.util.regex.Pattern FIELD = java.util.regex.Pattern.compile(
-        "\"(event|result|error_phase|error_code|error_class|downlink_bytes|downlink_peak|uplink_bytes|uplink_peak|capability_query|tx_route|rx_route|tx_format|route_kind|capture_route|capture_silenced|profile|capture_rate|playback_rate|playback_channels)\"\\s*:\\s*(?:\"([A-Za-z0-9_.$]{1,64})\"|(\\d{1,18}))");
+        "\"(event|result|error_phase|error_code|error_class|downlink_bytes|downlink_peak|uplink_bytes|uplink_peak|uplink_nonzero_frames|rebuilds|rebinds|capability_query|tx_route|rx_route|tx_format|route_kind|capture_route|capture_silenced|profile|capture_rate|playback_rate|playback_channels)\"\\s*:\\s*(?:\"([A-Za-z0-9_.$]{1,64})\"|(\\d{1,18}))");
     private static final java.util.Set<String> EVENTS = java.util.Set.of("bridge_listening", "audio_initializing", "audio_initialized",
-        "client_ready", "pcm_stats", "voice_tx_route_verified", "voice_tx_route_unverified",
+        "client_ready", "pcm_stats", "voice_tx_route_verified", "voice_tx_route_unverified", "voice_tx_recovery",
         "session_error", "uplink_error", "downlink_error", "client_closed", "audio_capabilities", "voice_tx_route_observed", "capture_route_observed", "audio_profile", "handsfree");
     private String event = "waiting";
     private boolean initialized, routeVerified, sessionOpen;
     private long downBytes, downPeak, upBytes, upPeak;
+    private long upNonzero = -1, upSignalAt, txRebuilds, txRebinds;
+    private String txRecovery = "none", txReason = "none";
     private String failureEvent = "none", failurePhase = "unknown", failureCode = "unknown", failureClass = "unknown";
     private int failures;
     private String capabilityQuery = "unknown", txRoute = "unknown", rxRoute = "unknown", txFormat = "unknown";
@@ -34,6 +36,8 @@ final class PCMHealthEvidence {
     private void clearAudio() {
         initialized = false; routeVerified = false;
         downBytes = 0; downPeak = 0; upBytes = 0; upPeak = 0;
+        upNonzero = -1; upSignalAt = txRebuilds = txRebinds = 0;
+        txRecovery = txReason = "none";
         observedRoute = "unknown"; hasStats = false;
         captureRoute = captureSilenced = profile = rxRate = txRate = txChannels = "unknown";
         readyAt = statsAt = downAdvancedAt = upAdvancedAt = 0;
@@ -95,6 +99,14 @@ final class PCMHealthEvidence {
             observedRoute = "telephony";
         }
         if (next.equals("voice_tx_route_unverified")) routeVerified = false;
+        if (next.equals("voice_tx_recovery")) {
+            txRecovery = choice(fields.get("result"), "rebinding", "rebuilding", "exhausted", "recovered");
+            txReason = choice(fields.get("error_code"), "none", "telephony_tx_route_lost",
+                    "playback_create_failed", "playback_write_stalled", "playback_write_failed");
+            txRebuilds = number(fields,"rebuilds",txRebuilds);
+            txRebinds = number(fields,"rebinds",txRebinds);
+            if (!txRecovery.equals("recovered")) routeVerified = false;
+        }
         if (next.endsWith("_error")) {
             initialized = false;
             failureEvent = next;
@@ -108,9 +120,15 @@ final class PCMHealthEvidence {
         long newDown = number(fields, "downlink_bytes", downBytes);
         long newUp = number(fields, "uplink_bytes", upBytes);
         if (next.equals("pcm_stats") && initialized) {
+            long idle = statsAt - upAdvancedAt;
             statsAt = clock.getAsLong(); hasStats = true;
             if (newDown > downBytes) downAdvancedAt = statsAt;
-            if (newUp > upBytes) upAdvancedAt = statsAt;
+            long nonzero = number(fields, "uplink_nonzero_frames", -1);
+            if (newUp > upBytes) {
+                if (nonzero != upNonzero || idle >= 4000) upSignalAt = statsAt;
+                upAdvancedAt = statsAt;
+                upNonzero = nonzero;
+            }
         }
         downBytes = newDown;
         downPeak = number(fields, "downlink_peak", downPeak);
@@ -138,6 +156,9 @@ final class PCMHealthEvidence {
             + " pcm_route=" + (routeVerified ? "verified" : "unverified")
             + " pcm_down_bytes=" + downBytes + " pcm_down_peak=" + downPeak
             + " pcm_up_bytes=" + upBytes + " pcm_up_peak=" + upPeak
+            + " pcm_up_silent_ms=" + (upNonzero < 0 ? -1 : Math.max(0,upAdvancedAt-upSignalAt))
+            + " pcm_tx_recovery=" + txRecovery + " pcm_tx_reason=" + txReason
+            + " pcm_tx_rebuilds=" + txRebuilds + " pcm_tx_rebinds=" + txRebinds
             + " pcm_failure=" + failureEvent + " pcm_error_phase=" + failurePhase
             + " pcm_error_code=" + failureCode + " pcm_error_class=" + failureClass
             + " pcm_failure_count=" + failures

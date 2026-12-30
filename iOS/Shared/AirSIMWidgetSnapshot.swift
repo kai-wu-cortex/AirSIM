@@ -159,6 +159,8 @@ struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
         let nextAgentID: String?
         let nextAgentName: String?
         let blockedByCall: Bool
+        // Older snapshots can still be displayed, but cannot change the mode.
+        let modeSelectionID: String?
     }
 
     struct RecentMessage: Codable, Equatable, Sendable {
@@ -264,7 +266,8 @@ struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
                   contentPreview: "快递已送达，请及时查收。")
         ], controls: .init(mode: "vowlan", modeTitle: "VoWLAN", nextMode: "bluetooth",
                           nextModeTitle: "蓝牙", currentAgentID: "preview-galaxy",
-                          nextAgentID: "preview-redmi", nextAgentName: "Redmi", blockedByCall: false))
+                          nextAgentID: "preview-redmi", nextAgentName: "Redmi", blockedByCall: false,
+                          modeSelectionID: "vowlan:preview"))
     }
 }
 

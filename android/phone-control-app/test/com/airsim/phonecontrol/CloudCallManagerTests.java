@@ -376,6 +376,19 @@ public final class CloudCallManagerTests {
                     && field(f.descriptor, "callUUID").equals(fact.optString("call_uuid"))
                     && fact.optLong("generation") == 1, "carrier fact carries exact session identity");
             check(field(session, "pcm") == null, "ACTIVE does not claim PCM is ready");
+            check(fact.optInt("uplink_bundle_frames") == 4 && "active".equals(fact.optString("carrier_state")),
+                    "paced uplink capability must be bound to the carrier fact");
+            var publish = session.getClass().getDeclaredMethod("publishCarrierActive", StandaloneWebSocket.class, boolean.class);
+            publish.setAccessible(true);
+            call.setStateForTest(android.telecom.Call.STATE_HOLDING);
+            publish.invoke(session, replay, false);
+            publish.invoke(session, replay, false);
+            check(activeCount(replay) == 2 && replay.text.stream().map(JSONObject::new)
+                    .anyMatch(v -> "held".equals(v.optString("carrier_state"))), "hold change published once");
+            call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+            publish.invoke(session, replay, false);
+            check(activeCount(replay) == 3 && "active".equals(new JSONObject(replay.text.get(replay.text.size()-1))
+                    .optString("carrier_state")), "resume must be published on the same socket");
             call.setStateForTest(android.telecom.Call.STATE_DISCONNECTED);
             var late = controlSocket(mediaAnswer(answerCommand()));
             set(session, "webSocket", late);
@@ -625,6 +638,10 @@ public final class CloudCallManagerTests {
             var poll = session.getClass().getDeclaredMethod("checkUplink", StandaloneWebSocket.class,
                     java.net.Socket.class, java.util.concurrent.atomic.AtomicLong.class);
             poll.setAccessible(true);
+            var publish = session.getClass().getDeclaredMethod("publishCarrierActive", StandaloneWebSocket.class, boolean.class);
+            publish.setAccessible(true);
+            publish.invoke(session, owner, false);
+            owner.text.clear();
             poll.invoke(session, owner, pcm, up);
             for (int i = 0; i < 2; i++) {
                 time.addAndGet(5_000_000_000L);
@@ -642,6 +659,12 @@ public final class CloudCallManagerTests {
             time.addAndGet(4_999_999_999L);
             poll.invoke(session, owner, pcm, up);
             check(owner.text.isEmpty(), "held time is excluded and resume starts a full grace period");
+            // Replaying the same answer is not media progress. A peer that retries
+            // just before every watchdog deadline must not starve recovery.
+            publish.invoke(session, owner, true);
+            check(owner.text.size() == 1 && owner.text.get(0).contains("uplink_bundle_frames"),
+                    "same connection still receives the capability on replay");
+            owner.text.clear();
             time.incrementAndGet();
             var replacement = controlSocket(new JSONObject());
             set(session, "webSocket", replacement);

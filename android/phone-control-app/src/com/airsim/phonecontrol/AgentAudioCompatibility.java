@@ -98,7 +98,11 @@ final class AgentAudioCompatibility {
             points.add("待适配：下行实际输入不是通话接收端口，不应以手机麦克风或外放回录代替通话声音。");
             return new Result(Level.ATTENTION, "通话下行路由异常", List.copyOf(points));
         }
-        if ("other".equals(fields.get("pcm_route_observed")) && !tx.equals("samsung_tag")) {
+        if ("exhausted".equals(fields.get("pcm_tx_recovery"))) {
+            points.add("音轨恢复已达上限，保留下行。请检查通话流程 N7、N8 的收包、写入和路由。");
+            return new Result(Level.ATTENTION, "上行发送端恢复失败", List.copyOf(points));
+        }
+        if ("other".equals(fields.get("pcm_route_observed"))) {
             points.add("待适配：上行实际播放设备不是通话发送端口，远端声音可能未注入蜂窝通话。请结束测试并检查系统路由适配。");
             return new Result(Level.ATTENTION, "通话上行路由异常 · 需要适配", List.copyOf(points));
         }
@@ -127,6 +131,10 @@ final class AgentAudioCompatibility {
                 && !"telephony".equals(fields.get("pcm_capture_route"))) {
             points.add("Redmi 9 试验性适配尚未确认实际下行路由；不能把初始化成功视为 iPhone 已能听到声音。");
             return new Result(Level.PENDING, "Redmi 9 下行路由待验证", List.copyOf(points));
+        }
+        if (number(fields, "pcm_up_silent_ms") >= 4000) {
+            points.add("上行仍在写入，最近仅有全零帧。可能处于静音或安静环境，请先确认 iPhone 麦克风和静音状态。");
+            return new Result(Level.PENDING, "上行声音待人工验证", List.copyOf(points));
         }
         if (number(fields, "pcm_down_peak") <= 1 || number(fields, "pcm_up_peak") <= 1) {
             points.add("双向数据和发送端路由已观察到，但有一侧尚未观察到明显声音。静音、无人说话也会如此；请双方轮流讲话验证。");

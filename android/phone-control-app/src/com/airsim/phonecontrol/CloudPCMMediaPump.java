@@ -24,9 +24,13 @@ final class CloudPCMMediaPump implements Closeable {
     private final AtomicBoolean started = new AtomicBoolean();
     private volatile long sendingSince, playingSince;
     private volatile PCMRelayTelemetry.Session telemetry;
+    private final PCMRelayTelemetry.Playout playout = new PCMRelayTelemetry.Playout();
+    private volatile boolean held;
+    private volatile long playoutEpoch;
     private volatile java.util.concurrent.atomic.AtomicLong diagnosticDown, diagnosticUp;
     void observe(PCMRelayTelemetry.Session session, java.util.concurrent.atomic.AtomicLong down, java.util.concurrent.atomic.AtomicLong up) {
         telemetry = session; diagnosticDown = down; diagnosticUp = up;
+        if (session != null && !receiveOnly) session.playout = playout;
     }
 
     CloudPCMMediaPump(InputStream capture, OutputStream playback, Sender sender,
@@ -51,14 +55,28 @@ final class CloudPCMMediaPump implements Closeable {
         if (!receiveOnly) executor.execute(() -> paced(false));
         executor.execute(this::watchdog);
     }
-    boolean receive(byte[] pcm) {
-        if (receiveOnly || !running.get() || pcm.length == 0 || pcm.length % 320 != 0) return false;
-        if (diagnosticUp != null) diagnosticUp.addAndGet(pcm.length); // Actual network PCM; exclude concealment/repeated playback.
-        long now = nowMillis();
-        for (int offset = 0; offset < pcm.length; offset += 320) {
-            incoming.offer(java.util.Arrays.copyOfRange(pcm, offset, offset + 320), now);
+    void setHeld(boolean value) {
+        synchronized (incoming) {
+            if (held == value) return;
+            held = value;
+            playoutEpoch++;
+            incoming.clear(); // never replay audio from before hold
         }
-        return true;
+    }
+    boolean receive(byte[] pcm) {
+        if (receiveOnly || pcm.length == 0 || pcm.length % 320 != 0) return false;
+        synchronized (incoming) {
+            if (held || !running.get()) return false;
+            long now = nowMillis();
+            for (int offset = 0; offset < pcm.length; offset += 320) {
+                for (int i = offset; i < offset + 320; ++i) {
+                    if (pcm[i] != 0) { playout.signalFrames++; break; }
+                }
+                incoming.offer(java.util.Arrays.copyOfRange(pcm, offset, offset + 320), now);
+            }
+            if (diagnosticUp != null) diagnosticUp.addAndGet(pcm.length);
+            return true;
+        }
     }
     private void capture() {
         byte[] frame = new byte[320];
@@ -79,15 +97,21 @@ final class CloudPCMMediaPump implements Closeable {
         long tick = System.nanoTime();
         try {
             while (running.get() && !Thread.currentThread().isInterrupted()) {
+                long epoch = playoutEpoch;
                 byte[] frame = (network ? outgoing : incoming).poll(nowMillis());
                 long startedAt = System.nanoTime();
                 if (frame != null && running.get()) {
                     if (network) {
                         sendingSince = System.nanoTime();
                         try { sender.send(frame); if (diagnosticDown != null) diagnosticDown.addAndGet(frame.length); } finally { sendingSince = 0; }
-                    } else {
+                    } else if (!held && epoch == playoutEpoch) {
+                        boolean original = !incoming.lastPollConcealed();
+                        if (original) playout.dequeuedFrames++;
                         playingSince = System.nanoTime();
-                        try { playback.write(frame); } finally { playingSince = 0; }
+                        try {
+                            playback.write(frame);
+                            if (original) playout.socketFrames++;
+                        } finally { playingSince = 0; }
                     }
                 }
                 tick = CloudPCMAudioQueue.nextTickNanos(tick, startedAt, System.nanoTime());
@@ -112,7 +136,9 @@ final class CloudPCMMediaPump implements Closeable {
                         + " tx_drop=" + outgoing.droppedFrames() + " rx_queue=" + incoming.size()
                         + " rx_target_ms=" + incoming.targetFrames() * 20
                         + " rx_drop=" + incoming.droppedFrames() + " underruns=" + incoming.underruns()
-                        + " concealed=" + incoming.concealedFrames());
+                        + " concealed=" + incoming.concealedFrames()
+                        + " held=" + held + " rx_signal=" + playout.signalFrames
+                        + " rx_dequeued=" + playout.dequeuedFrames + " pcm_socket_tx=" + playout.socketFrames);
                 lastStats = now;
             }
             LockSupport.parkNanos(100_000_000L);

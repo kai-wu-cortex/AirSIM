@@ -3,6 +3,18 @@ import XCTest
 @testable import AirSIM
 
 final class DeviceBrandTests: XCTestCase {
+    func testDevicePreviewDistinguishesCurrentLinksFromLastConfirmedRelay() {
+        let device = AndroidAgentPresentation(id: "current", deviceName: "工作手机", phoneNumber: nil,
+            agentKind: "standalone", cloudOnline: true, vowlanOnline: false, bluetoothOnline: true, isCurrent: true)
+        let links = device.transportStatuses(cloudEnabled: true)
+        XCTAssertEqual(links.map(\.title), ["VoWLAN", "VoBLE", L10n.t("云端")])
+        XCTAssertEqual(links.map(\.status), [L10n.t("离线"), L10n.t("在线"), L10n.t("上次在线")])
+        XCTAssertEqual(links.map(\.highlighted), [false, true, true])
+        let localOnly = device.transportStatuses(cloudEnabled: false)
+        XCTAssertEqual(localOnly.last?.status, L10n.t("关闭"))
+        XCTAssertEqual(localOnly.map(\.highlighted), [false, true, false])
+    }
+
     func testHardwareIdentityWinsOverDisplayName() {
         XCTAssertEqual(DeviceBrand.resolve(manufacturer: "HUAWEI", model: "BKL-AL20",
                                                   reportedName: "Samsung"), .huawei)

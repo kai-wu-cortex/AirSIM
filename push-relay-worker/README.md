@@ -268,11 +268,14 @@ DASHBOARD_TOKEN="replace-with-a-local-only-random-token"
 
 ## 5. 验证并部署
 
+先核对目标 Worker 的当前版本及 `migration_tag`。若生产环境已运行 `v4-remote-invites`，请沿用对应的 Cloudflare 部署配置，保留 `RemoteInviteMailbox` 导出、`INVITES` 绑定、现有注册范围和历史迁移记录。仓库的通用三项迁移模板仅覆盖通用 Relay。请勿对已有命名空间重放创建迁移。升级时同时核对该环境的后台通知类型，保留已有的普通文字提醒方式。
+
 先运行仓库测试和语法检查：
 
 ```sh
 npm test
 npm run check
+npm run test:runtime
 npx wrangler deploy --dry-run
 ```
 
@@ -291,7 +294,7 @@ curl --fail --show-error https://airsim-push.remotepilot.site/healthz
 预期响应类似：
 
 ```json
-{"ok":true,"service":"airsim-push-relay","version":"0.2.1"}
+{"ok":true,"service":"airsim-push-relay","version":"0.2.1","capabilities":{"agent_command_routing":1,"e2e_sms":1,"media_phase_stats":1}}
 ```
 
 Dashboard 页面位于 `/dashboard`。其 API 使用 Bearer token：
@@ -397,7 +400,22 @@ npx wrangler tail
 
 ### 云端通话单向无声排查
 
+可用 `GET /healthz` 的 `capabilities.media_phase_stats == 1` 核对本版统计能力。统计仅观察控制消息和二进制帧的长度及格式，不解析语音内容，不参与选路、接听或重试。
+
 Worker 和 ECS 自建版共用 `CallMediaSession`。按通话 UUID 前 8 位 `call_tag` 和时间关联 `call_control_trace`、`call_media_stats`。有媒体流量时约每 5 秒输出一次增量统计，媒体归属变更、连接断开或出错时补报当前窗口。计数仅保存在内存中，休眠或重启后会重置。
+
+- `carrier_phase` 取自当前 Agent 与通话 ID、UUID、代次匹配的控制消息。接通前为 `early`，接通为 `active`，明确保持为 `held`。新连接或缺失确认时为 `unknown`。旧 Agent 可能只报告接通，无法标出保持时间。
+- `uplink_observation` 只对已接通、有归属、窗口至少 4.5 秒且下行已入队至少 125 帧的窗口分类，其他情况为 `unclassified`。转发的字节和顺序保持不变，合包按实际帧数统计。
+
+| 观察值 | 含义与下一步 |
+| --- | --- |
+| `no_ingress` | 未收到有效上行。核对终端采集、发送完成回调与网络。 |
+| `rejected_or_invalid` | 检查媒体归属、帧尺寸和包头。 |
+| `missing_peer` / `send_failed` | 分别检查 Agent 是否连接、Relay 向 WebSocket 写入是否报错。 |
+| `sparse` | 上行帧数低于预期 50 帧/秒的 75%，对照 iPhone 队列积压及 Android N7。 |
+| `enqueued` | 上行已交给本地发送队列，仍需核对 [Android N7、N8 和实际听感](../docs/cloud-audio-buffer.md#云端上行与单向无声)。 |
+
+### 逐方向核对
 
 - `uplink` 指 iPhone 或 Watch 发往 Agent，`downlink` 指 Agent 发往客户端。`rx_frames` 和 `tx_frames` 分别统计 Relay 收到和成功交给本地 WebSocket 发送的 PCM 帧数。`rx_bytes` 和 `tx_bytes` 按每帧 320 字节计算，排除 ASPM 包头。静音帧也计数。接听前同时转发到多个终端时，发送数可高于接收数。
 - 若下行正常、上行 `packets` 为 0，检查客户端采集及网络。若有包但 `invalid` 非零，检查帧大小和包头。若收到有效 PCM 却没有转发，检查 `no_owner`（未取得归属）、`wrong_owner`（其他终端已接听）、`no_peer`（对端没连接）或 `write_failed`（本地发送失败）。

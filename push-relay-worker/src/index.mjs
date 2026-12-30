@@ -139,7 +139,8 @@ async function routeRequest(request, env) {
     }
   }
   if (request.method === "GET" && url.pathname === "/healthz") {
-    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1", capabilities:{agent_command_routing:1,e2e_sms:1} });
+    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1",
+      capabilities: { agent_command_routing: 1, e2e_sms: 1, media_phase_stats: 1 } });
   }
   const callConnect = url.pathname.match(/^\/v1\/calls\/([0-9a-f-]+)\/connect$/i);
   if (request.method === "GET" && callConnect) {
@@ -941,6 +942,19 @@ function mediaTraceTag(id) {
   return typeof id === "string" && UUID_PATTERN.test(id) ? id.slice(0, 8).toLowerCase() : "";
 }
 
+// Observe transport only. Ringback, short transitions and calls without an
+// explicit carrier signal must never count as missing caller speech.
+function uplinkObservation(stats, elapsed) {
+  if (stats.carrier_phase !== "active" || !stats.owner || elapsed < 4500
+      || stats.downlink.tx_frames < 125) return "unclassified";
+  const up = stats.uplink;
+  if (up.wrong_owner || up.invalid || up.no_owner) return "rejected_or_invalid";
+  if (!up.rx_frames) return "no_ingress";
+  if (up.no_peer) return "missing_peer";
+  if (up.write_failed) return "send_failed";
+  return up.rx_frames * 20 < elapsed * 0.75 ? "sparse" : "enqueued";
+}
+
 export class CallMediaSession {
   constructor(state, env) {
     this.state = state;
@@ -948,6 +962,8 @@ export class CallMediaSession {
     // A Durable Object is scoped to a single call. Counters are best effort
     // across hibernation; keep the media path free of timers and storage writes.
     this.mediaWindow = null;
+    this.carrierPhase = "unknown";
+    this.phaseAgent = null;
   }
 
   async fetch(request) {
@@ -980,7 +996,11 @@ export class CallMediaSession {
     });
     this.state.acceptWebSocket(server, [role]);
     if (inheritsOwnership) this.mediaStats(server.deserializeAttachment(), role).inherited++;
-    if (role === "agent") this.flushPendingControls(server);
+    if (role === "agent") {
+      this.resetCarrierPhase();
+      this.phaseAgent = server;
+      this.flushPendingControls(server);
+    }
     this.broadcastStatus("peer_connected", role);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -1005,6 +1025,7 @@ export class CallMediaSession {
       return;
     }
     const outbound = role === "agent" ? message : bindMediaOwner(message, role);
+    if (role === "agent" && !binary) this.observeCarrierPhase(socket, attachment, message, owner);
     const control = role === "agent" ? null : callControlMetadata(outbound);
     if (control) this.logControl("received", attachment, control);
     const peers = this.mediaPeers(role, owner);
@@ -1098,11 +1119,48 @@ export class CallMediaSession {
     return [...this.state.getWebSockets("watch"), ...this.state.getWebSockets("iphone")];
   }
 
+  // Only the authenticated Agent's matching identity can label a window.
+  // The label is best effort and never drives routing, ownership or controls.
+  observeCarrierPhase(socket, attachment, message, owner) {
+    if (this.phaseAgent && socket !== this.phaseAgent) return;
+    let control;
+    try { control = JSON.parse(message); } catch { return; }
+    if (!attachment.callID || !attachment.callUUID || typeof control?.call_uuid !== "string" || control.action != null
+        || control.call_uuid.toLowerCase() !== attachment.callUUID.toLowerCase()
+        || control.call_id !== attachment.callID || control.generation !== attachment.generation) return;
+    let phase;
+    if (control.status === "active") {
+      if (control.carrier_state != null && !["held", "active"].includes(control.carrier_state)) return;
+      phase = control.carrier_state === "held" ? "held" : "active";
+    } else if (["early_media", "early_media_ready_v1"].includes(control.status)
+        && this.carrierPhase === "unknown") {
+      phase = "early";
+    } else return;
+    if (phase === this.carrierPhase) return;
+    this.phaseAgent = socket;
+    const previous = this.mediaWindow;
+    if (previous && (previous.uplink.packets || previous.downlink.packets)) {
+      this.flushMediaStats("phase_changed");
+    }
+    this.carrierPhase = phase;
+    const next = this.mediaStats(attachment, owner);
+    next.carrier_phase = phase;
+    next.started = Date.now();
+  }
+
+  resetCarrierPhase(socket) {
+    if (socket && socket !== this.phaseAgent) return;
+    this.flushMediaStats("agent_changed");
+    this.phaseAgent = null;
+    this.carrierPhase = "unknown";
+  }
+
   mediaStats(attachment, owner) {
     if (this.mediaWindow && this.mediaWindow.owner !== owner) this.flushMediaStats("owner_changed");
     if (!this.mediaWindow) {
       this.mediaWindow = {
         started: Date.now(), call_tag: mediaTraceTag(attachment.callUUID),
+        carrier_phase: this.carrierPhase,
         owner, claimed: 0, inherited: 0, uplink: mediaCounters(), downlink: mediaCounters(),
       };
     }
@@ -1137,15 +1195,18 @@ export class CallMediaSession {
     if (!this.mediaWindow) return;
     const { started, ...summary } = this.mediaWindow;
     this.mediaWindow = null;
+    const elapsed = Math.max(0, Date.now() - started);
     console.log(JSON.stringify({
       event: "call_media_stats", stage, ...summary, owner: summary.owner || "none",
-      disconnected_role: disconnectedRole, elapsed_ms: Math.max(0, Date.now() - started),
+      disconnected_role: disconnectedRole, elapsed_ms: elapsed,
+      uplink_observation: uplinkObservation(summary, elapsed),
     }));
   }
 
   webSocketClose(socket, code, reason) {
     const role = socket.deserializeAttachment()?.role || "unknown";
     this.flushMediaStats("close", role);
+    if (role === "agent") this.resetCarrierPhase(socket);
     try { socket.close(code, reason); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }
@@ -1164,6 +1225,7 @@ export class CallMediaSession {
   webSocketError(socket) {
     const role = socket.deserializeAttachment()?.role || "unknown";
     this.flushMediaStats("error", role);
+    if (role === "agent") this.resetCarrierPhase(socket);
     try { socket.close(1011, "media relay error"); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }

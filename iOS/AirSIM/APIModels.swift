@@ -206,6 +206,16 @@ struct CloudAgentStatus: Decodable, Equatable, Sendable {
     let activeAgentID: String?
     let agents: [CloudAndroidAgent]
 
+    /// The top-level heartbeat can belong to a different phone. Older
+    /// single-phone Relays may not include a roster or an active Agent ID.
+    func online(for boundAgentID: String?) -> Bool {
+        guard let boundAgentID else { return cloudOnline }
+        if !agents.isEmpty {
+            return agents.first(where: { $0.agentID == boundAgentID })?.cloudOnline == true
+        }
+        return cloudOnline && (activeAgentID == nil || activeAgentID == boundAgentID)
+    }
+
     enum CodingKeys: String, CodingKey {
         case cloudOnline = "cloud_online"
         case agentVersion = "agent_version"

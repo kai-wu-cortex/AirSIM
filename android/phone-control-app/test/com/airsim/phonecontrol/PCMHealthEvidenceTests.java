@@ -3,6 +3,23 @@ package com.airsim.phonecontrol;
 public final class PCMHealthEvidenceTests {
     public static void main(String[] args) {
         startupFailureSurvivesCloseAndRetryUntilReady();
+        long[] time = {100};
+        var tx = new PCMHealthEvidence(() -> time[0]);
+        tx.observe("{\"event\":\"client_ready\"}");
+        tx.observe("{\"event\":\"pcm_stats\",\"uplink_bytes\":16000,\"uplink_nonzero_frames\":1,\"uplink_peak\":1200}");
+        time[0] += 5000;
+        tx.observe("{\"event\":\"pcm_stats\",\"uplink_bytes\":96000,\"uplink_nonzero_frames\":1,\"uplink_peak\":1200}");
+        check(tx.snapshot().contains("pcm_up_silent_ms=5000"), "old peak masked current silence");
+        tx.observe("{\"event\":\"voice_tx_recovery\",\"result\":\"exhausted\",\"error_code\":\"playback_write_stalled\"}");
+        check(tx.snapshot().contains("pcm_tx_recovery=exhausted") && tx.snapshot().contains("pcm_initialized=true"),
+                "TX fault destroyed RX evidence");
+        tx.observe("{\"event\":\"voice_tx_recovery\",\"result\":\"recovered\"}");
+        tx.observe("{\"event\":\"pcm_stats\",\"uplink_bytes\":96320,\"uplink_nonzero_frames\":2}");
+        check(tx.snapshot().contains("pcm_up_silent_ms=0") && tx.snapshot().contains("pcm_tx_recovery=recovered"),
+                "fresh signal did not recover");
+        tx.observe("{\"event\":\"audio_initializing\"}");
+        check(tx.snapshot().contains("pcm_up_silent_ms=-1") && tx.snapshot().contains("pcm_tx_recovery=none"),
+                "prior TX state leaked into a new session");
         var profiles = new PCMHealthEvidence();
         profiles.observe("{\"event\":\"handsfree\",\"result\":\"permission\"}");
         profiles.observe("{\"event\":\"audio_initializing\"}");

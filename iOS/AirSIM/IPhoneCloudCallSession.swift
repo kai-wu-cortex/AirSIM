@@ -26,6 +26,7 @@ enum CloudCallAudioState: Equatable, Sendable {
     case idle
     case connecting(attempt: Int, maximumAttempts: Int)
     case connected
+    case degraded(String)
     case failed(String)
 
     var isConnected: Bool { self == .connected }
@@ -79,6 +80,8 @@ enum CloudMediaHealthIssue: String, Equatable, Sendable {
     case downlinkStalled = "downlink_stalled"
     case downlinkSilent = "downlink_silent"
     case uplinkStalled = "uplink_stalled"
+    case uplinkSilent = "uplink_silent"
+    case uplinkSparse = "uplink_sparse"
 }
 
 enum CloudMediaHealthDecision: Equatable, Sendable {
@@ -110,12 +113,20 @@ struct CloudMediaHealthTracker: Sendable {
     private static let audiblePeakThreshold = 32
 
     private var windowStartedAt: Date
+    private var uplinkStartedAt: Date
+    private var uplinkFailureAt: Date?
+    private var lastSignalAt: Date?
+    // Half-second counters only. Never retain samples or use a lifetime peak
+    // to judge a microphone that became silent part way through the call.
+    private var recentUplink: [(bucket: Int, frames: Int)] = []
+    private(set) var uplinkWarning: CloudMediaHealthIssue?
     private var consecutiveSilentFrames = 0
     private let maximumRebuilds: Int
     private(set) var snapshot = CloudMediaHealthSnapshot()
 
     init(startedAt: Date, maximumRebuilds: Int = 3) {
         windowStartedAt = startedAt
+        uplinkStartedAt = startedAt
         self.maximumRebuilds = max(0, maximumRebuilds)
     }
 
@@ -143,11 +154,57 @@ struct CloudMediaHealthTracker: Sendable {
     }
 
     mutating func recordUplink(bytes: Int, peak: Int, at timestamp: Date) {
-        guard bytes > 0 else { return }
+        guard bytes > 0, timestamp >= uplinkStartedAt,
+              timestamp >= (snapshot.lastUplinkAt ?? uplinkStartedAt) else { return }
+        let bucket = Int(timestamp.timeIntervalSince(uplinkStartedAt) * 2)
+        if recentUplink.last?.bucket != bucket {
+            recentUplink.removeAll { $0.bucket < bucket - 8 }
+            recentUplink.append((bucket, 0))
+        }
+        recentUplink[recentUplink.count - 1].frames += max(1, bytes / 320)
+        if peak > 0 {
+            lastSignalAt = timestamp
+            if let failure = uplinkFailureAt, timestamp > failure { uplinkFailureAt = nil }
+        }
         snapshot.lastUplinkAt = timestamp
         snapshot.uplinkBytes &+= UInt64(bytes)
         snapshot.uplinkFrames &+= UInt64(max(1, bytes / 320))
         snapshot.uplinkPeak = max(snapshot.uplinkPeak, peak)
+    }
+
+    mutating func markUplinkFailed(at timestamp: Date) -> Bool {
+        guard uplinkFailureAt == nil else { return false }
+        uplinkFailureAt = timestamp
+        snapshot.lastIssue = .uplinkStalled
+        return true
+    }
+
+    func presentation(_ transport: CloudCallAudioState, muted: Bool = false, held: Bool = false) -> CloudCallAudioState {
+        guard transport == .connected else { return transport }
+        if held { return .degraded("通话保持中") }
+        if uplinkFailureAt != nil { return .failed("云端上行未恢复，已停止自动重试") }
+        if muted { return transport }
+        if snapshot.lastUplinkAt == nil { return .degraded("正在确认云端上行") }
+        switch uplinkWarning {
+        case .uplinkSilent: return .degraded("上行持续无声，请检查麦克风")
+        case .uplinkSparse: return .degraded("上行音频帧不足，声音可能断续")
+        default: return transport
+        }
+    }
+
+    mutating func updateUplinkQuality(at now: Date, muted: Bool = false, held: Bool = false) {
+        uplinkWarning = nil
+        guard !muted, !held, let last = snapshot.lastUplinkAt,
+              now.timeIntervalSince(last) < Self.stallInterval,
+              now.timeIntervalSince(uplinkStartedAt) >= 4 else { return }
+        let bucket = Int(now.timeIntervalSince(uplinkStartedAt) * 2)
+        let frames = recentUplink.reduce(0) { count, item in
+            count + (item.bucket >= bucket - 8 && item.bucket < bucket ? item.frames : 0)
+        }
+        // Four complete seconds of 20ms frames. Silence alone is advisory,
+        // never a reason to rebuild a live call or change the mute state.
+        if frames < 150 { uplinkWarning = .uplinkSparse }
+        else if now.timeIntervalSince(lastSignalAt ?? uplinkStartedAt) >= 4 { uplinkWarning = .uplinkSilent }
     }
 
     mutating func recordRoute(_ route: String) {
@@ -155,14 +212,15 @@ struct CloudMediaHealthTracker: Sendable {
         snapshot.audioRoute = normalized.isEmpty ? "unknown" : normalized
     }
 
-    func evaluate(at timestamp: Date) -> CloudMediaHealthDecision {
+    func evaluate(at timestamp: Date, muted: Bool = false, held: Bool = false) -> CloudMediaHealthDecision {
+        guard !held else { return .none }
         let issue: CloudMediaHealthIssue?
         let lastDownlink = snapshot.lastDownlinkAt ?? windowStartedAt
         if timestamp.timeIntervalSince(lastDownlink) >= Self.stallInterval {
             issue = .downlinkStalled
         } else {
-            let lastUplink = snapshot.lastUplinkAt ?? windowStartedAt
-            issue = snapshot.lastDownlinkAt != nil &&
+            let lastUplink = snapshot.lastUplinkAt ?? uplinkStartedAt
+            issue = !muted && snapshot.lastDownlinkAt != nil &&
                 timestamp.timeIntervalSince(lastUplink) >= Self.stallInterval
                 ? .uplinkStalled
                 : nil
@@ -178,6 +236,14 @@ struct CloudMediaHealthTracker: Sendable {
         windowStartedAt = timestamp
         consecutiveSilentFrames = 0
         snapshot.lastDownlinkAt = nil
+        beginUplinkWindow(at: timestamp)
+    }
+
+    mutating func beginUplinkWindow(at timestamp: Date) {
+        uplinkStartedAt = timestamp
+        recentUplink.removeAll(keepingCapacity: true)
+        lastSignalAt = nil
+        uplinkWarning = nil
         snapshot.lastUplinkAt = nil
     }
 
@@ -264,6 +330,7 @@ struct CloudPCMUplinkSendQueue {
     private var pending: [(pcm: Data, capturedAt: TimeInterval)] = []
     private var lastSendAt: TimeInterval?
     private var nextDeadline: TimeInterval?
+    private var slowCompletion = false
     private(set) var inFlightAt: TimeInterval?
     private(set) var droppedPackets: UInt64 = 0
     var pendingPackets: Int { pending.count }
@@ -277,7 +344,7 @@ struct CloudPCMUplinkSendQueue {
         }
     }
 
-    mutating func next(at now: TimeInterval) -> Data? {
+    mutating func next(at now: TimeInterval, maximumFrames: Int = 1) -> Data? {
         guard inFlightAt == nil else { return nil }
         while let first = pending.first, now - first.capturedAt > 0.25 {
             pending.removeFirst()
@@ -291,10 +358,23 @@ struct CloudPCMUplinkSendQueue {
         nextDeadline = (now - deadline > 0.003 ? now : deadline) + 0.020
         lastSendAt = now
         inFlightAt = now
-        return pending.removeFirst().pcm
+        // Only a peer that advertises a paced PCM receiver may receive
+        // multiple frames. A fast connection keeps sending 20 ms packets.
+        let count = slowCompletion ? min(pending.count, max(1, min(maximumFrames, 4))) : 1
+        var data = pending.removeFirst().pcm
+        for _ in 1..<count { data.append(pending.removeFirst().pcm) }
+        return data
     }
 
-    mutating func complete() { inFlightAt = nil }
+    mutating func complete(at now: TimeInterval? = nil) {
+        if let now, let start = inFlightAt { slowCompletion = now - start >= 0.020 }
+        inFlightAt = nil
+    }
+
+    mutating func discardPending() {
+        droppedPackets &+= UInt64(pending.count)
+        pending.removeAll(keepingCapacity: true)
+    }
 }
 
 struct CloudPCMBufferedFrame {
@@ -532,6 +612,7 @@ final class CloudCallMediaBinding {
     let answer: CloudCallControlEnvelope
     let recordingTap = CallRecordingTap()
     var isMuted: Bool
+    var carrierHeld = false
     var uplinkRecovery = CloudUplinkRecovery()
     var acknowledged = false
     var abandoned = false
@@ -612,8 +693,19 @@ struct CloudPCMControlMessage: Equatable, Sendable {
     let downlinkPeak: UInt64?
     /// Which side a Relay `peer_connected` event is about ("agent" is Android).
     var role: String? = nil
+    var carrierState: String? = nil
+    var uplinkBundleFrames: Int? = nil
+
+    func uplinkFrameLimit(callID: String, uuid: UUID, generation: UInt64) -> Int {
+        guard status == "active", action == nil,
+              exactlyMatches(callID: callID, uuid: uuid, generation: generation),
+              let count = uplinkBundleFrames, (1...4).contains(count) else { return 1 }
+        return count
+    }
 
     private struct Payload: Decodable {
+        let carrierState: String?
+        let uplinkBundleFrames: Int?
         let status: String?
         let event: String?
         let role: String?
@@ -630,6 +722,8 @@ struct CloudPCMControlMessage: Equatable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case status, event, message, role
+            case carrierState = "carrier_state"
+            case uplinkBundleFrames = "uplink_bundle_frames"
             case action, generation
             case callID = "call_id"
             case callUUID = "call_uuid"
@@ -657,7 +751,9 @@ struct CloudPCMControlMessage: Equatable, Sendable {
             downlinkBytes: payload.downlinkBytes,
             downlinkFrames: payload.downlinkFrames,
             downlinkPeak: payload.downlinkPeak,
-            role: payload.role
+            role: payload.role,
+            carrierState: payload.carrierState,
+            uplinkBundleFrames: payload.uplinkBundleFrames
         )
     }
 
@@ -1036,6 +1132,17 @@ final class IPhoneCloudCallSession {
     private(set) var call: IncomingVoIPCall?
     private(set) var answered = false
     private(set) var lifecycleState: CallLifecycleState = .idle
+    // Playback and Agent stats describe RX only. Every path to the status
+    // badge (including an already-running graph) goes through the TX gate.
+    private var transportAudioState: CloudCallAudioState = .idle {
+        didSet { refreshAudioState() }
+    }
+    private var carrierHeld: Bool { mediaBinding?.carrierHeld == true }
+    private func refreshAudioState() {
+        let state = mediaHealthTracker?.presentation(transportAudioState, muted: isMuted, held: carrierHeld)
+            ?? transportAudioState
+        if audioState != state { audioState = state }
+    }
     private(set) var audioState: CloudCallAudioState = .idle {
         didSet {
             guard audioState != oldValue else { return }
@@ -1158,6 +1265,18 @@ final class IPhoneCloudCallSession {
                           session.lifecycleState == .connecting || session.lifecycleState == .active else { return }
                     session.confirmAnswer()
                     if status == "active" {
+                        if control.exactlyMatches(callID: call.callID, uuid: call.uuid, generation: call.generation),
+                           control.action == nil {
+                            session.media.configureUplink(limit: control.uplinkFrameLimit(
+                                callID: call.callID, uuid: call.uuid, generation: call.generation), connection: connection)
+                            let held = control.carrierState == "held"
+                            if session.carrierHeld != held {
+                                session.mediaBinding?.carrierHeld = held
+                                session.media.setMuted(held || session.isMuted)
+                                session.mediaHealthTracker?.beginDuplexWindow(at: Date())
+                                session.publishMediaHealth()
+                            }
+                        }
                         session.earlyMediaReady = false
                         if session.lifecycleState != .active {
                             // Fence any pending ringback retry, not an incoming call's existing duplex graph.
@@ -1171,6 +1290,7 @@ final class IPhoneCloudCallSession {
                           control.reportsUplinkStall(for: binding.answer, state: session.lifecycleState) else { return }
                     session.recoverUplink(remote: true)
                 case "agent_ready":
+                    session.media.configureUplink(limit: 1, connection: connection)
                     if session.answered, let answer = session.mediaBinding?.takeAnswer(for: .agentReady) {
                         session.media.sendControl(answer)
                     }
@@ -1187,13 +1307,13 @@ final class IPhoneCloudCallSession {
                     CallKitController.shared.reportCurrentCallEnded(reason: .remoteEnded)
                     session.stop()
                 case "pcm_recovering":
-                    session.audioState = .connecting(
+                    session.transportAudioState = .connecting(
                         attempt: 1,
                         maximumAttempts: CloudCallRetryPolicy.reconnectDelays.count
                     )
                 case "pcm_stats":
                     if (control.downlinkBytes ?? 0) > 0, session.media.graphMode == .duplex {
-                        session.audioState = .connected
+                        session.transportAudioState = .connected
                     }
                 default:
                     break
@@ -1208,7 +1328,7 @@ final class IPhoneCloudCallSession {
                     session.onEarlyPlayback?()
                 }
                 if session.media.isCurrentConnection(connection), session.hasActiveCall, session.media.graphMode == .duplex {
-                    session.audioState = .connected
+                    session.transportAudioState = .connected
                 }
                 // Voice arriving is proof of connection even if ACTIVE was lost in a reconnect.
                 if session.media.isCurrentConnection(connection), let call = session.call {
@@ -1230,11 +1350,11 @@ final class IPhoneCloudCallSession {
                 session.publishMediaHealth()
             }
         }
-        media.onUplinkFrame = { bytes, peak, connection in
+        media.onUplinkFrame = { bytes, peak, connection, generation, completedAt in
             Task { @MainActor in
                 let session = IPhoneCloudCallSession.shared
-                guard session.call != nil, session.media.isCurrentConnection(connection) else { return }
-                session.mediaHealthTracker?.recordUplink(bytes: bytes, peak: peak, at: Date())
+                guard session.call != nil, session.media.isCurrentUplink(connection, generation: generation) else { return }
+                session.mediaHealthTracker?.recordUplink(bytes: bytes, peak: peak, at: completedAt)
                 session.publishMediaHealth()
             }
         }
@@ -1269,7 +1389,7 @@ final class IPhoneCloudCallSession {
         call = incoming
         answered = true
         emitLifecycle(.connecting, source: .callKit)
-        audioState = .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.audioDelays.count)
+        transportAudioState = .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.audioDelays.count)
         if callChanged { carrierEarlyMediaEnabled = CarrierRingbackPreference.isEnabled(); earlyMediaReady = false; earlyPlaybackNotified = false; earlyMediaUnavailable = false }
         if callChanged || mediaHealthTracker == nil {
             mediaHealthTracker = CloudMediaHealthTracker(startedAt: Date(), maximumRebuilds: 3)
@@ -1522,7 +1642,7 @@ final class IPhoneCloudCallSession {
         guard canAttemptAudio, target != .stopped, media.graphMode != target else { return }
         Task { await AgentVerboseTraceRecorder.shared.recordAudioStartup(phase: "phone_start") }
         let receiveOnly = target == .receiveOnly
-        try media.startAudio(receiveOnly: receiveOnly, muted: isMuted,
+        try media.startAudio(receiveOnly: receiveOnly, muted: isMuted || carrierHeld,
                              recordingTap: receiveOnly ? nil : mediaBinding?.recordingTap)
         if !receiveOnly {
             mediaHealthTracker?.beginDuplexWindow(at: Date())
@@ -1541,7 +1661,7 @@ final class IPhoneCloudCallSession {
             // An engine can run with zero received PCM. Do not erase a pending
             // answer failure or claim connected merely because the graph exists.
             if targetGraph == .duplex {
-                if media.hasReceivedDownlink { audioState = .connected }
+                if media.hasReceivedDownlink { transportAudioState = .connected }
                 startMediaHealthMonitoring()
             }
             traceAudio(phase: "already_running", title: "iPhone 云端音频已在运行")
@@ -1558,7 +1678,7 @@ final class IPhoneCloudCallSession {
                 guard !Task.isCancelled, canAttemptAudio, targetGraph != .stopped else { return }
                 if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
                 guard !Task.isCancelled, canAttemptAudio, targetGraph != .stopped else { return }
-                audioState = .connecting(attempt: index + 1, maximumAttempts: delays.count)
+                transportAudioState = .connecting(attempt: index + 1, maximumAttempts: delays.count)
                 guard isPrepared else { continue }
                 traceAudio(
                     phase: "start_attempt",
@@ -1567,7 +1687,7 @@ final class IPhoneCloudCallSession {
                 )
                 do {
                     try startAudio()
-                    audioState = media.graphMode == .duplex && media.hasReceivedDownlink
+                    transportAudioState = media.graphMode == .duplex && media.hasReceivedDownlink
                         ? .connected
                         : .connecting(attempt: index + 1, maximumAttempts: delays.count)
                     traceAudio(
@@ -1587,12 +1707,12 @@ final class IPhoneCloudCallSession {
                     )
                     guard CloudCallRetryPolicy.shouldRetryAudio(after: error),
                           index + 1 < delays.count else {
-                        audioState = .failed(error.localizedDescription)
+                        transportAudioState = .failed(error.localizedDescription)
                         return
                     }
                 }
             }
-            audioState = .failed("云端 PCM 多次启动失败，请检查麦克风与网络")
+            transportAudioState = .failed("云端 PCM 多次启动失败，请检查麦克风与网络")
         }
     }
 
@@ -1634,15 +1754,18 @@ final class IPhoneCloudCallSession {
         mediaHealthTask?.cancel()
         mediaHealthTask = nil
         media.stopAudio()
-        audioState = hasActiveCall
+        transportAudioState = hasActiveCall
             ? .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.audioDelays.count)
             : .idle
     }
     @discardableResult
     func setMuted(_ muted: Bool) -> Bool {
         guard answered, let binding = mediaBinding else { return false }
+        guard binding.isMuted != muted else { return true }
         binding.isMuted = muted
-        media.setMuted(muted)
+        media.setMuted(muted || carrierHeld)
+        mediaHealthTracker?.beginUplinkWindow(at: Date())
+        publishMediaHealth()
         return true
     }
 
@@ -1671,7 +1794,7 @@ final class IPhoneCloudCallSession {
         earlyPlaybackNotified = false; earlyMediaUnavailable = false
         mediaBinding?.recordingTap.finish()
         mediaBinding = nil
-        audioState = .idle
+        transportAudioState = .idle
         mediaHealthTracker = nil
         mediaHealthSnapshot = CloudMediaHealthSnapshot()
     }
@@ -1731,7 +1854,7 @@ final class IPhoneCloudCallSession {
                 media.sendControl(answer)
             }
             guard answered, !binding.acknowledged, mediaBinding === binding else { return }
-            audioState = .failed("模块未确认接听，正在等待 Agent 控制通道恢复")
+            transportAudioState = .failed("模块未确认接听，正在等待 Agent 控制通道恢复")
         }
     }
 
@@ -1754,7 +1877,7 @@ final class IPhoneCloudCallSession {
     }
 
     private func recoverUplink(remote: Bool) {
-        guard canAttemptAudio, shouldMonitorMedia, let binding = mediaBinding,
+        guard canAttemptAudio, shouldMonitorMedia, !isMuted, !carrierHeld, let binding = mediaBinding,
               audioRetryTask == nil, reconnectTask == nil else { return }
         let sentRecently = mediaHealthSnapshot.lastUplinkAt.map {
             Date().timeIntervalSince($0) < CloudMediaHealthTracker.stallInterval
@@ -1784,7 +1907,7 @@ final class IPhoneCloudCallSession {
             mediaHealthTracker = CloudMediaHealthTracker(startedAt: Date(), maximumRebuilds: 3)
         }
         guard mediaHealthTracker?.beginRebuild(for: issue, at: Date()) == true else {
-            audioState = .failed("云端媒体已完成 3 次重建，停止自动重试")
+            transportAudioState = .failed("云端媒体已完成 3 次重建，停止自动重试")
             publishMediaHealth()
             traceMediaHealth(issue: issue, phase: "rebuild_exhausted", call: call, isFailure: true)
             return
@@ -1808,18 +1931,28 @@ final class IPhoneCloudCallSession {
             defer { if mediaHealthID == id { mediaHealthTask = nil } }
             while !Task.isCancelled, shouldMonitorMedia {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled, shouldMonitorMedia, canAttemptAudio,
-                      let decision = mediaHealthTracker?.evaluate(at: Date()) else { continue }
+                let now = Date()
+                guard !Task.isCancelled, mediaHealthID == id, shouldMonitorMedia, canAttemptAudio,
+                      let decision = mediaHealthTracker?.evaluate(at: now, muted: isMuted, held: carrierHeld) else { continue }
+                let warning = mediaHealthTracker?.uplinkWarning
+                mediaHealthTracker?.updateUplinkQuality(at: now, muted: isMuted, held: carrierHeld)
+                if warning != mediaHealthTracker?.uplinkWarning {
+                    refreshAudioState()
+                    if let issue = mediaHealthTracker?.uplinkWarning, let call {
+                        traceMediaHealth(issue: issue, phase: "uplink_quality", call: call)
+                    }
+                }
                 switch decision {
                 case .none:
                     continue
-                case .rebuild(.uplinkStalled):
-                    if mediaBinding?.uplinkRecovery.exhausted == true {
-                        audioState = .failed("云端上行未恢复，已停止自动重试")
+                case .rebuild(.uplinkStalled), .failed(.uplinkStalled):
+                    if mediaBinding?.uplinkRecovery.exhausted == true || decision == .failed(.uplinkStalled) {
+                        guard mediaHealthTracker?.markUplinkFailed(at: now) == true else { continue }
+                        publishMediaHealth()
                         if let call {
                             traceMediaHealth(issue: .uplinkStalled, phase: "uplink_exhausted", call: call, isFailure: true)
                         }
-                        return
+                        continue
                     }
                     recoverUplink(remote: false)
                     // If still cooling down, check again on the next tick.
@@ -1828,7 +1961,7 @@ final class IPhoneCloudCallSession {
                     requestMediaRebuild(issue)
                     return
                 case let .failed(issue):
-                    audioState = .failed("云端媒体质量异常：\(issue.rawValue)")
+                    transportAudioState = .failed("云端媒体质量异常：\(issue.rawValue)")
                     if let call {
                         traceMediaHealth(issue: issue, phase: "failed", call: call, isFailure: true)
                     }
@@ -1839,6 +1972,7 @@ final class IPhoneCloudCallSession {
     }
 
     private func publishMediaHealth() {
+        refreshAudioState()
         mediaHealthSnapshot = mediaHealthTracker?.snapshot ?? CloudMediaHealthSnapshot()
     }
 
@@ -1874,7 +2008,7 @@ final class IPhoneCloudCallSession {
         guard reconnectTask == nil, let call, answered,
               let url = call.authenticatedMediaURL else { return }
         stopAudio()
-        audioState = .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.reconnectDelays.count)
+        transportAudioState = .connecting(attempt: 1, maximumAttempts: CloudCallRetryPolicy.reconnectDelays.count)
         let id = UUID()
         reconnectID = id
         reconnectTask = Task { @MainActor [weak self] in
@@ -1886,7 +2020,7 @@ final class IPhoneCloudCallSession {
                 isCurrent: { self.call?.uuid == call.uuid && self.answered && self.reconnectID == id
                     && self.mediaBinding?.abandoned == false },
                 connect: { index in
-                    self.audioState = .connecting(attempt: index + 1, maximumAttempts: delays.count)
+                    self.transportAudioState = .connecting(attempt: index + 1, maximumAttempts: delays.count)
                     self.answerRetryTask?.cancel()
                     self.mediaBinding?.beginSocket()
                     self.media.stop()
@@ -1895,7 +2029,7 @@ final class IPhoneCloudCallSession {
                     self.scheduleAnswerConfirmation()
                     self.startAudioWithRetry()
                 }, failed: { error in
-                    self.audioState = .failed(error.localizedDescription)
+                    self.transportAudioState = .failed(error.localizedDescription)
                     if issue == .uplinkStalled {
                         self.media.stop()
                         self.traceMediaHealth(issue: issue, phase: "uplink_reconnect_failed", call: call, isFailure: true)
@@ -1979,6 +2113,14 @@ final class CloudAudioRouteRecovery {
 
 /// Counts completed socket writes in one trace interval. No audio is retained.
 struct CloudUplinkWindow {
+    private(set) var maximumCompletionMS = 0
+    private(set) var slowCompletions = 0
+    private(set) var maximumBacklog = 0
+    mutating func completed(seconds: TimeInterval, backlog: Int) {
+        maximumCompletionMS = max(maximumCompletionMS, Int(seconds * 1000))
+        if seconds > 0.020 { slowCompletions += 1 }
+        maximumBacklog = max(maximumBacklog, backlog)
+    }
     private(set) var capturedFrames = 0
     private(set) var frames = 0
     private(set) var nonzeroFrames = 0
@@ -1998,13 +2140,24 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
     var onControl: ((CloudPCMControlMessage, UUID) -> Void)?
     var onDownlinkPlayback: ((UUID) -> Void)?
     var onDownlinkFrame: ((_ bytes: Int, _ peak: Int, _ jitterBufferFrames: Int, _ droppedFrames: Int, _ connection: UUID) -> Void)?
-    var onUplinkFrame: ((_ bytes: Int, _ peak: Int, _ connection: UUID) -> Void)?
+    var onUplinkFrame: ((_ bytes: Int, _ peak: Int, _ connection: UUID, _ generation: UUID, _ completedAt: Date) -> Void)?
 
     private let queue = DispatchQueue(label: "com.example.airsim.iphone-cloud-media", qos: .userInteractive)
     private var webSocket: URLSessionWebSocketTask?
     private var relayLease: RelayEgressGate.Lease?
     private var connectionID = UUID()
     func isCurrentConnection(_ id: UUID) -> Bool { queue.sync { connectionID == id } }
+    func isCurrentUplink(_ id: UUID, generation: UUID) -> Bool {
+        queue.sync { !stopped && connectionID == id && uplinkGeneration == generation }
+    }
+    func configureUplink(limit: Int, connection: UUID) {
+        queue.async { [weak self] in
+            guard let self, connectionID == connection else { return }
+            uplinkFrameLimit = limit
+        }
+    }
+    private var uplinkFrameLimit = 1
+    private var previousDroppedPackets: UInt64 = 0
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var encoder: IPhoneCloudVoicePCMEncoder?
@@ -2123,6 +2276,7 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
                 stopped = false
                 relayLease = lease
                 connectionID = UUID()
+                uplinkFrameLimit = 1
                 // Bound each attempt: the default 60 s handshake timeout kept a dead
                 // Relay looking like "connecting" for minutes.
                 let socket = URLSession(configuration: .ephemeral)
@@ -2258,8 +2412,11 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
 
     func setMuted(_ muted: Bool) {
         queue.async { [weak self] in
-            self?.muted = muted
-            self?.encoder?.setMuted(muted)
+            guard let self, self.muted != muted else { return }
+            self.muted = muted
+            encoder?.setMuted(muted)
+            uplinkBuffer.removeAll(keepingCapacity: true)
+            uplinkSender.discardPending()
         }
     }
 
@@ -2342,11 +2499,15 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
                 }
             }
         if !receiveOnly {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in self?.pumpUplink() }
-        uplinkTimer = timer
-        timer.resume()
+            let generation = uplinkGeneration
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in
+                guard let self, self.uplinkGeneration == generation else { return }
+                self.pumpUplink()
+            }
+            uplinkTimer = timer
+            timer.resume()
         }
         let playbackTimer = DispatchSource.makeTimerSource(queue: queue)
         playbackTimer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
@@ -2373,6 +2534,7 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
         playbackTimer?.cancel()
         playbackTimer = nil
         uplinkSender = CloudPCMUplinkSendQueue()
+        previousDroppedPackets = 0
         uplinkBuffer.removeAll(keepingCapacity: false)
         if captureInstalled { engine?.inputNode.removeTap(onBus: 0) }
         captureInstalled = false
@@ -2449,8 +2611,10 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !stopped, !receiveOnly, uplinkGeneration == generation else { return }
             // A congested socket can still have frames from before the user tapped Record.
-            recordingTap?.append(data, side: .uplink, at: capturedAt)
-            uplinkBuffer.append(data)
+            // A capture callback may have been encoded just before the user muted.
+            let pcm = muted ? Data(count: data.count) : data
+            recordingTap?.append(pcm, side: .uplink, at: capturedAt)
+            uplinkBuffer.append(pcm)
             while uplinkBuffer.count >= 320 {
                 let frame = Data(uplinkBuffer.prefix(320))
                 uplinkBuffer.removeFirst(320)
@@ -2478,12 +2642,18 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
                 "tx_peak": String(uplinkWindow.peak),
                 "tx_queue": String(uplinkSender.pendingPackets),
                 "tx_drop": String(uplinkSender.droppedPackets),
+                "tx_drop_delta": String(uplinkSender.droppedPackets &- previousDroppedPackets),
+                "tx_slow_completions": String(uplinkWindow.slowCompletions),
+                "tx_max_completion_ms": String(uplinkWindow.maximumCompletionMS),
+                "tx_max_backlog": String(uplinkWindow.maximumBacklog),
+                "tx_bundle_limit": String(uplinkFrameLimit),
                 "rx_queue": String(jitterBuffer.bufferedFrameCount),
                 "rx_target_ms": String(jitterBuffer.targetFrameCount * 20),
                 "rx_drop": String(jitterBuffer.droppedFrameCount),
                 "underruns": String(jitterBuffer.underrunCount),
                 "concealed": String(jitterBuffer.concealedFrameCount),
             ]
+            previousDroppedPackets = uplinkSender.droppedPackets
             uplinkWindow = CloudUplinkWindow()
             Task {
                 await AgentVerboseTraceRecorder.shared.recordEvent(
@@ -2496,8 +2666,9 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
             failSocket(socket)
             return
         }
-        guard let frame = uplinkSender.next(at: now) else { return }
+        guard let frame = uplinkSender.next(at: now, maximumFrames: uplinkFrameLimit) else { return }
         let generation = uplinkGeneration
+        let sentMuted = muted
         socket.send(.data(frame)) { [weak self, weak socket] error in
             guard let self, let socket else { return }
             self.queue.async {
@@ -2507,10 +2678,21 @@ private final class IPhoneCloudCallMediaBridge: @unchecked Sendable {
                     self.failSocket(socket)
                     return
                 }
-                self.uplinkSender.complete()
-                let peak = Self.peak(of: frame)
-                self.uplinkWindow.record(peak: peak)
-                self.onUplinkFrame?(frame.count, peak, self.connectionID)
+                let completed = ProcessInfo.processInfo.systemUptime
+                self.uplinkSender.complete(at: completed)
+                self.uplinkWindow.completed(seconds: completed - now, backlog: self.uplinkSender.pendingPackets)
+                var peak = 0
+                for offset in stride(from: 0, to: frame.count, by: 320) {
+                    let value = Self.peak(of: frame[offset..<(offset + 320)])
+                    self.uplinkWindow.record(peak: value)
+                    peak = max(peak, value)
+                }
+                if sentMuted == self.muted {
+                    self.onUplinkFrame?(frame.count, peak, self.connectionID, generation, Date())
+                }
+                // Completion can miss a 20ms tick by only 1ms. Try immediately;
+                // next() still enforces pacing, expiry, and one ordered send at a time.
+                if self.uplinkSender.pendingPackets > 0 { self.pumpUplink() }
             }
         }
     }

@@ -415,12 +415,12 @@ public final class PhoneAudioBridge {
                 phase[0] = "select_playback_format";
                 PCMPlaybackProfile selected = selectPlayback(target.sink(), redmi9);
                 phase[0] = "create_playback";
-                PlaybackEndpoint endpoint = openPlayback(attributeBuilder.build(), selected, redmi9);
+                AudioAttributes attributes = attributeBuilder.build();
+                PlaybackEndpoint endpoint = openPlayback(attributes, selected, redmi9);
                 final PCMPlaybackProfile profile = endpoint.profile();
                 final AudioTrack track = endpoint.track();
-                try (AudioEndpointLease playback = new AudioEndpointLease(() -> {
-                        if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.stop();
-                    }, track::release)) {
+                try (var playback = new UplinkPlayback(track, target, () -> createPlayback(attributes, profile),
+                        started, System::nanoTime)) {
                     phase[0] = "bind_uplink_route";
                     if (!target.bind(track)) {
                         throw new IllegalStateException("Android Telephony Tx route was rejected");
@@ -460,8 +460,7 @@ public final class PhoneAudioBridge {
                     emit(started, "client_ready", Map.of("result", "audio_initialized", "route_verified", false));
 
                     phase[0] = "stream_audio";
-                    pump(client, started, stats, recorder, track, playbackRoute, input, profile,
-                            redmi9 || fallbackRx != null, redmi9 || profile.converted());
+                    pump(client, started, stats, recorder, playback, input, profile, redmi9 || fallbackRx != null);
                 }
             }
         } catch (Exception | LinkageError error) {
@@ -470,9 +469,9 @@ public final class PhoneAudioBridge {
     }
 
     private static void pump(Socket client, long started, BridgeStats stats,
-            AudioRecord recorder, AudioTrack track, PlaybackRoute playbackRoute,
+            AudioRecord recorder, UplinkPlayback playback,
             TelephonyDownlinkProfile input, PCMPlaybackProfile profile,
-            boolean strictRx, boolean strictTx) throws InterruptedException {
+            boolean strictRx) throws InterruptedException {
         AtomicBoolean running = new AtomicBoolean(true);
         Runnable stop = () -> {
             if (running.compareAndSet(true, false)) {
@@ -486,7 +485,7 @@ public final class PhoneAudioBridge {
             () -> captureDownlink(recorder, strictRx, client, stats, running, stop, false, input),
             "airsim-phone-downlink");
         Thread uplink = new Thread(
-            () -> playUplink(track, playbackRoute, strictTx, profile, client, started, stats, running, stop),
+            () -> playUplink(playback, profile, client, started, stats, running, stop),
             "airsim-phone-uplink");
         Thread reporter = new Thread(
             () -> reportStats(started, stats, running, strictRx ? null : recorder),
@@ -520,9 +519,11 @@ public final class PhoneAudioBridge {
                     "playback_rate", profile.rate(), "playback_channels", profile.channels()));
             BridgeProtocol.writeReady(client.getOutputStream());
             emit(started, "client_ready", Map.of("result", "audio_initialized", "route_verified", false));
-            pump(client, started, stats, session.record(), session.track(), route,
+            var playback = new UplinkPlayback(session.track(), new PlaybackTarget(route, null),
+                    null, started, System::nanoTime);
+            pump(client, started, stats, session.record(), playback,
                     new TelephonyDownlinkProfile(SAMPLE_RATE, BridgeProtocol.FRAME_BYTES),
-                    profile, true, true);
+                    profile, true);
             return true;
         }
     }
@@ -661,9 +662,7 @@ public final class PhoneAudioBridge {
     }
 
     private static void playUplink(
-            AudioTrack track,
-            PlaybackRoute playbackRoute,
-            boolean strictTelephony,
+            UplinkPlayback playback,
             PCMPlaybackProfile profile,
             Socket client,
             long started,
@@ -673,80 +672,25 @@ public final class PhoneAudioBridge {
         byte[] frame = new byte[BridgeProtocol.FRAME_BYTES];
         byte[] nativeFrame = profile.converted() ? new byte[profile.frameBytes()] : frame;
         PCMPlaybackConverter converter = profile.converted() ? new PCMPlaybackConverter(profile) : null;
-        long firstPlaybackAt = 0;
-        // A vendor tag is a routing request, not proof of the route actually used.
-        // Hidden Samsung routes may remain unverified: report that honestly,
-        // without destroying a working downlink or falling back to the loudspeaker.
-        boolean routeVerified = false;
-        boolean routeWarningEmitted = false;
-        int observedRouteID = -1;
-        int observedRouteType = -1;
         try {
             client.setSoTimeout(250);
             InputStream input = client.getInputStream();
+            int offset = 0;
             while (running.get()) {
                 int count;
                 try {
-                    count = readFrame(input, frame);
+                    count = input.read(frame, offset, frame.length - offset);
                 } catch (SocketTimeoutException timeout) {
-                    if (!routeWarningEmitted && voiceTxRouteTimedOut(
-                            routeVerified, firstPlaybackAt, SystemClock.elapsedRealtime())) {
-                        routeWarningEmitted = true;
-                        emit(started, "voice_tx_route_unverified", Map.of(
-                                "playback_route", playbackRoute.name().toLowerCase(),
-                                "result", "degraded"));
-                    }
-                    continue;
+                    playback.checkHiddenRoute();
+                    continue; // preserve a partially received PCM frame across a socket timeout
                 }
-                if (count < 0) {
-                    return;
-                }
-                AudioDeviceInfo beforeWrite = strictTelephony ? track.getRoutedDevice() : null;
-                if (beforeWrite != null && beforeWrite.getType() != AudioDeviceInfo.TYPE_TELEPHONY)
-                    throw new IOException("playback is not routed to Telephony Tx");
-                int nativeCount = converter == null ? count : converter.convert(frame, count, nativeFrame);
-                if (!writeTrackFrame(track, nativeFrame, nativeCount, running)) return;
-                stats.recordUplink(frame, count);
-                if (firstPlaybackAt == 0) {
-                    firstPlaybackAt = SystemClock.elapsedRealtime();
-                }
-                AudioDeviceInfo routed = track.getRoutedDevice();
-                int routedID = routed == null ? -1 : routed.getId();
-                int routedType = routed == null ? -1 : routed.getType();
-                if (routedID != observedRouteID || routedType != observedRouteType) {
-                    observedRouteID = routedID;
-                    observedRouteType = routedType;
-                    // A route may change mid-call. Old verification is not evidence
-                    // for the new destination, even while PCM bytes still advance.
-                    routeVerified = false;
-                    emit(started, "voice_tx_route_observed", Map.of(
-                        "playback_route", playbackRoute.name().toLowerCase(),
-                        "device_id", routedID,
-                        "device_type", routedType,
-                        "telephony_sink", routedType == AudioDeviceInfo.TYPE_TELEPHONY,
-                        "route_kind", routed == null ? "unknown" : routedType == AudioDeviceInfo.TYPE_TELEPHONY ? "telephony" : "other",
-                        "result", "observed"));
-                }
-                if (strictTelephony && routed != null && routedType != AudioDeviceInfo.TYPE_TELEPHONY)
-                    throw new IOException("playback changed away from Telephony Tx");
-                if (!routeVerified && routed != null
-                        && routed.getType() == AudioDeviceInfo.TYPE_TELEPHONY) {
-                    routeVerified = true;
-                    emit(started, "voice_tx_route_verified", Map.of(
-                        "device_id", routed.getId(),
-                        "device_type", routed.getType(),
-                        "result", "ok"));
-                }
-                if (!routeWarningEmitted && voiceTxRouteTimedOut(
-                        routeVerified, firstPlaybackAt, SystemClock.elapsedRealtime())) {
-                    // Do not tear down capture/downlink just because an OEM does not
-                    // report its hidden telephony sink. Keep the call alive and expose
-                    // the degraded route through diagnostics.
-                    routeWarningEmitted = true;
-                    emit(started, "voice_tx_route_unverified", Map.of(
-                            "playback_route", playbackRoute.name().toLowerCase(),
-                            "result", "degraded"));
-                }
+                if (count < 0) return;
+                offset += count;
+                if (offset < frame.length) continue;
+                offset = 0;
+                int nativeCount = converter == null ? frame.length : converter.convert(frame, frame.length, nativeFrame);
+                if (playback.write(nativeFrame, nativeCount, running)) stats.recordUplink(frame, frame.length);
+                else if (Thread.currentThread().isInterrupted()) return;
             }
         } catch (InterruptedException cancelled) {
             Thread.currentThread().interrupt();
@@ -771,33 +715,30 @@ public final class PhoneAudioBridge {
         }
     }
 
-    private static int readFrame(InputStream input, byte[] frame) throws IOException {
-        int offset = 0;
-        while (offset < frame.length) {
-            int count = input.read(frame, offset, frame.length - offset);
-            if (count < 0) {
-                return offset == 0 ? -1 : offset;
-            }
-            if (count > 0) {
-                offset += count;
-            }
-        }
-        return offset;
-    }
+    interface RouteCheck { void check() throws IOException; }
 
     static boolean writeTrackFrame(AudioTrack track, byte[] frame, int count, AtomicBoolean running)
             throws IOException, InterruptedException, TimeoutException {
+        return writeTrackFrame(track, frame, count, running, () -> {});
+    }
+
+    static boolean writeTrackFrame(AudioTrack track, byte[] frame, int count, AtomicBoolean running, RouteCheck route)
+            throws IOException, InterruptedException, TimeoutException {
         int offset = 0;
         int zeroWrites = 0;
+        long start = System.nanoTime();
         while (offset < count) {
             if (!running.get() || Thread.currentThread().isInterrupted()) return false;
-            int written = track.write(frame, offset, count - offset, AudioTrack.WRITE_BLOCKING);
+            route.check(); // recheck every suffix after a partial write
+            if (System.nanoTime() - start >= 500_000_000L)
+                throw new TimeoutException("AudioTrack frame deadline exceeded");
+            if (!running.get() || Thread.currentThread().isInterrupted()) return false;
+            int written = track.write(frame, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING);
             if (written < 0) {
                 throw new IOException("AudioTrack write failed: " + written);
             }
             if (written == 0) {
-                // A stalled OEM track can return zero even for WRITE_BLOCKING. Let the
-                // media owner reconnect this PCM session instead of spinning forever.
+                // Bound both continuous backpressure and a trickle of partial writes.
                 if (++zeroWrites > MAX_ZERO_WRITE_RETRIES) {
                     throw new TimeoutException("AudioTrack write made no progress");
                 }
@@ -887,11 +828,12 @@ public final class PhoneAudioBridge {
         fields.put("uplink_bytes", snapshot.uplinkBytes());
         fields.put("uplink_frames", snapshot.uplinkFrames());
         fields.put("uplink_peak", snapshot.uplinkPeak());
+        fields.put("uplink_nonzero_frames", snapshot.uplinkNonzeroFrames());
         fields.put("rejected_clients", snapshot.rejectedClients());
         return fields;
     }
 
-    private static synchronized void emit(
+    static synchronized void emit(
             long started,
             String event,
             Map<String, ?> extra) {

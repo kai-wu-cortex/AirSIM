@@ -587,7 +587,15 @@ private struct DialPadCurrentAgentCard: View {
         simSlots.first { $0.id == selectedSIMSlotID }
     }
 
-    var body: some View {
+    private var allDevicesLabel: some View {
+        Text("\(L10n.t("全部")) \(agentCount)")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.blue)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private var deviceSummary: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 DeviceBrandMark(brand: brand, size: 34)
@@ -597,38 +605,51 @@ private struct DialPadCurrentAgentCard: View {
                         Text(agent.deviceName)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text("当前")
+                        Text(L10n.t("当前"))
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.green)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.green.opacity(0.12), in: Capsule())
                     }
-                    Text(agent.phoneNumber ?? "号码未提供")
+                    Text((simSlots.isEmpty ? agent.phoneNumber : selectedSlot?.displayNumber) ?? L10n.t("号码未提供"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .privacySensitive()
                 }
 
                 Spacer(minLength: 4)
 
                 if agentCount > 1 {
-                    Button("全部 \(agentCount)", action: showAll)
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.blue)
+                    allDevicesLabel.hidden().accessibilityHidden(true)
                 }
             }
 
             HStack(spacing: 8) {
-                AgentTransportPill(title: "VoWLAN", online: agent.vowlanOnline, enabled: true)
-                AgentTransportPill(title: "VoBLE", online: agent.bluetoothOnline, enabled: true)
-                AgentTransportPill(title: "云端", online: agent.cloudOnline, enabled: cloudModeEnabled, lastConfirmed: true)
+                ForEach(agent.transportStatuses(cloudEnabled: cloudModeEnabled)) { AgentTransportPill(link: $0) }
                 Spacer(minLength: 0)
                 Text(agent.agentKindTitle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("dialpad.currentDevice")
+        .deviceInfoPreview(for: agent.id)
+        .overlay(alignment: .topTrailing) {
+            // Keep the switcher out of the long-press gesture's hit region.
+            if agentCount > 1 {
+                Button(action: showAll) { allDevicesLabel }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("dialpad.allDevices")
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            deviceSummary
 
             // Keep explicit reselection available after a SIM/account change,
             // including a single-card device with a stale saved selection.
@@ -670,28 +691,13 @@ private struct DialPadCurrentAgentCard: View {
 }
 
 private struct AgentTransportPill: View {
-    let title: String
-    let online: Bool
-    let enabled: Bool
-    let lastConfirmed: Bool
-
-    init(title: String, online: Bool, enabled: Bool, lastConfirmed: Bool = false) {
-        self.title = title; self.online = online; self.enabled = enabled
-        self.lastConfirmed = lastConfirmed
-    }
-
-    private var statusText: String {
-        if !enabled { return "关闭" }
-        if !online { return "离线" }
-        return lastConfirmed ? "上次在线" : "在线"
-    }
-
-    private var color: Color { !enabled ? .secondary : (online ? .green : .secondary) }
+    let link: DeviceTransportStatus
+    private var color: Color { link.highlighted ? .green : .secondary }
 
     var body: some View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text("\(title) \(statusText)")
+            Text("\(link.title) \(link.status)")
                 .font(.caption2.weight(.medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -732,9 +738,7 @@ private struct PairedAndroidAgentsView: View {
                             .foregroundStyle(agent.isCurrent ? .green : .secondary)
                     }
                     HStack(spacing: 8) {
-                        AgentTransportPill(title: "VoWLAN", online: agent.vowlanOnline, enabled: true)
-                        AgentTransportPill(title: "VoBLE", online: agent.bluetoothOnline, enabled: true)
-                        AgentTransportPill(title: "云端", online: agent.cloudOnline, enabled: cloudModeEnabled, lastConfirmed: true)
+                        ForEach(agent.transportStatuses(cloudEnabled: cloudModeEnabled)) { AgentTransportPill(link: $0) }
                         Spacer()
                         Text(agent.agentKindTitle)
                             .font(.caption)
@@ -846,7 +850,7 @@ private func phoneRoundAction<Content: View>(
 
 private struct PhoneRoundActionSurface: ViewModifier {
     static let diameter: CGFloat = 44
-    @Environment(\.colorScheme) private var scheme
+    var scale: CGSize = CGSize(width: 1, height: 1)
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -855,56 +859,86 @@ private struct PhoneRoundActionSurface: ViewModifier {
             .font(.system(size: 16, weight: .medium))
             .imageScale(.medium)
             .symbolRenderingMode(.monochrome)
-            .foregroundStyle(.white)
+            .foregroundStyle(Color.primary)
+            .contentTransition(.identity)
             .frame(width: Self.diameter, height: Self.diameter)
             .contentShape(Circle())
-        let ink = Color(red: 0.16, green: 0.21, blue: 0.29)
         if #available(iOS 26.0, *), !reduceTransparency, contrast == .standard {
-            let glass: Glass = scheme == .dark ? .regular : .regular.tint(ink.opacity(0.76))
-            icon.glassEffect(glass.interactive(), in: Circle())
+            // Scale the shape itself, keeping the foreground glyph above the
+            // container's shared glass layer and its hit target at 44 pt.
+            icon.glassEffect(.regular.interactive(), in: Circle().scale(x: scale.width, y: scale.height))
         } else {
-            icon.background(contrast == .increased ? Color.black : ink, in: Circle())
-                .overlay(Circle().strokeBorder(.white.opacity(scheme == .dark ? 0.35 : 0), lineWidth: 1))
+            let fill = Color(uiColor: contrast == .increased ? .systemBackground : .secondarySystemGroupedBackground)
+            icon.background(fill, in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(contrast == .increased ? 0.6 : 0.16), lineWidth: 1))
         }
     }
 }
 
-/// Scope a handoff to the destination toolbar. A quick reversal must not allow
-/// an older animation to settle the newly selected tab.
+/// Separate navigation stacks cannot share a running SwiftUI animation.
+/// Carry the spring's position and velocity across a reversal instead.
 struct InboxToolbarMotion {
+    struct Sample {
+        let separation: Double  // 0 = one sphere, 1 = two spheres at rest
+        let velocity: Double
+
+        static let joined = Self(separation: 0, velocity: 0)
+        static let separated = Self(separation: 1, velocity: 0)
+
+        var distance: CGFloat {
+            max(0, separation) * (PhoneRoundActionSurface.diameter + InboxToolbarMotion.gap)
+        }
+
+        var mailScale: CGSize {
+            let side = 0.68 + 0.32 * min(1.2, max(0, separation))
+            return CGSize(width: side, height: side)
+        }
+
+        var primaryScale: CGSize {
+            let overlap = max(0, 4 * separation * (1 - separation))
+            let recoil = max(0, -separation) * 0.7
+            return CGSize(width: 1 + 0.065 * overlap + recoil, height: 1 - 0.04 * overlap + recoil)
+        }
+    }
+
+    static let gap: CGFloat = 12
     let id = UUID()
     let destination: PhoneTab
-    private(set) var showingSource = true
+    private let start: Sample
+    private var beganAt: Date?
 
-    init?(from: PhoneTab, to: PhoneTab) {
+    init?(from: PhoneTab, to: PhoneTab, previous: Self? = nil, now: Date = Date()) {
         guard (from == .recents && to == .messages) || (from == .messages && to == .recents) else { return nil }
         destination = to
+        if let previous, previous.destination == from {
+            start = previous.sample(at: now)
+        } else {
+            start = from == .recents ? .separated : .joined
+        }
     }
 
     func usesSource(on tab: PhoneTab) -> Bool {
-        destination == tab && showingSource
+        destination == tab && beganAt == nil
     }
 
-    mutating func advance(id: UUID) {
-        guard self.id == id else { return }
-        showingSource = false
+    mutating func advance(id: UUID, at instant: Date = Date()) {
+        guard self.id == id, beganAt == nil else { return }
+        beganAt = instant
     }
-}
 
-/// Each tab owns its navigation stack. Recreate only the previous symbols in the
-/// incoming toolbar so the list, search field and navigation title stay put.
-private struct InboxLeadingSymbol: View {
-    let showsRecording: Bool
-    let arriving: Bool
-
-    var body: some View {
-        let symbol = Image(systemName: showsRecording != arriving ? "waveform" : "ellipsis")
-        if #available(iOS 26, *) {
-            symbol.contentTransition(.symbolEffect(.replace))
-                .animation(arriving ? nil : .smooth(duration: 0.22), value: arriving)
-        } else {
-            symbol
-        }
+    func sample(at instant: Date) -> Sample {
+        guard let beganAt else { return start }
+        let target: Sample = destination == .recents ? .separated : .joined
+        let elapsed = max(0, instant.timeIntervalSince(beganAt))
+        guard #available(iOS 26, *), elapsed < 0.68 else { return target }
+        let spring = destination == .recents
+            ? Spring(response: 0.39, dampingRatio: 0.54)
+            : Spring(response: 0.34, dampingRatio: 0.64)
+        let delta = target.separation - start.separation
+        return Sample(
+            separation: start.separation + spring.value(target: delta, initialVelocity: start.velocity, time: elapsed),
+            velocity: spring.velocity(target: delta, initialVelocity: start.velocity, time: elapsed)
+        )
     }
 }
 
@@ -915,95 +949,78 @@ private struct InboxTrailingActions: View {
     var selectionDisabled = false
     let primaryAction: () -> Void
 
-    @Namespace private var glass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
     private var isRecents: Bool { onMarkSeen != nil }
+    @Environment(\.layoutDirection) private var layoutDirection
     private var tab: PhoneTab { isRecents ? .recents : .messages }
-    private var arriving: Bool { motion?.usesSource(on: tab) == true }
     private var mailSymbol: String { hasUnread ? "envelope.badge" : "envelope.open" }
-    private static let gap: CGFloat = 12
 
     var body: some View {
         if #available(iOS 26, *), !reduceMotion, !reduceTransparency, contrast == .standard {
-            let expanded = isRecents != arriving
+            let request = motion?.destination == tab ? motion : nil
             let diameter = PhoneRoundActionSurface.diameter
-            // Keep both surfaces alive while their centers converge. The gap
-            // at rest is larger than the fusion distance, so they fully separate.
-            GlassEffectContainer(spacing: Self.gap - 2) {
-                ZStack(alignment: .trailing) {
-                    if isRecents || motion?.destination == tab {
-                        mail(expanded: expanded)
-                            .glassEffectID("mail", in: glass)
-                            .glassEffectTransition(.matchedGeometry)
-                            .padding(.trailing, expanded ? diameter + Self.gap : 0)
-                            .allowsHitTesting(isRecents && motion?.destination != tab)
-                            .accessibilityHidden(!isRecents || motion?.destination == tab)
+            let gap = InboxToolbarMotion.gap
+            // Only this small group redraws. Never animate layout, the tab content,
+            // or a symbol replacement. The mail button is absent on Messages.
+            TimelineView(.animation(paused: request == nil)) { clock in
+                let frame = request?.sample(at: clock.date) ?? (isRecents ? .separated : .joined)
+                GlassEffectContainer(spacing: gap - 2) {
+                    ZStack(alignment: .trailing) {
+                        if isRecents || request != nil {
+                            mail(frame)
+                                .offset(x: layoutDirection == .rightToLeft ? frame.distance : -frame.distance)
+                        }
+                        primary(frame)
                     }
-                    primary(expanded: expanded)
-                        .glassEffectID("primary", in: glass)
-                        .glassEffectTransition(.matchedGeometry)
+                    .frame(width: diameter * 2 + gap, height: diameter, alignment: .trailing)
                 }
-                .frame(width: diameter * 2 + Self.gap, height: diameter, alignment: .trailing)
+                // Sample the geometry directly during the handoff. At rest let
+                // the toolbar finish its own press and selection animations.
+                .transaction { if request != nil { $0.animation = nil } }
             }
             .background {
-                // Only request a frame while the destination is displaying
-                // the source layout. Tab construction can take multiple frames.
-                if let request = motion, request.usesSource(on: tab) {
-                    TimelineView(.animation) { tick in
-                        Color.clear.onChange(of: tick.date) {
-                            guard motion?.id == request.id, arriving else { return }
-                            withAnimation(.spring(duration: 0.36, bounce: 0.18), completionCriteria: .removed) {
-                                motion?.advance(id: request.id)
-                            } completion: {
-                                if motion?.id == request.id { motion = nil }
-                            }
-                        }
-                    }
-                    .id(request.id)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                if let request, request.usesSource(on: tab) {
+                    Color.clear.id(request.id).onAppear { motion?.advance(id: request.id) }
                 }
             }
         } else {
-            HStack(spacing: Self.gap) {
-                if isRecents { mail(expanded: true) }
-                primary(expanded: isRecents)
+            HStack(spacing: InboxToolbarMotion.gap) {
+                if isRecents { mail(.separated) }
+                primary(isRecents ? .separated : .joined)
             }
-            .onAppear { if motion?.destination == tab { motion = nil } }
         }
     }
 
-    @ViewBuilder private func mail(expanded: Bool) -> some View {
-        let symbol = Image(systemName: mailSymbol)
-            .opacity(expanded ? 1 : 0)
-            .modifier(PhoneRoundActionSurface())
+    @ViewBuilder private func mail(_ frame: InboxToolbarMotion.Sample) -> some View {
+        // During fusion the front sphere owns the entire overlapping hit area.
+        // Never draw two white symbols on top of one another.
         if let onMarkSeen {
+            let exposed = frame.distance >= PhoneRoundActionSurface.diameter * 0.65
             Button(action: onMarkSeen) {
-                symbol
+                ZStack {
+                    if exposed { Image(systemName: mailSymbol).transition(.identity) }
+                }
+                .modifier(PhoneRoundActionSurface(scale: frame.mailScale))
             }
+            .allowsHitTesting(exposed)
+            .accessibilityHidden(!exposed)
             .accessibilityLabel(L10n.t(hasUnread ? "将全部未接来电标为已读" : "没有未读的未接来电"))
             .accessibilityIdentifier("recents.markAllSeen")
         } else {
-            // A disappearing envelope on Messages must never carry a call action.
-            symbol
+            Color.clear.modifier(PhoneRoundActionSurface(scale: frame.mailScale))
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
         }
     }
 
-    private func primary(expanded: Bool) -> some View {
+    private func primary(_ frame: InboxToolbarMotion.Sample) -> some View {
         Button(action: primaryAction) {
-            let icon = Image(systemName: expanded ? "checkmark" : "square.and.pencil")
-            if #available(iOS 26, *), !reduceMotion {
-                icon.contentTransition(.symbolEffect(.replace)).modifier(PhoneRoundActionSurface())
-            } else {
-                icon.modifier(PhoneRoundActionSurface())
-            }
+            Image(systemName: isRecents ? "checkmark" : "square.and.pencil")
+                .modifier(PhoneRoundActionSurface(scale: frame.primaryScale))
         }
-        .allowsHitTesting(!arriving)
         .disabled(selectionDisabled)
         .accessibilityLabel(L10n.t(isRecents ? "选择通话记录" : "新信息"))
         .accessibilityIdentifier(isRecents ? "recents.select" : "sms-compose")
@@ -1097,7 +1114,6 @@ struct RecentsView: View {
     let onMessage: (String) -> Void
     @Binding var showingDetail: Bool
     @Binding var toolbarMotion: InboxToolbarMotion?
-    private var toolbarArriving: Bool { toolbarMotion?.usesSource(on: .recents) == true }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var readNotice: CallReadNotice?
     @State private var selection: RecentCallSelection?
@@ -1135,6 +1151,9 @@ struct RecentsView: View {
                 ForEach(visibleGroups) { group in
                     let highlighted = selection.map { !$0.ids.isDisjoint(with: group.recordIDs) } ?? false
                     recentRow(group)
+                        // Keep the row transition out of the system toolbar's
+                        // simultaneous switch between the tab and action bars.
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection != nil)
                         .listRowBackground(highlighted ? Color(uiColor: .tertiarySystemFill) : Color.clear)
                         .listRowInsets(.init(top: 0, leading: PhoneListMetrics.horizontalInset,
                                              bottom: 0, trailing: PhoneListMetrics.horizontalInset))
@@ -1152,9 +1171,9 @@ struct RecentsView: View {
             .toolbar(selection == nil ? .automatic : .visible, for: .bottomBar)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.t("搜索号码"))
             .toolbar { recentsToolbar(visibleIDs: visibleIDs, isEmpty: visibleGroups.isEmpty) }
-            .overlay(alignment: .bottom) { readFeedback }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection != nil)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: readNotice?.id)
+            .overlay(alignment: .bottom) {
+                readFeedback.animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: readNotice?.id)
+            }
             .onChange(of: visibleIDs) { selection?.retainVisible($0) }
             .onChange(of: missedOnly) { _ in resetSelection() }
             .onChange(of: searchText) { _ in resetSelection() }
@@ -1241,12 +1260,11 @@ struct RecentsView: View {
                 NavigationLink {
                     CallRecordingLibraryView().onAppear { showingDetail = true }
                 } label: {
-                    InboxLeadingSymbol(showsRecording: true, arriving: toolbarArriving)
+                    Image(systemName: "waveform")
                         .modifier(PhoneRoundActionSurface())
                 }
                 .accessibilityLabel(L10n.t("通话录音"))
                 .accessibilityIdentifier("recents.recordings")
-                .allowsHitTesting(!toolbarArriving)
             }
             phoneRoundAction(.topBarTrailing) {
                 InboxTrailingActions(motion: $toolbarMotion, hasUnread: !model.unseenMissedCallIDs.isEmpty,
@@ -1429,17 +1447,15 @@ struct SMSConversationListToolbar: ToolbarContent {
     @EnvironmentObject private var model: AppModel
     @Binding var state: SMSConversationListState
     @Binding var toolbarMotion: InboxToolbarMotion?
-    private var toolbarArriving: Bool { toolbarMotion?.usesSource(on: .messages) == true }
 
     var body: some ToolbarContent {
         phoneRoundAction(.topBarLeading) {
             ZStack {
-                InboxLeadingSymbol(showsRecording: false, arriving: toolbarArriving)
+                Image(systemName: "ellipsis")
                     .accessibilityHidden(true)
                 SMSCompactActionsMenu(menu: actionsMenu)
             }
             .modifier(PhoneRoundActionSurface())
-            .allowsHitTesting(!toolbarArriving)
         }
         phoneRoundAction(.topBarTrailing) {
             if state.editMode.isEditing {
@@ -1502,7 +1518,7 @@ private struct SMSCompactActionsMenu: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UIButton {
-        // SwiftUI draws the morphing symbol. UIKit owns the whole menu hit target.
+        // SwiftUI draws the fixed symbol. UIKit owns the whole menu hit target.
         let button = UIButton(type: .system)
         button.showsMenuAsPrimaryAction = true
         button.accessibilityLabel = L10n.t("短信操作")
@@ -3387,11 +3403,13 @@ struct ActiveCallView: View {
     private var audioStatusColor: Color {
         if model.isVoWLANCallReconnecting { return .orange }
         if model.audio.receiveOnly { return .blue }
+        if case .degraded = model.cloudCallAudioState { return .orange }
+        if case .failed = model.cloudCallAudioState { return .red }
         if model.callAudioIsActive { return .green }
         switch model.cloudCallAudioState {
         case .failed: return .red
         case .connected: return .green
-        case .connecting: return .orange
+        case .connecting, .degraded: return .orange
         case .idle: return model.audio.active ? .green : .orange
         }
     }

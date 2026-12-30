@@ -107,7 +107,52 @@ public final class CallDiagnosticFlowTests {
             check(node(local,7,6000).state()!=CallDiagnosticFlow.State.ERROR,"cloud threshold isolated from "+transport);
         }
     }
+    private static void testCloudPipelineEvidence() {
+        for (String fault : List.of("silent","sparse","dequeue","loopback","write","exhausted","healthy","unknown")) {
+            var flow = new CallDiagnosticFlow(ignored -> {});
+            flow.state(fault, "outgoing", "active", 12000);
+            var up = new AtomicLong();
+            var session = PCMRelayTelemetry.begin(fault, up, new AtomicLong(), "云端");
+            PCMRelayTelemetry.observeCloud(session,new AtomicLong(),new AtomicLong(),new AtomicLong(),false);
+            var playback = new PCMRelayTelemetry.Playout();
+            session.playout = playback;
+            PCMRelayTelemetry.ready(session);
+            for (int sec = 0; sec <= 15; sec++) {
+                long now = 12000 + 1000L * sec;
+                long frames = sec * (fault.equals("sparse") ? 1 : 50);
+                up.set(320 * frames);
+                playback.signalFrames = fault.equals("silent") ? Math.min(100, frames) : frames;
+                playback.dequeuedFrames = fault.equals("dequeue") ? 0 : frames;
+                playback.socketFrames = fault.equals("loopback") ? 0 : playback.dequeuedFrames;
+                String report = probe(sec * 1000,sec * 16000, fault.equals("write") ? 0 : playback.socketFrames * 320,
+                        0, 1).report();
+                if (fault.equals("exhausted")) report += " pcm_tx_recovery=exhausted pcm_tx_reason=playback_write_stalled";
+                if (fault.equals("silent")) report += " pcm_up_silent_ms=" + Math.max(0,(sec-2)*1000);
+                if (fault.equals("unknown")) report = report.replace("pcm_route=verified","pcm_route=unverified");
+                flow.sample(fault,new CallDiagnosticFlow.Probe(true,true,true,"云端",report,PCMRelayTelemetry.sample(fault)),now);
+            }
+            var n7 = node(flow,7,27000);
+            var n8 = node(flow,8,27000);
+            if (fault.equals("silent") || fault.equals("sparse")) {
+                check(n7.state()==CallDiagnosticFlow.State.WARNING && n8.state()==CallDiagnosticFlow.State.WARNING,
+                        fault + " was reported healthy or treated as a route failure");
+            } else {
+                check(n7.state()==CallDiagnosticFlow.State.OK, "local error propagated to N7");
+                switch (fault) {
+                    case "healthy" -> check(n8.state()==CallDiagnosticFlow.State.OK, "healthy TX");
+                    case "unknown" -> check(n8.state()==CallDiagnosticFlow.State.WAITING, "hidden route treated as invalid");
+                    case "dequeue" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("出队"), "queue stall");
+                    case "loopback" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("回环"), "loopback stall");
+                    case "write" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("AudioTrack"), "device stall");
+                    case "exhausted" -> check(n8.state()==CallDiagnosticFlow.State.ERROR && n8.evidence().contains("上限"), "lost exhausted TX evidence");
+                }
+            }
+            PCMRelayTelemetry.end(session);
+        }
+    }
+
     public static void main(String[] args)throws Exception {
+        testCloudPipelineEvidence();
         testCloudUplink();
         var cache=new PairingAuthorizationCache();var loads=new AtomicInteger();
         var pool=Executors.newFixedThreadPool(4);

@@ -654,6 +654,16 @@ struct VoWLANNetworkPathGate {
     private var observed = false
     private var previousAvailable = false
     private var previousRoute = ""
+
+    /// The directory already authenticates saved routes in the background.
+    /// On cellular, waiting for every off-LAN candidate can exceed CallKit's
+    /// dial deadline. Verified VPN routes still participate in selection.
+    func shouldAwaitDiscovery(mode: AirSIMConnectionMode, cloudTargetKnown: Bool) -> Bool {
+        let policy = ConnectionModeRuntimePolicy(mode: mode)
+        return policy.startsVoWLAN
+            && !(policy.allowsCrossModeFallback && observed && !previousAvailable && cloudTargetKnown)
+    }
+
     mutating func observe(available: Bool, route: String) -> Bool {
         let changed = observed && (previousAvailable != available
             || (available && previousRoute != route))
@@ -767,7 +777,7 @@ final class VoWLANController: ObservableObject {
     private var networkMonitor: NWPathMonitor?
     private var networkRecoveryTask: Task<Void, Never>?
     private var networkRecoveryPlan = VoWLANNetworkRecoveryPlan()
-    private var networkPathGate = VoWLANNetworkPathGate()
+    private(set) var networkPathGate = VoWLANNetworkPathGate()
     private var samePathProbeTask: Task<Void, Never>?
     private var verificationWatchdogTask: Task<Void, Never>?
     private var verificationWatchdogAttempts = 0
@@ -1177,63 +1187,54 @@ final class VoWLANController: ObservableObject {
         monitor.start(queue: queue)
     }
 
-    private func networkChanged(wifiAvailable: Bool, route: String) {
+    /// Feed the same path observations from NWPathMonitor and deterministic tests.
+    func networkChanged(wifiAvailable: Bool, route: String) {
         // A duplicate snapshot must not advance recovery's generation: otherwise
         // it invalidates the one-second delayed task for the actual Wi-Fi change.
         guard networkPathGate.observe(available: wifiAvailable, route: route) else {
             if wifiAvailable { verifyUnchangedPathIfNeeded() }
             return
         }
-        onNetworkPathChange?()
         let token = networkRecoveryPlan.changed(wifiAvailable: wifiAvailable)
         networkRecoveryTask?.cancel()
         samePathProbeTask?.cancel()
         samePathProbeTask = nil
-        // Reject probes begun on the previous network, including an old successful response.
-        identityEpoch &+= 1
-        // Invalidate cached LAN liveness, not the saved pairing. A private IP
-        // can also be a remote VPN peer; keep it as an unverified candidate.
-        if let endpoint = discoveredEndpoint,
-           VoWLANNetworkChangePolicy.discardsLocalRoute(
-                host: endpoint.host,
-                isLocalSubnet: LocalWiFiSubnet.contains(endpoint.host),
-                callInProgress: callInProgress()) {
-            discoveredEndpoint = nil
-            discoveredAgents.removeAll { $0.endpoint == endpoint }
-            availability = .discovering
-        }
-        if !callInProgress(), let endpoint = discoveredEndpoint,
-           VoWLANNetworkRoutePolicy.usesSystemRouting(host: endpoint.host) {
-            availability = .discovered(endpoint, at: Date())
-        }
+        let deferred = callInProgress()
+        if !deferred { invalidateIdlePath() }
+        onNetworkPathChange?()
         networkRecoveryTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.networkRecoveryPlan.isCurrent(token) { self.networkRecoveryTask = nil }
             }
             await AgentVerboseTraceRecorder.shared.recordEvent(source: "ios", category: "vowlan",
                 phase: "network_changed", title: "VoWLAN 网络变化",
-                fields: ["wifi_available": String(wifiAvailable), "revision": String(token)])
-            if !wifiAvailable {
-                // Cellular + VPN has no Wi-Fi/Bonjour event to restore a saved
-                // route. Probe once, without changing an established call.
-                guard let self, !self.callInProgress(),
-                      self.networkRecoveryPlan.isCurrent(token),
-                      ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected()).startsVoWLAN else { return }
-                self.restoreManualRoutes()
-                await self.probeNow()
-                guard !Task.isCancelled, self.networkRecoveryPlan.isCurrent(token),
-                      !self.callInProgress(), self.availability.isOnlineForDisplay else { return }
-                self.onNetworkRecoveryVerified?()
-                return
-            }
+                fields: ["wifi_available": String(wifiAvailable), "revision": String(token),
+                         "mode": ConnectionModePreference.selected().rawValue, "deferred": String(deferred)])
             do {
-                try await Task.sleep(for: .seconds(1))
-                // A cloud call remains cloud. Recovery can proceed after it ends, not through handover.
+                if wifiAvailable { try await Task.sleep(for: .seconds(1)) }
+                // Both loss and return must be reconciled after a locked call.
+                // Only the most recent path may resume the idle routing decision.
                 while let self, self.callInProgress() {
                     try Task.checkCancellation()
                     try await Task.sleep(for: .seconds(2))
                 }
-                guard let self, self.mayRecoverNetwork(token) else { return }
+                try Task.checkCancellation()
+                guard let self, self.networkRecoveryPlan.isCurrent(token),
+                      ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected()).startsVoWLAN else { return }
+                if deferred {
+                    self.invalidateIdlePath()
+                    self.onNetworkPathChange?()
+                }
+                if !wifiAvailable {
+                    // Cellular + VPN may still reach an authenticated manual route.
+                    self.restoreManualRoutes()
+                    await self.probeNow()
+                    guard !Task.isCancelled, self.networkRecoveryPlan.isCurrent(token),
+                          !self.callInProgress(), self.availability.isOnlineForDisplay else { return }
+                    self.onNetworkRecoveryVerified?()
+                    return
+                }
+                guard self.mayRecoverNetwork(token) else { return }
                 self.recoveryGate.reset()
                 self.restartBrowsing()
                 for delay in [0, 2, 5] {
@@ -1254,6 +1255,22 @@ final class VoWLANController: ObservableObject {
                     phase: "network_recovery_pending", title: "VoWLAN 尚未恢复，保留其他可用链路",
                     fields: ["revision": String(token)])
             } catch { /* Cancellation is normal on another network/mode transition. */ }
+        }
+    }
+
+    private func invalidateIdlePath() {
+        // Do not let an old Bonjour snapshot or health response re-select the
+        // previous LAN. A saved VPN endpoint remains eligible for a fresh proof.
+        identityEpoch &+= 1
+        latestBonjourAgents = []
+        discoveredAgents.removeAll { !VoWLANNetworkRoutePolicy.isOverlayHost($0.endpoint.host) }
+        if let endpoint = discoveredEndpoint,
+           !VoWLANNetworkChangePolicy.discardsLocalRoute(host: endpoint.host,
+                isLocalSubnet: LocalWiFiSubnet.contains(endpoint.host), callInProgress: false) {
+            availability = .discovered(endpoint, at: Date())
+        } else {
+            discoveredEndpoint = nil
+            if availability != .unpaired { availability = .discovering }
         }
     }
 

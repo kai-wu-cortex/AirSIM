@@ -265,12 +265,115 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         directory.onVerified = { _ in reauthenticated.fulfill() }
         directory.refreshAfterNetworkRecovery()
         XCTAssertNil(directory.api(for: id), "Old network liveness is not proof of new network reachability")
+        XCTAssertNil(directory.presentationRoute(for: id), "Display grace cannot span a network change")
         await fulfillment(of: [reauthenticated], timeout: 2)
         await boundary.gate.release()
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertNotNil(directory.api(for: id))
         XCTAssertEqual(directory.transportEpoch(for: id), epoch)
         XCTAssertGreaterThan(boundary.requests, 1)
+    }
+
+    func testAutomaticWiFiLossImmediatelyDropsOldRouteAndRechecksRelayForSamePhone() async throws {
+        let id = "switch-" + UUID().uuidString
+        let previousMode = ConnectionModePreference.selected()
+        let previousBinding = AndroidAgentBindingPreference.selected()
+        let previousTarget = CloudAgentTargetStore.last()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer {
+            peer.stop()
+            defaults.removePersistentDomain(forName: id)
+            VoWLANPairingRecordStore.remove(agentID: id)
+            ConnectionModePreference.set(previousMode)
+            AndroidAgentBindingPreference.set(previousBinding)
+            if let previousTarget { CloudAgentTargetStore.remember(previousTarget) }
+            else { CloudAgentTargetStore.forget() }
+        }
+        ConnectionModePreference.set(.automatic)
+        AndroidAgentBindingPreference.set(id)
+        let endpoint = try await peer.start()
+        let health = DisplayHealthBoundary()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            apiFactory: { AirSIMAPI(route: $0, transport: CursorHTTPBoundary()) },
+            healthTransport: { try await health.send($0) })
+        let credential = try VoWLANCredential(secret: aSecret)
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
+        var requests = 0
+        let renewed = expectation(description: "one fresh Relay request on Wi-Fi loss")
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            localDirectory: directory, pairedDeviceDefaults: defaults, cloudStatusFetcher: {
+                requests += 1
+                if requests == 2 { renewed.fulfill() }
+                return try JSONDecoder().decode(CloudAgentStatus.self, from: Data("""
+                {"cloud_online":\(requests > 1),"active_agent_id":"\(id)","cellular_state":"registered",
+                 "capabilities":{"agent_command_routing":1},"agents":[{"agent_id":"\(id)",
+                 "device_name":"Fixture","agent_kind":"standalone","cloud_online":\(requests > 1),
+                 "command_routing_version":1}]}
+                """.utf8))
+            })
+        defer { model.vowlan.stopBrowsing(); model.stop() }
+        directory.onVerified = nil
+        model.vowlan.networkChanged(wifiAvailable: true, route: "wifi-A")
+        _ = await model.refreshCloudStatusForDiagnostics()
+        XCTAssertEqual(model.connectionModePresentation.mode, .vowlan)
+        model.isOnline = true
+        await health.set(.timeout)
+        model.vowlan.networkChanged(wifiAvailable: false, route: "")
+        model.vowlan.networkChanged(wifiAvailable: false, route: "")
+        XCTAssertNil(directory.api(for: id))
+        XCTAssertNil(directory.presentationRoute(for: id))
+        XCTAssertFalse(model.isOnline)
+        XCTAssertEqual(model.dialPadTransportPresentation?.transport, .cloud)
+        XCTAssertEqual(model.connectionModePresentation.status, "不可达", "A known dial target isn't a heartbeat")
+        await fulfillment(of: [renewed], timeout: 3)
+        XCTAssertEqual(model.currentAndroidAgent?.id, id)
+        XCTAssertEqual(model.currentAndroidAgent?.cloudOnline, true)
+        XCTAssertEqual(model.currentAndroidAgent?.vowlanOnline, false)
+        XCTAssertEqual(model.connectionModePresentation.mode, .cloud)
+        XCTAssertEqual(model.connectionModePresentation.status, "已连接")
+        XCTAssertEqual(ConnectionModePreference.selected(), .automatic)
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), id)
+        XCTAssertEqual(requests, 2)
+        await health.set(.valid)
+        model.vowlan.networkChanged(wifiAvailable: true, route: "wifi-B")
+        try await directory.verify(agentID: id, endpoint: endpoint)
+        XCTAssertEqual(model.connectionModePresentation.mode, .vowlan)
+        await health.set(.timeout)
+        model.vowlan.networkChanged(wifiAvailable: false, route: "")
+        XCTAssertEqual(model.dialPadTransportPresentation?.transport, .cloud)
+        XCTAssertNil(directory.presentationRoute(for: id))
+        XCTAssertTrue(peer.commands.isEmpty, "Changing networks must never issue a carrier command")
+    }
+
+    func testFirstVerificationReturningAfterPathChangeCannotPublishAnOldPeer() async throws {
+        let id = "pending-" + UUID().uuidString
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer { peer.stop(); VoWLANPairingRecordStore.remove(agentID: id) }
+        let endpoint = try await peer.start()
+        let held = expectation(description: "health proof issued on the old path")
+        let gate = ResponseGate()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(), healthTransport: { request in
+            let response = try await AuthenticatedHealthPeer.transport(request)
+            held.fulfill()
+            await gate.wait()
+            return response
+        })
+        directory.start()
+        defer { directory.stop() }
+        let credential = try VoWLANCredential(secret: aSecret)
+        let proof = Task {
+            try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
+        }
+        await fulfillment(of: [held], timeout: 2)
+        directory.refreshAfterNetworkRecovery()
+        await gate.release()
+        do {
+            try await proof.value
+            XCTFail("A proof from the old network must not publish a new route")
+        } catch is CancellationError {}
+        XCTAssertNil(directory.api(for: id))
+        XCTAssertNil(directory.presentationRoute(for: id))
     }
 
     func testOfflinePeerCannotDelayAnotherPeersAuthentication() async throws {

@@ -435,9 +435,10 @@ public final class MainActivity extends Activity {
         wifi.setPadding(dp(14), dp(14), dp(14), dp(14));
         hero.addView(wifi, new LinearLayout.LayoutParams(dp(58), dp(58)));
         LinearLayout heroCopy = column(dp(14));
+        boolean localReady = vowlanReady();
         TextView heroTitle = label(
-                paired ? (vowlanReady() ? "VoWLAN 已就绪" : "VoWLAN 准备中") : "VoWLAN 尚未配对",
-                25, vowlanReady() ? CYAN : WARNING, Gravity.START);
+                paired ? (localReady ? "VoWLAN 已就绪" : "VoWLAN 准备中") : "VoWLAN 尚未配对",
+                25, localReady ? CYAN : WARNING, Gravity.START);
         heroTitle.setTypeface(Typeface.DEFAULT_BOLD);
         heroCopy.addView(heroTitle);
         heroCopy.addView(label(vowlanNetworkLine(), 14, MUTED, Gravity.START));
@@ -447,15 +448,15 @@ public final class MainActivity extends Activity {
         root.addView(hero, matchWithTop(16));
 
         String connectionMode = MainScreenPresentation.connectionModeTitle(
-                vowlanReady(), cloudEnabled, cloudRelayConfigured, cloudLastError);
+                localReady, cloudEnabled, cloudRelayConfigured, cloudLastError);
         String connectionDetail = MainScreenPresentation.connectionModeDetail(
-                vowlanReady(), cloudEnabled, cloudRelayConfigured, cloudLastError);
-        int connectionColor = vowlanReady() ? CYAN
-                : cloudEnabled && cloudRelayConfigured && cloudLastError.isEmpty() ? BLUE : WARNING;
+                localReady, cloudEnabled, cloudRelayConfigured, cloudLastError);
+        boolean relayWarning = cloudEnabled && (!cloudRelayConfigured || !cloudLastError.isBlank());
+        int connectionColor = relayWarning ? WARNING : localReady ? CYAN : cloudEnabled ? BLUE : WARNING;
         LinearLayout connectionCard = card(SURFACE, 18);
         connectionCard.setOrientation(LinearLayout.VERTICAL);
         connectionCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        connectionCard.addView(overline("当前连接模式"));
+        connectionCard.addView(overline("本机连接状态"));
         TextView connectionTitle = label(connectionMode, 18, connectionColor, Gravity.START);
         connectionTitle.setTypeface(Typeface.DEFAULT_BOLD);
         connectionCard.addView(connectionTitle, matchWithTop(5));

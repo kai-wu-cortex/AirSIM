@@ -37,10 +37,20 @@ final class CallDiagnosticFlow {
     private static final class CloudUplink {
         static final long STALL_MS = 4_000;
         long receivedAt = -1, receivedBytes, writtenAt = -1, writtenBytes;
+        long signalAt = -1, signalFrames, dequeueAt = -1, dequeued, socketAt = -1, socketFrames;
         PCMRelayTelemetry.CloudIngress baseline;
         boolean stalled;
 
         void observe(PCMRelayTelemetry.Sample relay, long now) {
+            var ingress = relay.ingress();
+            if (ingress != null && ingress.signalFrames() >= 0 && relay.upBytes() > 0) {
+                if (stalled || signalAt < 0 || signalFrames != ingress.signalFrames()) signalAt = now;
+                if (stalled || dequeueAt < 0 || dequeued != ingress.dequeuedFrames()) dequeueAt = now;
+                if (stalled || socketAt < 0 || socketFrames != ingress.socketFrames()) socketAt = now;
+                signalFrames = ingress.signalFrames();
+                dequeued = ingress.dequeuedFrames();
+                socketFrames = ingress.socketFrames();
+            }
             if (receivedAt < 0 || relay.upBytes() != receivedBytes) {
                 receivedAt = now;
                 receivedBytes = relay.upBytes();
@@ -49,6 +59,10 @@ final class CallDiagnosticFlow {
             stalled = now - receivedAt >= STALL_MS;
             if (stalled || receivedBytes == 0) writtenAt = -1;
         }
+
+        boolean silent(long now) { return signalAt >= 0 && now - signalAt >= STALL_MS; }
+        boolean queueStalled(long now) { return dequeueAt >= 0 && now - dequeueAt >= STALL_MS; }
+        boolean socketStalled(long now) { return socketAt >= 0 && now - socketAt >= STALL_MS; }
 
         boolean writeStalled(long up, long measurementAt) {
             if (up < 0 || receivedBytes == 0 || stalled) return false;
@@ -227,19 +241,36 @@ final class CallDiagnosticFlow {
         else if("other".equals(f.get("pcm_capture_route"))) node(s,4,State.ERROR,"实际输入不是运营商音频端口，需要路由适配",now);
         boolean liveMixedTx = mixed && "verified".equals(f.get("pcm_route")) && up>0
                 && "telephony".equals(f.get("pcm_route_observed"));
-        if(!"call_redirect".equals(f.get("pcm_profile")) && !liveMixedTx && "missing".equals(f.get("pcm_cap_tx"))) node(s,7,State.ERROR,"系统未提供 Telephony Tx / 厂商发送端口，需要适配",now);
+        String recovery = f.getOrDefault("pcm_tx_recovery", "none");
+        if ("exhausted".equals(recovery)) node(s,7,State.ERROR,
+                "上行恢复已达上限，保留下行 · "+safe(f.getOrDefault("pcm_tx_reason","unknown")),now);
+        else if ("rebinding".equals(recovery) || "rebuilding".equals(recovery))
+            node(s,7,State.WARNING,"正在恢复运营商发送端口，等待新的写入证据",now);
+        else if(!"call_redirect".equals(f.get("pcm_profile")) && !liveMixedTx && "missing".equals(f.get("pcm_cap_tx"))) node(s,7,State.ERROR,"系统未提供 Telephony Tx / 厂商发送端口，需要适配",now);
         else if("other".equals(f.get("pcm_route_observed"))) node(s,7,State.ERROR,"实际输出不是运营商发送端口，需要路由适配",now);
         else if(s.cloud != null && s.cloud.stalled) missingInput(s,now);
         else if(s.cloud != null && s.cloud.receivedBytes == 0)
             node(s,7,State.WAITING,"等待 N7 收到本次双工会话的上行音频",now);
+        else if(s.cloud != null && s.cloud.queueStalled(now))
+            node(s,7,State.ERROR,"N7 已收包，原始帧未持续出队，检查播放缓冲和上行速率",now);
+        else if(s.cloud != null && s.cloud.socketStalled(now))
+            node(s,7,State.ERROR,"原始帧已出队，写入 PCM 回环连接停滞",now);
         else if(s.cloud != null && s.cloud.writeStalled(up, measurementAt))
             node(s,7,State.ERROR,"N7 已收到上行 PCM，桥内写入持续未增加，检查播放队列、AudioTrack 和通话路由",now);
+        else if ((s.cloud != null && s.cloud.silent(now)) || number(f,"pcm_up_silent_ms") >= 4000)
+            node(s,7,State.WARNING,"最近上行持续全零，可能静音或无人说话，请双方轮流讲话确认",now);
+        else if (s.cloud != null && age >= 8000 && s.upstreamRate >= 0 && s.upstreamRate < 12000
+                && (s.upstreamRate > 0 || up == s.up))
+            node(s,7,State.WARNING,"桥内上行写入偏少 · "+s.upstreamRate+" B/s，参考 16000 B/s",now);
         else node(s,7,"verified".equals(f.get("pcm_route"))&&up>0?State.OK:State.WAITING,
                     "verified".equals(f.get("pcm_route"))&&up>0?"已观察到上行写入及通话路由；对端听音仍需确认":"等待上行写入和路由证据",now);
         if(now-s.lastSampleLog>=5000) {
             s.lastSampleLog=now;
             log.accept("call_flow session="+s.sequence+" event=rates capture_bps="+s.captureRate
-                    +" forward_bps="+s.forwardRate+" received_bps="+s.receiveRate+" bridge_uplink_bps="+s.upstreamRate+" transport="+s.transport);
+                    +" forward_bps="+s.forwardRate+" received_bps="+s.receiveRate+" bridge_uplink_bps="+s.upstreamRate
+                    +(s.cloud == null || s.cloud.signalAt < 0 ? "" : " rx_signal_frames="+s.cloud.signalFrames
+                        +" dequeued_frames="+s.cloud.dequeued+" socket_frames="+s.cloud.socketFrames)
+                    +" transport="+s.transport);
         }
     }
     private void missingInput(Session s, long now) {
@@ -272,6 +303,10 @@ final class CallDiagnosticFlow {
                 return;
             }
             if (wasStalled) s.receiveRate = -1; // discard the old zero-throughput window
+            if (s.cloud.silent(now)) {
+                node(s,6,State.WARNING,"云端仍在收包，最近上行持续全零，请核对 iPhone 静音和麦克风",now);
+                return;
+            }
         }
         rateNode(s,6,s.receiveRate,relay.upBytes(),age,s.transport+" 收到远端音频（PCM）",now);
     }
