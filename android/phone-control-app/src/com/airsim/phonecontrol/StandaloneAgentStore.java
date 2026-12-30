@@ -76,6 +76,10 @@ final class StandaloneAgentStore {
         return value;
     }
 
+    static boolean isPrivate(JSONObject value) {
+        return value != null && "private_v1".equals(value.optString("relay_mode", ""));
+    }
+
     synchronized void restoreSnapshot(String encoded) throws Exception {
         if (encoded == null || encoded.isBlank()) {
             if (!preferences.edit().remove(REGISTRATION).commit()) throw new IllegalStateException("registration_restore_failed");

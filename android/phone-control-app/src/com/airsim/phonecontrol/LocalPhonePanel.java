@@ -29,13 +29,15 @@ final class LocalPhonePanel {
           refresh();
         }
       };
-  private int generation;
+  private volatile int generation;
   private boolean observing, closed;
   private TextView callState;
   private Object cachedRows;
   private String query = "";
   private boolean missedOnly;
-  private volatile java.util.Map<String, String> contactNames = new java.util.HashMap<>();
+  private Map<String, String> contactNames = Collections.emptyMap();
+  private Map<Integer, String> slotLabels = Collections.emptyMap();
+  private LinearLayout feedback;
   private final Runnable tick =
       new Runnable() {
         public void run() {
@@ -59,7 +61,7 @@ final class LocalPhonePanel {
     this.activity = activity;
     this.sms = sms;
     root = LocalPhoneUI.column(activity);
-    root.setPadding(dp(18), dp(18), dp(18), dp(24));
+    root.setPadding(dp(16), 0, dp(16), dp(16));
     root.setBackgroundColor(LocalPhoneUI.bg(activity));
     list = LocalPhoneUI.column(activity);
     view = LocalPhoneUI.scroll(activity, root);
@@ -73,35 +75,68 @@ final class LocalPhonePanel {
       EditText input, java.util.function.BooleanSupplier dial, Runnable chooseSIM, Runnable role) {
     this.number = input;
     this.dial = dial;
-    LinearLayout heading = LocalPhoneUI.row(activity);
-    heading.addView(LocalPhoneUI.title(activity, "电话"), new LinearLayout.LayoutParams(0, -2, 1));
-    TextView options = LocalPhoneUI.iconButton(activity, "settings", "默认电话应用设置", false);
-    options.setOnClickListener(v -> role.run());
-    heading.addView(options, new LinearLayout.LayoutParams(dp(48), dp(48)));
+    LinearLayout heading = PhoneComponents.header(activity, "通话", null);
+    heading.addView(PhoneComponents.action(activity, "contacts", "联系人",
+        () -> activity.startActivity(new Intent(activity, LocalContactsActivity.class))));
     root.addView(heading);
     LinearLayout segments = LocalPhoneUI.row(activity);
-    segments.setPadding(dp(4), dp(4), dp(4), dp(4));
-    segments.setBackground(LocalPhoneUI.shape(activity, LocalPhoneUI.surface(activity), 28));
-    TextView keypad = LocalPhoneUI.button(activity, "拨号盘", false),
-        recent = LocalPhoneUI.button(activity, "最近通话", false);
-    segments.addView(keypad, new LinearLayout.LayoutParams(0, -2, 1));
-    segments.addView(recent, new LinearLayout.LayoutParams(0, -2, 1));
-    root.addView(segments, LocalPhoneUI.top(activity, 20));
+    TextView keypad = tab("拨号盘"), recent = tab("最近通话");
+    segments.addView(keypad, PhoneComponents.flex());
+    segments.addView(recent, PhoneComponents.flex());
+    root.addView(segments, LocalPhoneUI.top(activity, 4));
+    PhoneComponents.divider(root);
+
     LinearLayout pad = LocalPhoneUI.column(activity);
-    TextView sim =
-        LocalPhoneUI.button(activity, DefaultCallAccount.selectedLabel(activity) + "  ▾", false);
-    LocalPhoneUI.leadingIcon(sim, "sim", LocalPhoneUI.onContainer(activity));
+    TextView sim = LocalPhoneUI.button(activity, DefaultCallAccount.selectedLabel(activity), false);
+    sim.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 24));
+    sim.setTextColor(LocalPhoneUI.muted(activity));
+    sim.setMaxLines(2);
+    sim.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    sim.setCompoundDrawablesRelative(
+        LocalPhoneUI.icon(activity, "sim", LocalPhoneUI.accent(activity), 19), null,
+        LocalPhoneUI.icon(activity, "down", LocalPhoneUI.muted(activity), 18), null);
+    sim.setCompoundDrawablePadding(dp(8));
     sim.setOnClickListener(v -> chooseSIM.run());
-    pad.addView(sim, LocalPhoneUI.top(activity, 20));
+    LinearLayout.LayoutParams simParams = new LinearLayout.LayoutParams(-2, -2);
+    simParams.gravity = Gravity.CENTER_HORIZONTAL;
+    simParams.topMargin = dp(10);
+    pad.addView(sim, simParams);
+
+    LinearLayout display = LocalPhoneUI.row(activity);
+    display.setMinimumHeight(dp(88));
+    display.addView(new Space(activity), dp(48), 1);
     input.setGravity(Gravity.CENTER);
-    input.setTextSize(36);
+    input.setSingleLine(true);
+    input.setPadding(0, dp(6), 0, dp(6));
+    input.setTextDirection(View.TEXT_DIRECTION_LTR);
     input.setShowSoftInputOnFocus(false);
     input.setHint("输入号码");
     input.setTextColor(LocalPhoneUI.textColor(activity));
     input.setHintTextColor(LocalPhoneUI.muted(activity));
     input.setBackgroundColor(android.graphics.Color.TRANSPARENT);
-    input.setMinHeight(dp(88));
-    pad.addView(input, LocalPhoneUI.top(activity, 8));
+    display.addView(input, PhoneComponents.flex());
+    ImageButton delete = PhoneComponents.action(activity, "delete", "删除号码，长按清空", () -> {
+      int start = Math.max(0, Math.min(input.getSelectionStart(), input.getSelectionEnd()));
+      int end = Math.max(start, Math.max(input.getSelectionStart(), input.getSelectionEnd()));
+      if (start != end) input.getText().delete(start, end);
+      else if (start > 0) input.getText().delete(start - 1, start);
+    });
+    delete.setOnLongClickListener(v -> {
+      input.setText("");
+      return true;
+    });
+    display.addView(delete);
+    Runnable sizeNumber = () -> {
+      delete.setVisibility(input.length() == 0 ? View.INVISIBLE : View.VISIBLE);
+      input.setTextSize(input.length() == 0 ? 23 : input.length() <= 9 ? 40 : input.length() <= 12 ? 32 : 25);
+    };
+    input.addTextChangedListener(new android.text.TextWatcher() {
+      public void beforeTextChanged(CharSequence s, int a, int b, int count) {}
+      public void onTextChanged(CharSequence s, int a, int b, int count) { sizeNumber.run(); }
+      public void afterTextChanged(android.text.Editable e) {}
+    });
+    sizeNumber.run();
+    pad.addView(display, new LinearLayout.LayoutParams(-1, -2, 1));
     String[] digits = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
     String[] letters = {"", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ", "", "+", ""};
     for (int row = 0; row < 4; row++) {
@@ -110,18 +145,21 @@ final class LocalPhonePanel {
         int index = row * 3 + col;
         String key = digits[index];
         TextView cell = LocalPhoneUI.button(activity, key, false);
-        cell.setTextSize(32);
+        cell.setTextSize(30);
         cell.setContentDescription(key);
-        cell.setMinHeight(dp(64));
+        cell.setMinHeight(dp(66));
+        cell.setIncludeFontPadding(false);
         cell.setPadding(dp(4), dp(2), dp(4), dp(2));
         cell.setTypeface(android.graphics.Typeface.create("sans-serif", 0));
         cell.setTextColor(LocalPhoneUI.textColor(activity));
-        cell.setBackground(LocalPhoneUI.ripple(activity, LocalPhoneUI.surface(activity), 32));
+        cell.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 32));
         android.text.SpannableString label =
             new android.text.SpannableString(
                 key + "\n" + (letters[index].isEmpty() ? " " : letters[index]));
         label.setSpan(
-            new android.text.style.AbsoluteSizeSpan(12, true), key.length() + 1, label.length(), 0);
+            new android.text.style.AbsoluteSizeSpan(11, true), key.length() + 1, label.length(), 0);
+        label.setSpan(new android.text.style.ForegroundColorSpan(LocalPhoneUI.muted(activity)),
+            key.length() + 1, label.length(), 0);
         cell.setText(label);
         cell.setOnClickListener(
             v -> {
@@ -140,31 +178,17 @@ final class LocalPhonePanel {
       }
       pad.addView(line, LocalPhoneUI.top(activity, 8));
     }
-    LinearLayout actions = LocalPhoneUI.row(activity);
-    TextView call = LocalPhoneUI.button(activity, "拨打", true);
-    LocalPhoneUI.leadingIcon(call, "call", LocalPhoneUI.onAccent(activity));
-    call.setMinHeight(dp(64));
-    call.setTextSize(18);
+    TextView call = LocalPhoneUI.button(activity, "", true);
+    call.setMinHeight(dp(56));
+    call.setTextSize(16);
+    call.setBackground(LocalPhoneUI.ripple(activity, LocalPhoneUI.accent(activity), 28));
     dialButton = call;
     call.setOnClickListener(v -> submitDial());
-    actions.addView(call, new LinearLayout.LayoutParams(0, -2, 1));
-    TextView delete = LocalPhoneUI.iconButton(activity, "delete", "删除号码，长按清空", false);
-    delete.setPadding(dp(20), dp(20), dp(20), dp(20));
-    delete.setOnClickListener(
-        v -> {
-          int end = Math.max(0, input.getSelectionStart());
-          if (end > 0) input.getText().delete(end - 1, end);
-        });
-    delete.setOnLongClickListener(
-        v -> {
-          input.setText("");
-          return true;
-        });
-    LinearLayout.LayoutParams del = new LinearLayout.LayoutParams(dp(64), dp(64));
-    del.setMarginStart(dp(12));
-    actions.addView(delete, del);
-    pad.addView(actions, LocalPhoneUI.top(activity, 20));
-    LinearLayout feedback = LocalPhoneUI.row(activity);
+    LinearLayout.LayoutParams callLayout = LocalPhoneUI.top(activity, 24);
+    callLayout.setMarginStart(dp(26));
+    callLayout.setMarginEnd(dp(26));
+    pad.addView(call, callLayout);
+    feedback = LocalPhoneUI.row(activity);
     dialProgress = new ProgressBar(activity);
     dialProgress.setIndeterminate(true);
     dialProgress.setIndeterminateTintList(
@@ -187,14 +211,9 @@ final class LocalPhonePanel {
         });
     pad.addView(callState, LocalPhoneUI.top(activity, 12));
     refreshCallState();
-    TextView contacts = LocalPhoneUI.button(activity, "联系人", false);
-    contacts.setOnClickListener(
-        v -> activity.startActivity(new Intent(activity, LocalContactsActivity.class)));
-    pad.addView(contacts, LocalPhoneUI.top(activity, 12));
-    root.addView(pad);
+    root.addView(pad, new LinearLayout.LayoutParams(-1, -2, 1));
     LinearLayout recentContent = LocalPhoneUI.column(activity);
-    EditText recentSearch =
-        LocalPhoneUI.input(activity, "搜索姓名或号码", android.text.InputType.TYPE_CLASS_TEXT);
+    EditText recentSearch = searchBox("搜索姓名或号码");
     recentContent.addView(recentSearch);
     recentSearch.addTextChangedListener(
         new android.text.TextWatcher() {
@@ -214,7 +233,10 @@ final class LocalPhonePanel {
           filter.setText(missedOnly ? "仅未接来电 ▾" : "全部通话 ▾");
           if (cachedRows != null) render(cachedRows);
         });
-    recentContent.addView(filter, LocalPhoneUI.top(activity, 8));
+    LinearLayout filters = LocalPhoneUI.row(activity);
+    filters.addView(filter, PhoneComponents.flex());
+    filters.addView(PhoneComponents.action(activity, "settings", "默认电话应用设置", role));
+    recentContent.addView(filters, LocalPhoneUI.top(activity, 8));
     recentContent.addView(list, LocalPhoneUI.top(activity, 8));
     root.addView(recentContent, LocalPhoneUI.top(activity, 16));
     recentContent.setVisibility(View.GONE);
@@ -235,37 +257,70 @@ final class LocalPhonePanel {
           segment(recent, true);
         });
     selectPad.run();
-    refresh();
     return view;
+  }
+
+  private TextView tab(String title) {
+    TextView item = new TextView(activity) {
+      private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+      @Override protected void onDraw(android.graphics.Canvas canvas) {
+        super.onDraw(canvas);
+        if (!isSelected()) return;
+        paint.setColor(LocalPhoneUI.accent(activity));
+        float center = getWidth() / 2f;
+        canvas.drawRoundRect(center - dp(24), getHeight() - dp(3), center + dp(24),
+            getHeight() + dp(3), dp(3), dp(3), paint);
+      }
+      @Override public CharSequence getAccessibilityClassName() { return Button.class.getName(); }
+    };
+    item.setText(title);
+    item.setFocusable(true);
+    item.setTextSize(15);
+    item.setMinHeight(dp(48));
+    item.setGravity(Gravity.CENTER);
+    PhoneComponents.medium(item);
+    item.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 12));
+    return item;
   }
 
   private void segment(TextView item, boolean selected) {
     item.setSelected(selected);
-    item.setTextColor(selected ? LocalPhoneUI.onContainer(activity) : LocalPhoneUI.muted(activity));
-    item.setBackground(
-        LocalPhoneUI.ripple(
-            activity,
-            selected ? LocalPhoneUI.container(activity) : android.graphics.Color.TRANSPARENT,
-            24));
+    item.setTextColor(selected ? LocalPhoneUI.accent(activity) : LocalPhoneUI.muted(activity));
+  }
+
+  private EditText searchBox(String hint) {
+    EditText search = LocalPhoneUI.input(activity, hint, android.text.InputType.TYPE_CLASS_TEXT);
+    search.setSingleLine(true);
+    search.setMinHeight(dp(50));
+    search.setPadding(dp(16), dp(10), dp(16), dp(10));
+    search.setBackground(LocalPhoneUI.shape(activity, LocalPhoneUI.navigation(activity), 14));
+    LocalPhoneUI.leadingIcon(search, "search", LocalPhoneUI.muted(activity));
+    return search;
   }
 
   View messages() {
-    root.addView(LocalPhoneUI.title(activity, "短信"));
-    TextView role =
-        LocalPhoneUI.button(
-            activity, DefaultSMSRole.held(activity) ? "已是默认短信应用 · 管理默认应用" : "设为默认短信应用", false);
-    role.setOnClickListener(
-        v -> {
-          if (DefaultSMSRole.held(activity))
-            activity.startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
-          else DefaultSMSRole.request(activity);
-        });
-    root.addView(role, LocalPhoneUI.top(activity, 12));
-    EditText search =
-        LocalPhoneUI.input(activity, "搜索号码或短信", android.text.InputType.TYPE_CLASS_TEXT);
-    search.setSingleLine(true);
-    LocalPhoneUI.leadingIcon(search, "search", LocalPhoneUI.muted(activity));
-    root.addView(search, LocalPhoneUI.top(activity, 20));
+    LinearLayout heading = PhoneComponents.header(activity, "短信", null);
+    ImageButton options = PhoneComponents.action(activity, "more", "短信选项", null);
+    options.setOnClickListener(v -> {
+      PopupMenu menu = new PopupMenu(activity, v);
+      menu.getMenu().add(DefaultSMSRole.held(activity) ? "管理默认应用" : "设为默认短信应用")
+          .setOnMenuItemClickListener(item -> {
+            if (DefaultSMSRole.held(activity)) {
+              try {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+              } catch (ActivityNotFoundException | SecurityException e) {
+                Toast.makeText(activity, "请在系统设置中管理默认应用", Toast.LENGTH_SHORT).show();
+              }
+            } else DefaultSMSRole.request(activity);
+            return true;
+          });
+      menu.getMenu().add("刷新本机短信").setOnMenuItemClickListener(item -> { refresh(); return true; });
+      menu.show();
+    });
+    heading.addView(options);
+    root.addView(heading);
+    EditText search = searchBox("搜索号码或短信");
+    root.addView(search, LocalPhoneUI.top(activity, 7));
     search.addTextChangedListener(
         new android.text.TextWatcher() {
           public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -277,24 +332,19 @@ final class LocalPhonePanel {
 
           public void afterTextChanged(android.text.Editable e) {}
         });
-    root.addView(
-        LocalPhoneUI.text(activity, "本机短信 · 最近 500 条", 12, LocalPhoneUI.muted(activity)),
-        LocalPhoneUI.top(activity, 16));
     root.addView(list, LocalPhoneUI.top(activity, 12));
-    root.setPadding(dp(16), dp(20), dp(16), dp(100));
+    root.setPadding(dp(16), 0, dp(16), dp(96));
     FrameLayout frame = new FrameLayout(activity);
     frame.addView(view, new FrameLayout.LayoutParams(-1, -1));
-    TextView compose = LocalPhoneUI.button(activity, "写短信", true);
-    LocalPhoneUI.leadingIcon(compose, "edit", LocalPhoneUI.onAccent(activity));
+    TextView compose = LocalPhoneUI.button(activity, "写短信", false);
+    LocalPhoneUI.leadingIcon(compose, "edit", LocalPhoneUI.onContainer(activity));
     compose.setMinHeight(dp(56));
-    compose.setBackground(LocalPhoneUI.ripple(activity, LocalPhoneUI.accent(activity), 16));
-    compose.setElevation(dp(3));
+    compose.setBackground(LocalPhoneUI.ripple(activity, LocalPhoneUI.container(activity), 16));
     compose.setOnClickListener(v -> openSMS(""));
     FrameLayout.LayoutParams fp =
         new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
     fp.setMargins(dp(16), dp(16), dp(16), dp(16));
     frame.addView(compose, fp);
-    refresh();
     return frame;
   }
 
@@ -384,7 +434,16 @@ final class LocalPhonePanel {
   private void renderDialFeedback() {
     if (dialButton == null) return;
     dialButton.setEnabled(!dialFeedback.busy());
-    dialButton.setText(dialFeedback.animating() ? "正在拨号…" : dialFeedback.busy() ? "通话中" : "拨打");
+    String title = dialFeedback.animating() ? "正在拨号…" : dialFeedback.busy() ? "通话中" : "拨打";
+    if (!title.equals(dialButton.getContentDescription())) {
+      android.text.SpannableString label = new android.text.SpannableString("\uFFFC  " + title);
+      label.setSpan(new android.text.style.ImageSpan(
+              LocalPhoneUI.icon(activity, "call", LocalPhoneUI.onAccent(activity), 21),
+              android.text.style.DynamicDrawableSpan.ALIGN_CENTER), 0, 1, 0);
+      dialButton.setText(label);
+      dialButton.setContentDescription(title);
+    }
+    feedback.setVisibility(dialFeedback.label().isEmpty() && !dialFeedback.animating() ? View.GONE : View.VISIBLE);
     dialButton.setAlpha(dialFeedback.busy() ? 0.7f : 1f);
     if (dialStatus != null && !dialFeedback.label().contentEquals(dialStatus.getText()))
       dialStatus.setText(dialFeedback.label());
@@ -397,6 +456,7 @@ final class LocalPhonePanel {
     int token = ++generation;
     String permission = sms ? Manifest.permission.READ_SMS : Manifest.permission.READ_CALL_LOG;
     if (activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+      clearHistory();
       list.removeAllViews();
       TextView grant = LocalPhoneUI.button(activity, sms ? "授权读取本机短信" : "授权读取通话记录", false);
       grant.setOnClickListener(
@@ -410,25 +470,33 @@ final class LocalPhonePanel {
     }
     READS.execute(
         () -> {
+          if (token != generation) return;
           try {
             Object rows =
                 sms ? LocalPhoneData.messages(activity) : LocalPhoneData.recents(activity);
+            Map<String, String> names = new HashMap<>();
+            Map<Integer, String> slots = new HashMap<>();
             if (sms) {
-              Map<String, String> names = new HashMap<>();
-              for (var m : (List<LocalPhonePresentation.Message>) rows)
+              for (var m : (List<LocalPhonePresentation.Message>) rows) {
+                if (token != generation) return;
                 if (!names.containsKey(m.address()))
                   names.put(m.address(), LocalContacts.name(activity, m.address()));
-              contactNames = names;
+                // Only resolve the provider's actual sub ID, never the outgoing default.
+                slots.computeIfAbsent(m.subscription(), id -> LocalSubscriptions.incoming(activity, id).slot());
+              }
             }
             activity.runOnUiThread(
                 () -> {
                   if (closed || token != generation || activity.isDestroyed()) return;
+                  contactNames = names;
+                  slotLabels = slots;
                   render(rows);
                 });
           } catch (RuntimeException e) {
             activity.runOnUiThread(
                 () -> {
                   if (closed || token != generation) return;
+                  clearHistory();
                   list.removeAllViews();
                   list.addView(
                       LocalPhoneUI.text(
@@ -441,6 +509,12 @@ final class LocalPhonePanel {
         });
   }
 
+  private void clearHistory() {
+    cachedRows = null;
+    contactNames = Collections.emptyMap();
+    slotLabels = Collections.emptyMap();
+  }
+
   @SuppressWarnings("unchecked")
   private void render(Object data) {
     cachedRows = data;
@@ -448,56 +522,89 @@ final class LocalPhonePanel {
     list.removeAllViews();
     if (sms) {
       List<LocalPhonePresentation.Message> all = (List<LocalPhonePresentation.Message>) data;
+      long now = System.currentTimeMillis();
       Set<String> matches = new HashSet<>();
       for (var m : all)
-        if ((m.address() + " " + contactNames.getOrDefault(m.address(), "") + " " + m.body())
+        if ((m.address() + " " + contactNames.getOrDefault(m.address(), "") + " " + m.body()
+                + " " + LocalPhonePresentation.simLabel(m, slotLabels))
             .toLowerCase(java.util.Locale.ROOT)
             .contains(query)) matches.add(LocalPhonePresentation.peer(m.address()));
       for (var row : LocalPhonePresentation.threads(all)) {
         if (!query.isEmpty() && !matches.contains(row.key())) continue;
+        if (list.getChildCount() != 0) PhoneComponents.divider(list);
         LinearLayout cell = LocalPhoneUI.row(activity);
-        cell.setGravity(Gravity.TOP);
-        cell.setPadding(dp(12), dp(16), dp(12), dp(16));
-        cell.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 20));
+        cell.setMinimumHeight(dp(73));
+        cell.setPaddingRelative(0, dp(11), 0, dp(11));
+        cell.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 12));
         cell.setFocusable(true);
-        cell.addView(LocalPhoneUI.avatar(activity), new LinearLayout.LayoutParams(dp(44), dp(44)));
+        String name = contactNames.getOrDefault(row.address(), "");
+        boolean named = name != null && !name.isBlank() && !name.equals(row.address());
+        boolean unread = row.unread() > 0;
+        if (named) {
+          TextView initial = LocalPhoneUI.text(
+              activity, name.substring(0, name.offsetByCodePoints(0, 1)), 16,
+              unread ? LocalPhoneUI.onContainer(activity) : LocalPhoneUI.muted(activity));
+          initial.setGravity(Gravity.CENTER);
+          PhoneComponents.medium(initial);
+          initial.setBackground(LocalPhoneUI.shape(activity,
+              unread ? LocalPhoneUI.container(activity) : LocalPhoneUI.navigation(activity), 21));
+          initial.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+          cell.addView(initial, dp(41), dp(41));
+        } else {
+          ImageView avatar = LocalPhoneUI.avatar(activity);
+          if (!unread) {
+            avatar.setBackground(LocalPhoneUI.shape(activity, LocalPhoneUI.navigation(activity), 21));
+            avatar.setImageDrawable(LocalPhoneUI.icon(activity, "person", LocalPhoneUI.muted(activity), 22));
+          }
+          cell.addView(avatar, dp(41), dp(41));
+        }
         LinearLayout copy = LocalPhoneUI.column(activity);
-        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -2, 1);
-        cp.setMarginStart(dp(16));
+        LinearLayout.LayoutParams cp = PhoneComponents.flex();
+        cp.setMarginStart(dp(13));
         cell.addView(copy, cp);
         LinearLayout line = LocalPhoneUI.row(activity);
-        TextView peer =
-            LocalPhoneUI.text(
-                activity,
-                contactNames.getOrDefault(row.address(), row.address()),
-                16,
-                LocalPhoneUI.textColor(activity));
-        peer.setSingleLine(true);
-        peer.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        peer.setTypeface(
-            android.graphics.Typeface.create(
-                row.unread() > 0 ? "sans-serif-medium" : "sans-serif", 0));
-        line.addView(peer, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView date =
-            LocalPhoneUI.text(
-                activity,
-                LocalPhonePresentation.time(row.latest().date()),
-                12,
-                row.unread() > 0 ? LocalPhoneUI.accent(activity) : LocalPhoneUI.muted(activity));
-        LinearLayout.LayoutParams dateP = new LinearLayout.LayoutParams(-2, -2);
-        dateP.setMarginStart(dp(8));
-        line.addView(date, dateP);
-        copy.addView(line);
-        TextView body =
-            LocalPhoneUI.text(activity, row.latest().body(), 14, LocalPhoneUI.muted(activity));
-        body.setMaxLines(2);
-        body.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        copy.addView(body, LocalPhoneUI.top(activity, 4));
-        if (row.unread() > 0) {
-          TextView badge =
-              LocalPhoneUI.text(activity, row.unread() + " 条未读", 12, LocalPhoneUI.accent(activity));
-          copy.addView(badge, LocalPhoneUI.top(activity, 4));
+        TextView peer = LocalPhoneUI.text(activity, named ? name : row.address(), 16, LocalPhoneUI.textColor(activity));
+        PhoneComponents.compact(peer);
+        if (unread) peer.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        else PhoneComponents.medium(peer);
+        LinearLayout identity = LocalPhoneUI.row(activity);
+        // Shrink the sender first on narrow screens. Never push the SIM chip or time out of view.
+        identity.addView(peer, new LinearLayout.LayoutParams(-2, -2, 1));
+        String slot = LocalPhonePresentation.simLabel(row.latest(), slotLabels);
+        if (!slot.isBlank()) {
+          TextView badge = LocalPhoneUI.text(activity, slot, 12,
+              "SIM 2".equals(slot) ? LocalPhoneUI.onContainer(activity) : LocalPhoneUI.muted(activity));
+          PhoneComponents.medium(badge);
+          badge.setPadding(dp(6), dp(2), dp(6), dp(2));
+          badge.setBackground(LocalPhoneUI.shape(activity,
+              "SIM 2".equals(slot) ? LocalPhoneUI.container(activity) : LocalPhoneUI.navigation(activity), 5));
+          LinearLayout.LayoutParams chip = new LinearLayout.LayoutParams(-2, -2);
+          chip.setMarginStart(dp(7));
+          identity.addView(badge, chip);
         }
+        LinearLayout sender = LocalPhoneUI.row(activity);
+        sender.addView(identity, -2, -2);
+        line.addView(sender, PhoneComponents.flex());
+        TextView date = LocalPhoneUI.text(activity,
+            LocalPhonePresentation.threadTime(row.latest().date(), now), 12,
+            unread ? LocalPhoneUI.accent(activity) : LocalPhoneUI.muted(activity));
+        date.setPaddingRelative(dp(6), 0, 0, 0);
+        line.addView(date);
+        if (unread) {
+          PhoneComponents.medium(date);
+          View dot = new View(activity);
+          dot.setContentDescription(row.unread() + " 条未读");
+          dot.setBackground(LocalPhoneUI.shape(activity, LocalPhoneUI.accent(activity), 5));
+          LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(8), dp(8));
+          dotParams.setMarginStart(dp(7));
+          line.addView(dot, dotParams);
+        }
+        copy.addView(line);
+        TextView body = LocalPhoneUI.text(activity, row.latest().body().replace('\n', ' '), 14,
+            unread ? LocalPhoneUI.textColor(activity) : LocalPhoneUI.muted(activity));
+        PhoneComponents.compact(body);
+        if (unread) PhoneComponents.medium(body);
+        copy.addView(body, LocalPhoneUI.top(activity, 4));
         cell.setOnClickListener(v -> openSMS(row.address()));
         list.addView(cell, new LinearLayout.LayoutParams(-1, -2));
       }
@@ -508,18 +615,24 @@ final class LocalPhonePanel {
             && !(row.number() + " " + row.name())
                 .toLowerCase(java.util.Locale.ROOT)
                 .contains(query)) continue;
-        LinearLayout cell = LocalPhoneUI.card(activity);
+        if (list.getChildCount() != 0) PhoneComponents.divider(list);
+        LinearLayout cell = LocalPhoneUI.column(activity);
+        cell.setMinimumHeight(dp(74));
+        cell.setPaddingRelative(dp(2), dp(12), dp(2), dp(12));
+        cell.setBackground(LocalPhoneUI.ripple(activity, android.graphics.Color.TRANSPARENT, 12));
         String label = row.name() == null || row.name().isEmpty() ? row.number() : row.name();
         TextView title =
             LocalPhoneUI.text(
                 activity,
                 label == null || label.isEmpty() ? "未知号码" : label,
-                18,
+                16,
                 row.type() == 3 ? LocalPhoneUI.error(activity) : LocalPhoneUI.textColor(activity));
         LocalPhoneUI.leadingIcon(
             title,
             "call",
             row.type() == 3 ? LocalPhoneUI.error(activity) : LocalPhoneUI.muted(activity));
+        PhoneComponents.medium(title);
+        PhoneComponents.compact(title);
         cell.addView(title);
         String direction =
             switch (row.type()) {
@@ -529,7 +642,7 @@ final class LocalPhonePanel {
               case 5 -> "已拒接";
               default -> "通话";
             };
-        cell.addView(
+        TextView detail =
             LocalPhoneUI.text(
                 activity,
                 direction
@@ -539,8 +652,9 @@ final class LocalPhonePanel {
                     + row.duration()
                     + " 秒",
                 14,
-                LocalPhoneUI.muted(activity)),
-            LocalPhoneUI.top(activity, 6));
+                LocalPhoneUI.muted(activity));
+        detail.setPaddingRelative(dp(32), 0, 0, 0);
+        cell.addView(detail, LocalPhoneUI.top(activity, 4));
         cell.setFocusable(true);
         cell.setOnClickListener(
             v -> {
@@ -566,7 +680,7 @@ final class LocalPhonePanel {
                       })
                   .show();
             });
-        list.addView(cell, LocalPhoneUI.top(activity, 8));
+        list.addView(cell, -1, -2);
       }
     }
     if (list.getChildCount() == 0) {

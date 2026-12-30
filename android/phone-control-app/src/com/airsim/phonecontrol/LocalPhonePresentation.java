@@ -69,6 +69,25 @@ final class LocalPhonePresentation {
     return merged;
   }
 
+  static String simLabel(Message message, Map<Integer, String> labels) {
+    if (message.subscription < 0 || message.subscription == Integer.MAX_VALUE) return "";
+    return labels.getOrDefault(message.subscription, "");
+  }
+
+  static String threadTime(long date, long now) {
+    Calendar value = Calendar.getInstance(), day = Calendar.getInstance();
+    value.setTimeInMillis(date);
+    day.setTimeInMillis(now);
+    int year = day.get(Calendar.YEAR);
+    if (value.get(Calendar.YEAR) == year && value.get(Calendar.DAY_OF_YEAR) == day.get(Calendar.DAY_OF_YEAR))
+      return new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(date));
+    day.add(Calendar.DATE, -1);
+    if (value.get(Calendar.YEAR) == day.get(Calendar.YEAR)
+        && value.get(Calendar.DAY_OF_YEAR) == day.get(Calendar.DAY_OF_YEAR)) return "昨天";
+    return new SimpleDateFormat(value.get(Calendar.YEAR) == year ? "M月d日" : "yy/M/d", Locale.CHINA)
+        .format(new Date(date));
+  }
+
   static String time(long date) {
     Calendar today = Calendar.getInstance(), value = Calendar.getInstance();
     value.setTimeInMillis(date);

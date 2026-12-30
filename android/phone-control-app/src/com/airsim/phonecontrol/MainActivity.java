@@ -1,5 +1,6 @@
 package com.airsim.phonecontrol;
 
+import com.airsim.phonecontrol.voble.VoBLEGatewayService;
 import android.Manifest;
 import android.app.Activity;
 import android.app.role.RoleManager;
@@ -81,6 +82,23 @@ public final class MainActivity extends Activity {
     private enum Page { STATUS, CALLS, MESSAGES, DEBUG, SETTINGS }
     private LocalPhonePanel localPhonePanel;
     private String localDialDraft = "";
+    private StandaloneDashboard dashboard;
+    private PhoneSettings phoneSettings;
+    private PhoneSettings.Group settingsGroup;
+    private CallFlowPanel callFlow;
+    private boolean debugTools;
+    private boolean cloudStatusRead;
+    private boolean customRelay;
+    private int pairedPhones;
+    private boolean storedBluetooth;
+    private long pairingCheckedAt;
+    private final Runnable flowTick = new Runnable() {
+        @Override public void run() {
+            if (!resumed || callFlow == null) return;
+            callFlow.render();
+            handler.postDelayed(this, 1_000);
+        }
+    };
     private enum Feature { VOWLAN, AGENT, PCM, PUSH, SHIZUKU }
 
     private FrameLayout contentHost;
@@ -162,7 +180,7 @@ public final class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable debugRefresh = new Runnable() {
         @Override public void run() {
-            if (currentPage == Page.DEBUG && realtimeLogging) {
+            if (resumed && currentPage == Page.DEBUG && debugRows != null && realtimeLogging) {
                 refreshDebugLog();
                 handler.postDelayed(this, 2_000);
             }
@@ -180,10 +198,11 @@ public final class MainActivity extends Activity {
         if (RuntimeMode.isStandalone(this)) {
             LocalPhoneUI.theme(this);
             BG = LocalPhoneUI.bg(this); SURFACE = LocalPhoneUI.surface(this);
-            SURFACE_HIGH = SURFACE; BORDER = LocalPhoneUI.outline(this);
+            SURFACE_HIGH = LocalPhoneUI.raised(this); BORDER = LocalPhoneUI.outline(this);
             PRIMARY = LocalPhoneUI.accent(this); CYAN = PRIMARY; BLUE = PRIMARY;
             TEXT = LocalPhoneUI.textColor(this); MUTED = LocalPhoneUI.muted(this);
-            WARNING = LocalPhoneUI.dark(this) ? 0xffffd28a : 0xff795900;
+            WARNING = LocalPhoneUI.warning(this);
+            agentRefreshColor = MUTED;
             DANGER = LocalPhoneUI.error(this);
         }
         super.onCreate(state);
@@ -197,6 +216,7 @@ public final class MainActivity extends Activity {
             renderAudioCompatibility();
             refreshPrivilegeTile();
             refreshCloudSMSStatus();
+            refreshOverview();
             if (currentPage == Page.SETTINGS) refreshShizukuStatus();
             return bridge.bridgeRunning();
         }, this::renderPCMStatus, new LiveStatusPoller.Scheduler() {
@@ -210,11 +230,16 @@ public final class MainActivity extends Activity {
         configureWindow();
         setContentView(buildShell());
         if (state != null) localDialDraft = state.getString("local_dial_draft", "");
-        showPage(Page.STATUS);
+        Page restorePage = Page.STATUS;
         if (state != null && RuntimeMode.isStandalone(this)) {
-            try { showPage(Page.valueOf(state.getString("local_page", "STATUS"))); }
-            catch (IllegalArgumentException ignored) { }
+            try {
+                restorePage = Page.valueOf(state.getString("local_page", "STATUS"));
+                if (restorePage == Page.DEBUG) debugTools = state.getBoolean("debug_tools");
+                if (restorePage == Page.SETTINGS && state.containsKey("settings_group"))
+                    settingsGroup = PhoneSettings.Group.valueOf(state.getString("settings_group"));
+            } catch (IllegalArgumentException ignored) { }
         }
+        showPage(restorePage);
         handleLocalIntent(getIntent());
         refreshStatus();
         refreshAgent();
@@ -313,7 +338,7 @@ public final class MainActivity extends Activity {
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 if (RuntimeMode.isStandalone(this)) {
                     view.setPadding(bars.left, bars.top, bars.right, ime.bottom > bars.bottom ? ime.bottom : 0);
-                    bottomBar.setPadding(dp(4), dp(8), dp(4), dp(8) + (ime.bottom > bars.bottom ? 0 : bars.bottom));
+                    bottomBar.setPadding(dp(4), dp(8), dp(4), dp(6) + (ime.bottom > bars.bottom ? 0 : bars.bottom));
                 } else view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
                 View focused = getCurrentFocus();
                 if (focused instanceof EditText && ime.bottom > 0) focused.post(() ->
@@ -333,7 +358,8 @@ public final class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER);
         bar.setPadding(dp(10), dp(6), dp(10), dp(8));
-        bar.setBackground(rounded(SURFACE, RuntimeMode.isStandalone(this) ? 0 : 28, BORDER, RuntimeMode.isStandalone(this) ? 0 : 1));
+        if (RuntimeMode.isStandalone(this)) bar.setBackgroundColor(LocalPhoneUI.navigation(this));
+        else bar.setBackground(rounded(SURFACE, 28, BORDER, 1));
         navigationItems.clear();
         bar.addView(navigationItem("状态", android.R.drawable.presence_online, Page.STATUS), weighted());
         bar.addView(navigationItem("通话", android.R.drawable.sym_action_call, Page.CALLS), weighted());
@@ -350,11 +376,17 @@ public final class MainActivity extends Activity {
         item.setCompoundDrawablePadding(dp(3));
         item.setPadding(dp(4), dp(4), dp(4), dp(4));
         if (RuntimeMode.isStandalone(this)) {
-            item.setMinHeight(dp(64)); item.setFocusable(true);
+            item.setMinHeight(dp(54));
+            item.setPadding(dp(2), 0, dp(2), 0);
+            item.setFocusable(true);
             item.setBackground(LocalPhoneUI.ripple(this, Color.TRANSPARENT, 20));
             item.setContentDescription(title);
         }
-        item.setOnClickListener(ignored -> showPage(page));
+        item.setOnClickListener(ignored -> {
+            if (page == Page.SETTINGS) settingsGroup = null;
+            if (page == Page.DEBUG) debugTools = false;
+            showPage(page);
+        });
         item.setTag(page);
         navigationItems.add(item);
         return item;
@@ -365,6 +397,15 @@ public final class MainActivity extends Activity {
         if (RuntimeMode.isStandalone(this) && currentPage == Page.CALLS && number != null) localDialDraft = number.getText().toString();
         if (localPhonePanel != null) { localPhonePanel.close(); localPhonePanel = null; }
         if (pcmStatusPoller != null) pcmStatusPoller.stop();
+        if (callFlow != null) callFlow.close();
+        handler.removeCallbacks(flowTick);
+        callFlow = null;
+        dashboard = null;
+        phoneSettings = null;
+        agentRefreshResult = null;
+        debugRows = null;
+        if (page != Page.SETTINGS) settingsGroup = null;
+        if (page != Page.DEBUG) debugTools = false;
         voBLEAuthenticationVisible = false;
         handler.removeCallbacks(voBLEAuthenticationRefresh);
         voBLEAuthenticationStatusView = null;
@@ -397,7 +438,8 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         updateNavigation();
         if (localPhonePanel != null && resumed) localPhonePanel.resume();
-        if (page == Page.DEBUG && realtimeLogging) handler.post(debugRefresh);
+        if (resumed && callFlow != null) handler.post(flowTick);
+        if (resumed && page == Page.DEBUG && realtimeLogging && debugRows != null) handler.post(debugRefresh);
         if ((page == Page.STATUS || page == Page.SETTINGS) && resumed) {pcmStatusPoller.start();if(startupSetupPending) scheduleStartupSetup();}
     }
 
@@ -421,9 +463,102 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void setAlertMode(String mode) {
+        AppConfig.setMode(this, mode);
+        selectedMode = mode;
+    }
+
+    private void openHomeLink(StandaloneDashboard.Link link) {
+        switch (link) {
+            case PAIR -> openPairingPage();
+            case LAN -> showFeatureDetails(Feature.VOWLAN);
+            case CALL -> {
+                if (dialerRoleHeld() && granted(Manifest.permission.CALL_PHONE)) showPage(Page.CALLS);
+                else openSettings(PhoneSettings.Group.ROLES);
+            }
+            case SMS -> showPage(Page.MESSAGES);
+            case BLUETOOTH -> openVoBLEAuthenticationPage();
+            case RELAY -> showFeatureDetails(Feature.PUSH);
+            case AUDIO -> showFeatureDetails(Feature.PCM);
+            case PRIVILEGE -> showFeatureDetails(Feature.SHIZUKU);
+            case FLOW -> showPage(Page.DEBUG);
+            case AGENT -> showFeatureDetails(Feature.AGENT);
+            case LOGS -> openDebugTools(true);
+        }
+    }
+
+    private boolean granted(String permission) {
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void readPairingSummary() {
+        // Pairing credentials are stable between page changes. The live poll only needs counts.
+        pairedPhones = VoWLANPairingStore.records(this).size();
+        storedBluetooth = VoBLEGatewayService.hasStoredCredential(this);
+        pairingCheckedAt = android.os.SystemClock.elapsedRealtime();
+    }
+
+    private void refreshOverview() {
+        if ((dashboard == null && phoneSettings == null) || bottomBar.getVisibility() != View.VISIBLE) return;
+        if (android.os.SystemClock.elapsedRealtime() - pairingCheckedAt >= 10_000) readPairingSummary();
+        boolean bleActive = VoBLEGatewayService.isAuthenticated();
+        String privilege = privilegeReady() ? ShizukuBridgeManager.get(this).activePrivilegeLabel() : "";
+        boolean error = !cloudLastError.isBlank() && (cloudEnabled || !cloudStatusRead);
+        String relay = HostStatusPresentation.relay(cloudStatusRead, cloudEnabled, cloudRelayConfigured, error, customRelay);
+        if (phoneSettings != null) phoneSettings.bind(pairedPhones, bleActive, storedBluetooth, relay, privilege);
+        if (dashboard != null) {
+            boolean dialer = dialerRoleHeld();
+            dashboard.bind(new StandaloneDashboard.State(pairedPhones, vowlanReady(dialer, pairedPhones > 0),
+                    bleActive, storedBluetooth, cloudRelayConfigured, relay, error, privilege, pcmBridgeRunning(), dialer,
+                    granted(Manifest.permission.CALL_PHONE), granted(Manifest.permission.RECEIVE_SMS),
+                    granted(Manifest.permission.SEND_SMS), agentOnline, agentDetail,
+                    CallFlowPresentation.latest(CallDiagnostics.snapshots())));
+        }
+    }
+
+    private View standaloneStatus() {
+        readPairingSummary();
+        dashboard = new StandaloneDashboard(this, latestActivity(), this::openHomeLink, this::setAlertMode);
+        cloudSMSStatus = dashboard.cloudSMS;
+        refreshCloudSMSStatus();
+        refreshOverview();
+        CallDiagnostics.load(this, () -> { if (!isDestroyed() && dashboard != null) refreshOverview(); });
+        return scroll(dashboard.body);
+    }
+
+    private void openDebugTools(boolean visible) {
+        debugTools = visible;
+        showPage(Page.DEBUG);
+    }
+
+    private void openSettings(PhoneSettings.Group group) {
+        settingsGroup = group;
+        showPage(Page.SETTINGS);
+    }
+
+    private void addDeviceSettings(LinearLayout root) {
+        boolean paired = VoWLANPairingStore.configured(this);
+        PhoneComponents.section(root, "本机连接状态");
+        boolean ready = vowlanReady();
+        root.addView(label(MainScreenPresentation.connectionModeTitle(
+                ready, cloudEnabled, cloudRelayConfigured, cloudLastError), 16, TEXT, Gravity.START), matchWithTop(8));
+        root.addView(description(MainScreenPresentation.connectionModeDetail(
+                ready, cloudEnabled, cloudRelayConfigured, cloudLastError)), matchWithTop(6));
+        PhoneComponents.entry(root, "wifi", "VoWLAN", paired ? "已配对" : "未配对",
+                () -> showFeatureDetails(Feature.VOWLAN));
+        root.addView(description(vowlanNetworkLine()));
+        PhoneComponents.entry(root, "bluetooth", "蓝牙 VoBLE", "认证管理", this::openVoBLEAuthenticationPage);
+        root.addView(description(VoBLEGatewayService.diagnosticsSummary()));
+        PhoneComponents.entry(root, "cloud", "云端 Relay", "连接详情", () -> showFeatureDetails(Feature.PUSH));
+        TextView pair = primaryButton(paired ? "配对其他 iPhone" : "配对 iPhone", PRIMARY);
+        pair.setOnClickListener(v -> openPairingPage());
+        root.addView(pair, matchWithTop(16));
+    }
+
     private View statusPage() {
+        if (RuntimeMode.isStandalone(this)) return standaloneStatus();
         LinearLayout root = pageRoot();
-        root.addView(pageTitle(RuntimeMode.isStandalone(this) ? "AirSIM" : "AirSIM Bridge", "运行中"));
+        root.addView(pageTitle("AirSIM Bridge", "运行中"));
 
         boolean paired = VoWLANPairingStore.configured(this);
         LinearLayout hero = card(SURFACE_HIGH, 24);
@@ -461,11 +596,6 @@ public final class MainActivity extends Activity {
         connectionTitle.setTypeface(Typeface.DEFAULT_BOLD);
         connectionCard.addView(connectionTitle, matchWithTop(5));
         connectionCard.addView(label(connectionDetail, 13, MUTED, Gravity.START), matchWithTop(5));
-        if (RuntimeMode.isStandalone(this)) {
-            cloudSMSStatus = label("", 13, MUTED, Gravity.START);
-            connectionCard.addView(cloudSMSStatus, matchWithTop(5));
-            refreshCloudSMSStatus();
-        }
         root.addView(connectionCard, matchWithTop(12));
 
         LinearLayout bluetoothCard = card(SURFACE, 18);
@@ -581,8 +711,14 @@ public final class MainActivity extends Activity {
     }
 
     private View debugPage() {
-        LinearLayout root = pageRoot();
-        root.addView(pageTitle("Debug 诊断", null));
+        if (RuntimeMode.isStandalone(this) && !debugTools) {
+            callFlow = new CallFlowPanel(this, this::exportDebugLog, () -> openDebugTools(true));
+            return scroll(callFlow.body);
+        }
+        boolean standalone = RuntimeMode.isStandalone(this);
+        LinearLayout root = standalone ? PhoneComponents.page(this, 16) : pageRoot();
+        root.addView(standalone ? PhoneComponents.header(this, "调试工具与日志", () -> openDebugTools(false))
+                : pageTitle("Debug 诊断", null));
         root.addView(smsAssistCard(), matchWithTop(14));
 		if (CrashReportStore.hasReport(getFilesDir())) {
 			LinearLayout crashCard = card(Color.rgb(57, 31, 36), 22);
@@ -675,17 +811,57 @@ public final class MainActivity extends Activity {
     }
 
     private View settingsPage() {
+        if (RuntimeMode.isStandalone(this)) {
+            if (settingsGroup == null) {
+                readPairingSummary();
+                phoneSettings = new PhoneSettings(this, this::openSettings, () -> showFeatureDetails(Feature.PUSH),
+                        this::openVoBLEAuthenticationPage, dialerRoleHeld(), DefaultSMSRole.held(this));
+                refreshOverview();
+                return scroll(phoneSettings.body);
+            }
+            LinearLayout root = PhoneComponents.page(this, 16);
+            root.addView(PhoneComponents.header(this, settingsGroup.title, () -> openSettings(null)));
+            switch (settingsGroup) {
+                case DEVICE -> addDeviceSettings(root);
+                case ROLES -> addRolesSettings(root);
+                case ACCOUNT -> addAccountSettings(root);
+                case SMS -> addSmsSettings(root);
+                case BRIDGE -> addBridgeSettings(root);
+                case AUDIO -> addAudioSettings(root);
+                case NETWORK -> addNetworkSettings(root);
+                case AGENT -> addAgentSettings(root);
+                case DIAGNOSTICS -> addDiagnosticSettings(root);
+                case ABOUT -> addAboutSettings(root);
+            }
+            refreshShizukuStatus();
+            return scroll(root);
+        }
         LinearLayout root = pageRoot();
         root.addView(pageTitle("设置", null));
+        addAgentSettings(root);
+        addAccountSettings(root);
+        addBluetoothSettings(root);
+        addSmsSettings(root);
+        addAvfSettings(root);
+        addBridgeSettings(root);
+        addAudioSettings(root);
+        addNetworkSettings(root);
+        addDiagnosticSettings(root);
+        addAboutSettings(root);
+        refreshShizukuStatus();
+        return scroll(root);
+    }
 
+    private void addRolesSettings(LinearLayout root) {
+        root.addView(sectionTitle("本机电话与短信"),matchWithTop(18));
+        LinearLayout nativeCard=card(SURFACE,22);nativeCard.setOrientation(LinearLayout.VERTICAL);nativeCard.setPadding(dp(16),dp(16),dp(16),dp(16));
+        TextView dialRole=secondaryButton(dialerRoleHeld()?"已是默认电话应用":"设为默认电话应用");dialRole.setOnClickListener(v->requestDialerRole());nativeCard.addView(dialRole);
+        TextView smsRole=secondaryButton(DefaultSMSRole.held(this)?"已是默认短信应用":"设为默认短信应用");smsRole.setOnClickListener(v->DefaultSMSRole.request(this));nativeCard.addView(smsRole,matchWithTop(8));
+        nativeCard.addView(description("由系统确认后接管本机电话或短信；可随时在系统默认应用设置中更改。彩信下载与发送可能产生运营商费用。"),matchWithTop(8));TextView licenses=secondaryButton("彩信组件开源许可");licenses.setOnClickListener(v->{int res=getResources().getIdentifier("aosp_mms_license","raw",getPackageName());try(java.io.InputStream in=getResources().openRawResource(res)){java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);new AlertDialog.Builder(this).setTitle("Apache License 2.0").setMessage(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).setPositiveButton("关闭",null).show();}catch(java.io.IOException error){toast("许可文本暂时无法打开");}});nativeCard.addView(licenses,matchWithTop(8));root.addView(nativeCard,matchWithTop(10));
+    }
+
+    private void addAgentSettings(LinearLayout root) {
         boolean standaloneRuntime = RuntimeMode.isStandalone(this);
-        if(standaloneRuntime){
-            root.addView(sectionTitle("本机电话与短信"),matchWithTop(18));
-            LinearLayout nativeCard=card(SURFACE,22);nativeCard.setOrientation(LinearLayout.VERTICAL);nativeCard.setPadding(dp(16),dp(16),dp(16),dp(16));
-            TextView dialRole=secondaryButton(dialerRoleHeld()?"已是默认电话应用":"设为默认电话应用");dialRole.setOnClickListener(v->requestDialerRole());nativeCard.addView(dialRole);
-            TextView smsRole=secondaryButton(DefaultSMSRole.held(this)?"已是默认短信应用":"设为默认短信应用");smsRole.setOnClickListener(v->DefaultSMSRole.request(this));nativeCard.addView(smsRole,matchWithTop(8));
-            nativeCard.addView(description("由系统确认后接管本机电话或短信；可随时在系统默认应用设置中更改。彩信下载与发送可能产生运营商费用。"),matchWithTop(8));TextView licenses=secondaryButton("彩信组件开源许可");licenses.setOnClickListener(v->{int res=getResources().getIdentifier("aosp_mms_license","raw",getPackageName());try(java.io.InputStream in=getResources().openRawResource(res)){java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);new AlertDialog.Builder(this).setTitle("Apache License 2.0").setMessage(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8)).setPositiveButton("关闭",null).show();}catch(java.io.IOException error){toast("许可文本暂时无法打开");}});nativeCard.addView(licenses,matchWithTop(8));root.addView(nativeCard,matchWithTop(10));
-        }
         root.addView(sectionTitle(RuntimeMode.agentLabel(this)), matchWithTop(18));
         LinearLayout agentCard = card(SURFACE, 22);
         agentCard.setOrientation(LinearLayout.VERTICAL);
@@ -707,8 +883,10 @@ public final class MainActivity extends Activity {
         save.setOnClickListener(ignored -> saveConfiguration());
         agentCard.addView(save, matchWithTop(12));
         root.addView(agentCard, matchWithTop(10));
+    }
 
-        root.addView(sectionTitle("默认通话卡"), matchWithTop(22));
+    private void addAccountSettings(LinearLayout root) {
+        if (!RuntimeMode.isStandalone(this)) root.addView(sectionTitle("默认通话卡"), matchWithTop(22));
         LinearLayout callAccountCard = card(SURFACE, 22);
         callAccountCard.setOrientation(LinearLayout.VERTICAL);
         callAccountCard.setPadding(dp(16), dp(16), dp(16), dp(16));
@@ -735,7 +913,9 @@ public final class MainActivity extends Activity {
             callAccountCard.addView(grantAccountPermission, matchWithTop(10));
         }
         root.addView(callAccountCard, matchWithTop(10));
+    }
 
+    private void addBluetoothSettings(LinearLayout root) {
         root.addView(sectionTitle("VoBLE 蓝牙认证"), matchWithTop(22));
         LinearLayout voBLECard = card(SURFACE, 22);
         voBLECard.setOrientation(LinearLayout.VERTICAL);
@@ -750,7 +930,9 @@ public final class MainActivity extends Activity {
         configureVoBLE.setOnClickListener(ignored -> openVoBLEAuthenticationPage());
         voBLECard.addView(configureVoBLE, matchWithTop(10));
         root.addView(voBLECard, matchWithTop(10));
+    }
 
+    private void addSmsSettings(LinearLayout root) {
 		root.addView(sectionTitle("短信收件箱兜底"), matchWithTop(22));
 		LinearLayout smsCard = card(SURFACE, 22);
 		smsCard.setOrientation(LinearLayout.VERTICAL);
@@ -768,8 +950,9 @@ public final class MainActivity extends Activity {
 			smsCard.addView(permissionAction, matchWithTop(10));
 		}
 		root.addView(smsCard, matchWithTop(10));
+    }
 
-		if (!standaloneRuntime) {
+    private void addAvfSettings(LinearLayout root) {
 		root.addView(sectionTitle("AVF Linux 首次安装"), matchWithTop(22));
 		LinearLayout bootstrapCard = card(SURFACE, 22);
 		bootstrapCard.setOrientation(LinearLayout.VERTICAL);
@@ -814,8 +997,9 @@ public final class MainActivity extends Activity {
 		installerCard.addView(installerActions, matchWithTop(10));
 		root.addView(installerCard, matchWithTop(10));
 		refreshInstallerStatus();
-		}
+    }
 
+    private void addBridgeSettings(LinearLayout root) {
         root.addView(sectionTitle("Shizuku / Root 权限与 PCM 桥"), matchWithTop(22));
         LinearLayout shizukuCard = card(SURFACE, 22);
         shizukuCard.setOrientation(LinearLayout.VERTICAL);
@@ -878,7 +1062,9 @@ public final class MainActivity extends Activity {
         rootActions.addView(refreshChannel, weightedWithStart(5));
         shizukuCard.addView(rootActions, matchWithTop(10));
         root.addView(shizukuCard, matchWithTop(10));
+    }
 
+    private void addAudioSettings(LinearLayout root) {
         root.addView(sectionTitle("远端通话音量与本机声音"), matchWithTop(22));
         LinearLayout volumeCard = card(SURFACE, 22);
         volumeCard.setOrientation(LinearLayout.VERTICAL);
@@ -969,7 +1155,9 @@ public final class MainActivity extends Activity {
             volumeCard.addView(outcome, matchWithTop(2));
         }
         root.addView(volumeCard, matchWithTop(10));
+    }
 
+    private void addNetworkSettings(LinearLayout root) {
         root.addView(sectionTitle("私有网络与端口"), matchWithTop(22));
         LinearLayout networkCard = card(SURFACE, 22);
         networkCard.setOrientation(LinearLayout.VERTICAL);
@@ -1022,7 +1210,9 @@ public final class MainActivity extends Activity {
         });
         networkCard.addView(saveNetwork, matchWithTop(14));
         root.addView(networkCard, matchWithTop(10));
+    }
 
+    private void addDiagnosticSettings(LinearLayout root) {
         root.addView(sectionTitle("电话角色与诊断"), matchWithTop(22));
         TextView dialer = secondaryButton("设为默认电话应用");
         dialer.setOnClickListener(ignored -> requestDialerRole());
@@ -1069,6 +1259,9 @@ public final class MainActivity extends Activity {
             toast(enabled ? "Debug 日志已开启" : "Debug 日志已关闭");
         });
         root.addView(debugEnabled, matchWithTop(14));
+    }
+
+    private void addAboutSettings(LinearLayout root) {
         root.addView(sectionTitle("关于"), matchWithTop(22));
         LinearLayout aboutCard = card(SURFACE, 22);
         aboutCard.setOrientation(LinearLayout.VERTICAL);
@@ -1120,8 +1313,6 @@ public final class MainActivity extends Activity {
         });
         feedbackCard.addView(uploadFeedback, matchWithTop(12));
         root.addView(feedbackCard, matchWithTop(10));
-        refreshShizukuStatus();
-        return scroll(root);
     }
 
     private TextView feedbackPasteButton(EditText input, String title) {
@@ -1181,7 +1372,7 @@ public final class MainActivity extends Activity {
         back.setContentDescription("返回设置");
         back.setOnClickListener(ignored -> {
             bottomBar.setVisibility(View.VISIBLE);
-            showPage(Page.SETTINGS);
+            showPage(currentPage);
         });
         root.addView(back, new LinearLayout.LayoutParams(dp(56), dp(52)));
 
@@ -1291,7 +1482,7 @@ public final class MainActivity extends Activity {
         back.setContentDescription("返回");
         back.setOnClickListener(ignored -> {
             stopPairingServer();
-            showPage(Page.STATUS);
+            showPage(currentPage);
         });
         root.addView(back, new LinearLayout.LayoutParams(dp(56), dp(52)));
 
@@ -1342,7 +1533,7 @@ public final class MainActivity extends Activity {
         cancel.setTextColor(DANGER);
         cancel.setOnClickListener(ignored -> {
             stopPairingServer();
-            showPage(Page.STATUS);
+            showPage(currentPage);
         });
         root.addView(cancel, matchWithTop(18));
 
@@ -1432,6 +1623,13 @@ public final class MainActivity extends Activity {
 
     private View modeSelector() {
         selectedMode = selectedMode == null ? AppConfig.mode(this) : selectedMode;
+        if (RuntimeMode.isStandalone(this)) {
+            LinearLayout choices = PhoneComponents.pair(this, "iPhone 优先", "两端提醒", false,
+                    () -> { setAlertMode(AppConfig.MODE_REMOTE_SILENT); showPage(currentPage); },
+                    () -> { setAlertMode(AppConfig.MODE_LOCAL_AND_PUSH); showPage(currentPage); });
+            PhoneComponents.select(choices, AppConfig.MODE_LOCAL_AND_PUSH.equals(selectedMode) ? 1 : 0, false);
+            return choices;
+        }
         LinearLayout segment = row();
         segment.setPadding(dp(3), dp(3), dp(3), dp(3));
         segment.setBackground(rounded(SURFACE_HIGH, 24, BORDER, 1));
@@ -1945,6 +2143,7 @@ public final class MainActivity extends Activity {
                         pushConfigured = false;
                         pushDetail = "状态不可读";
                         cloudRelayConfigured = false;
+                        cloudStatusRead = false;
                         cloudLastError = DebugRedactor.sanitize(pushError);
                         pushDiagnostic = "读取 /api/push/status 失败："
                                 + DebugRedactor.sanitize(pushError);
@@ -1960,6 +2159,7 @@ public final class MainActivity extends Activity {
                     pushConfigured = false;
                     pushDetail = "Agent 不可达";
                     cloudRelayConfigured = false;
+                    cloudStatusRead = false;
                     cloudLastError = RuntimeMode.agentLabel(this) + "不可达";
                     pushDiagnostic = "先恢复" + RuntimeMode.agentLabel(this)
                             + "；当前无法查询 /api/push/status。";
@@ -1988,6 +2188,8 @@ public final class MainActivity extends Activity {
         boolean messages = result.optBoolean("message_push_ready", false);
         String relay = result.optString("relay_url", "");
         String lastError = result.optString("last_error", "");
+        cloudStatusRead = true;
+        customRelay = StandaloneAgentStore.isPrivate(result);
         cloudEnabled = enabled;
         cloudRelayConfigured = enabled && result.optBoolean("configured", false) && !relay.isEmpty();
         cloudLastError = DebugRedactor.sanitize(lastError);
@@ -2111,6 +2313,10 @@ public final class MainActivity extends Activity {
                         + "\n状态原因：" + reason
                         + "\n当前检查：" + currentVoWLAN
                         + "\n最近检查：" + (latestVoWLAN.isEmpty() ? "无" : latestVoWLAN);
+                if (RuntimeMode.isStandalone(this)) {
+                    details += "\n" + MainScreenPresentation.connectionModeDetail(
+                            vowlanReady(), cloudEnabled, cloudRelayConfigured, cloudLastError);
+                }
                 keywords = new String[]{"vowlan", "pairing"};
             }
             case AGENT -> {
@@ -2288,6 +2494,10 @@ public final class MainActivity extends Activity {
 
     private void updateVisibleStatus() {
         if (status != null) status.setText(roleText() + "\nAgent：" + agentDetail);
+        if (RuntimeMode.isStandalone(this)) {
+            refreshOverview();
+            return;
+        }
         if (currentPage == Page.STATUS && contentHost != null
                 && bottomBar.getVisibility() == View.VISIBLE) showPage(Page.STATUS);
     }
@@ -2748,7 +2958,7 @@ public final class MainActivity extends Activity {
 				.setTitle("检测到上次闪退")
 				.setMessage("AirSIM 已在本机保存脱敏报告。不会自动上传，是否现在发送给开发者？")
 				.setPositiveButton("发送", (ignored, which) -> shareCrashReport())
-				.setNeutralButton("查看", (ignored, which) -> showPage(Page.DEBUG))
+				.setNeutralButton("查看", (ignored, which) -> openDebugTools(true))
 				.setNegativeButton("稍后", null)
 				.setOnDismissListener(ignored -> appUpdates.foreground())
 				.show();
@@ -2786,9 +2996,13 @@ public final class MainActivity extends Activity {
     }
 
     private boolean vowlanReady() {
+        return vowlanReady(dialerRoleHeld(), VoWLANPairingStore.configured(this));
+    }
+
+    private boolean vowlanReady(boolean dialer, boolean paired) {
         String state = VoWLANGatewayService.currentDiagnosticState();
         return (!RuntimeMode.isStandalone(this) || pcmBridgeRunning())
-                && dialerRoleHeld() && VoWLANPairingStore.configured(this) && !VoWLANGatewayService.localListeners().isEmpty()
+                && dialer && paired && !VoWLANGatewayService.localListeners().isEmpty()
                 && state.contains("paired=true") && state.contains("agent_ready=true")
                 && state.contains("pcm_ready=true") && state.contains("dialer_role=true")
                 && !state.contains("avf=missing");
@@ -3058,7 +3272,9 @@ public final class MainActivity extends Activity {
             com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
         }
         if (startupSetupPending) scheduleStartupSetup();
-        if (currentPage == Page.SETTINGS && !voBLEAuthenticationVisible) showPage(Page.SETTINGS);
+        if (currentPage == Page.SETTINGS && bottomBar.getVisibility() == View.VISIBLE) showPage(Page.SETTINGS);
+        if (callFlow != null) handler.post(flowTick);
+        if (debugRows != null && realtimeLogging) handler.post(debugRefresh);
         if ((currentPage == Page.STATUS || currentPage == Page.SETTINGS) && pcmStatusPoller != null) pcmStatusPoller.start();
         if (voBLEAuthenticationVisible) handler.post(voBLEAuthenticationRefresh);
         refreshShizukuStatus();
@@ -3070,6 +3286,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        handler.removeCallbacks(flowTick);
+        handler.removeCallbacks(debugRefresh);
         pauseNearbyPairing();
         if (localPhonePanel != null) localPhonePanel.pause();
         if (appUpdates != null) appUpdates.pause();
@@ -3081,7 +3299,15 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if (bottomBar != null && bottomBar.getVisibility() == View.GONE) {
             stopPairingServer();
-            showPage(Page.STATUS);
+            showPage(currentPage);
+            return;
+        }
+        if (currentPage == Page.SETTINGS && settingsGroup != null) {
+            openSettings(null);
+            return;
+        }
+        if (currentPage == Page.DEBUG && debugTools) {
+            openDebugTools(false);
             return;
         }
         if (currentPage != Page.STATUS) {
@@ -3092,6 +3318,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (callFlow != null) callFlow.close();
+        handler.removeCallbacks(flowTick);
         if (localPhonePanel != null) localPhonePanel.close();
         if (appUpdates != null) appUpdates.destroy();
         handler.removeCallbacks(startupSetup);
@@ -3108,6 +3336,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle outState) {
         outState.putString("local_page", currentPage.name());
+        if (settingsGroup != null) outState.putString("settings_group", settingsGroup.name());
+        outState.putBoolean("debug_tools", debugTools);
         outState.putString("local_dial_draft", number == null ? localDialDraft : number.getText().toString());
         outState.putBoolean(SHIZUKU_STARTUP_CHECKED, shizukuStartupPolicy.checked());
         super.onSaveInstanceState(outState);

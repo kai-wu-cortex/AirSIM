@@ -7,6 +7,23 @@ public final class LocalPhoneTests {
     static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);checks++;}
     static LocalPhonePresentation.Message message(String id,String address,String body,long date,int type,boolean read,int sub,String state){return new LocalPhonePresentation.Message(id,address,body,date,type,read,sub,state);}
     public static void main(String[] args)throws Exception{
+        var labels = Map.of(7, "SIM 2", 19, "SIM 1", -1, "SIM 1", Integer.MAX_VALUE, "SIM 1");
+        var oldLine = message("older", "10086", "A", 10, 1, false, 19, "");
+        var newLine = message("newer", "10086", "B", 20, 1, false, 7, "");
+        var thread = LocalPhonePresentation.threads(List.of(newLine, oldLine)).get(0);
+        check(LocalPhonePresentation.simLabel(thread.latest(), labels).equals("SIM 2"), "slot from newest provider ID");
+        check(thread.unread() == 2, "chip preserves unread total");
+        for (int sub : new int[] {-1, 55, Integer.MAX_VALUE}) {
+            check(LocalPhonePresentation.simLabel(message("unknown", "10086", "", 30, 1, false, sub, ""), labels).isEmpty(),
+                    "missing, inactive and default subscription must not invent SIM 1");
+        }
+        Calendar clock = new GregorianCalendar(2026, Calendar.JANUARY, 1, 9, 41);
+        long testClockNow = clock.getTimeInMillis();
+        check(LocalPhonePresentation.threadTime(testClockNow, testClockNow).equals("09:41"), "compact local time");
+        clock.add(Calendar.DAY_OF_MONTH, -1);
+        check(LocalPhonePresentation.threadTime(clock.getTimeInMillis(), testClockNow).equals("昨天"), "yesterday crosses year");
+        clock.add(Calendar.DAY_OF_MONTH, -1);
+        check(LocalPhonePresentation.threadTime(clock.getTimeInMillis(), testClockNow).equals("25/12/30"), "older year");
         check(LocalPhonePresentation.peer("+86 138-0013-8000").equals("13800138000"),"CN formats group");
         check(!LocalPhonePresentation.peer("+1 2025550101").equals(LocalPhonePresentation.peer("2025550101")),"do not merge unrelated countries");
         check(LocalPhonePresentation.peer("CMHK_SIM").equals("CMHK_SIM"),"alphanumeric sender retained");
