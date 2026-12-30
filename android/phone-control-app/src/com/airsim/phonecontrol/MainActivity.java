@@ -694,6 +694,8 @@ public final class MainActivity extends Activity {
             defaults.setOnClickListener(v -> openDefaultAppsSettings());
             card.addView(defaults, matchWithTop(8));
             card.addView(description("系统拨号器显示来电。请先用普通来电验证回调，再测试远程拨号和双向声音。"), matchWithTop(8));
+            addBackgroundOption(card, "远程通话静音听筒和扬声器（实验）",
+                    "仅远端接管时尝试关闭本机通话输出，不静音麦克风。部分机型可能仍有漏音，或 iPhone 听不到对方。异常时挂断并关闭此项。");
             return;
         }
         if (BackgroundCalls.pendingRestore(this)) {
@@ -708,6 +710,27 @@ public final class MainActivity extends Activity {
         sms.setOnClickListener(v -> DefaultSMSRole.request(this));
         card.addView(sms, matchWithTop(8));
         card.addView(description("默认短信应用为可选项。彩信下载与发送可能产生运营商费用。"), matchWithTop(8));
+    }
+
+    private void addBackgroundOption(LinearLayout card, String title, String hint) {
+        Switch option = new Switch(this);
+        option.setText(title);
+        option.setMinHeight(dp(48));
+        option.setTextColor(TEXT);
+        option.setChecked(BackgroundCalls.quietOutput(this));
+        option.setOnCheckedChangeListener((button, enabled) -> {
+            if (enabled == BackgroundCalls.quietOutput(this)) return;
+            if (!CallRepository.callIDs().isEmpty()) {
+                button.setChecked(!enabled);
+                toast("请在通话结束后调整后台选项");
+                return;
+            }
+            BackgroundCalls.setQuietOutput(this, enabled);
+            ShizukuBridgeManager.get(this).refreshCallAudioVolumePolicy();
+            showPage(Page.SETTINGS);
+        });
+        card.addView(option, matchWithTop(12));
+        card.addView(description(hint), matchWithTop(2));
     }
 
     private void showCallModeDialog(boolean startup) {
@@ -739,6 +762,7 @@ public final class MainActivity extends Activity {
         startupSetupInFlight = true;
         startupSetupPending = false;
         BackgroundCalls.change(this, background, detail -> {
+            ShizukuBridgeManager.get(getApplicationContext()).refreshCallAudioVolumePolicy();
             if (isDestroyed() || isFinishing()) return;
             completeStartupSetup();
             toast(detail);
@@ -968,6 +992,10 @@ public final class MainActivity extends Activity {
             if (volumeKeys[index].equals(AppConfig.callAudioVolumeSelection(this))) option.setChecked(true);
         }
         TextView volumeExplanation = description(callAudioVolumeExplanation());
+        if (BackgroundCalls.quietOutput(this)) {
+            for (int i = 0; i < volumeChoices.getChildCount(); i++) volumeChoices.getChildAt(i).setEnabled(false);
+            volumeChoices.setAlpha(0.5f);
+        }
         volumeChoices.setOnCheckedChangeListener((group, id) -> {
             String choice = volumeIDs.get(id);
             if (choice == null) return;
@@ -2599,9 +2627,10 @@ public final class MainActivity extends Activity {
             mixed.setEnabled(AppConfig.virtualHandsfree(this));
             mixed.setTextColor(mixed.isEnabled() ? TEXT : MUTED);
             mixed.setChecked(active);
+            boolean override = active || BackgroundCalls.quietOutput(this);
             for (int i = 0; i < volumeChoices.getChildCount(); i++)
-                volumeChoices.getChildAt(i).setEnabled(!active);
-            volumeChoices.setAlpha(active ? 0.5f : 1f);
+                volumeChoices.getChildAt(i).setEnabled(!override);
+            volumeChoices.setAlpha(override ? 0.5f : 1f);
             explanation.setText(callAudioVolumeExplanation());
         };
         refresh.run();
@@ -2623,7 +2652,9 @@ public final class MainActivity extends Activity {
 
     private String callAudioVolumeExplanation() {
         if (AppConfig.handsfreeRoute(this) == HandsfreeHello.Route.MIXED)
-            return "兼容上行已开启。关闭后会恢复上方音量设置。";
+            return "兼容上行已开启，优先使用它的麦克风与输出隔离策略。";
+        if (BackgroundCalls.quietOutput(this))
+            return "后台模式已启用听筒和扬声器静音。设备不支持时可能回退到最低非零档。关闭该选项可恢复上方音量设置。";
         boolean preserve = "preserve_volume".equals(AppConfig.callAudioVolumePolicy(this));
         String auto = "auto".equals(AppConfig.callAudioVolumeSelection(this))
                 ? "自动适配时，Google Pixel 6 保留通话音量，其他设备使用最低非零档。\n" : "";

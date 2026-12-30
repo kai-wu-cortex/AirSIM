@@ -44,6 +44,9 @@ public final class BackgroundCallsTests {
         refuse = false;
         change(true);
         check(BackgroundCalls.available(context), "verified permission and active component");
+        check(!BackgroundCalls.quietOutput(context), "experiments default off");
+        BackgroundCalls.setQuietOutput(context, true);
+        check(BackgroundCalls.quietOutput(context.reopen()), "independent output");
         check(!BackgroundCalls.canExecute(context, "answer") && BackgroundCalls.canExecute(context, "end"),
                 "no new audio without bridge but hangup still works");
         ShizukuBridgeManager.ready = true;
@@ -58,6 +61,7 @@ public final class BackgroundCallsTests {
         change(false);
         check(BackgroundCalls.pendingRestore(context) && !BackgroundCalls.available(context),
                 "disable component even when restore fails");
+        check(!BackgroundCalls.quietOutput(context), "standard mode reset");
         refuse = false;
         change(false);
         check(!BackgroundCalls.pendingRestore(context) && ops.mode == 3, "retry restores original mode");
@@ -65,6 +69,7 @@ public final class BackgroundCallsTests {
         telecom.ongoingPermission = true;
         int before = writes;
         change(true);
+        check(!BackgroundCalls.quietOutput(context), "no stale opt-in");
         change(false);
         check(writes == before && ops.mode == 0, "preserve preexisting grants");
         RuntimeMode.standalone = false;

@@ -55,6 +55,7 @@ public final class AppConfig {
 
     static String callAudioVolumePolicy(Context context) {
         if (handsfreeRoute(context) == HandsfreeHello.Route.MIXED) return "isolate_local";
+        if (BackgroundCalls.quietOutput(context)) return "output_only";
         return LocalOutputMuteController.remotePolicy(callAudioVolumeSelection(context),
                 android.os.Build.MANUFACTURER, android.os.Build.MODEL);
     }
