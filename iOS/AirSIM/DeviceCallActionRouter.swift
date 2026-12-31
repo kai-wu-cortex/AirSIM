@@ -240,7 +240,14 @@ final class DeviceCallActionRouter {
                     backendID: event.backendCallID ?? event.callID, generation: event.backendGeneration))
                 return effects
             }
-            if route.transport == event.transport, let service = targets[key]?.backend {
+            if route.transport == event.transport, var service = targets[key]?.backend {
+                // A newly verified endpoint must confirm this ringing identity
+                // before it can take over. Never switch an answer in flight.
+                if event.transport == .vowlan, event.state == .ringing, context.registry.active != key,
+                   event.transportEpoch > service.epoch, let replacement = backend(event.agentID, .vowlan),
+                   replacement.epoch == event.transportEpoch {
+                    service = replacement
+                }
                 targets[key] = Target(backend: service, identity: .init(callID: event.callID,
                     backendID: event.backendCallID ?? event.callID, generation: event.backendGeneration))
             }

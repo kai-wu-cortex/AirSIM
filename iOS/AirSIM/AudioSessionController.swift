@@ -229,6 +229,7 @@ final class AudioSessionController: ObservableObject {
         active && transportReady && !receiveOnly ? transport?.recordingTap : nil
     }
     private var encoder: VoicePCMEncoder?
+    private let microphoneAccess: () async -> Bool
     private let toneOutput: any CallToneOutput
     private var currentCallTone: CallTone?
     private var endedToneTask: Task<Void, Never>?
@@ -253,11 +254,13 @@ final class AudioSessionController: ObservableObject {
     }
 
     init(toneOutput: (any CallToneOutput)? = nil,
+         microphoneAccess: @escaping () async -> Bool = AudioSessionController.systemMicrophoneAccess,
          applySpeakerOverride: @escaping (Bool) throws -> Void = {
              try AVAudioSession.sharedInstance().overrideOutputAudioPort($0 ? .speaker : .none)
          }, observesSpeakerOutput: @escaping () -> Bool = {
              AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
          }) {
+        self.microphoneAccess = microphoneAccess
         self.toneOutput = toneOutput ?? SystemCallToneOutput()
         self.applySpeakerOverride = applySpeakerOverride
         self.observesSpeakerOutput = observesSpeakerOutput
@@ -302,7 +305,9 @@ final class AudioSessionController: ObservableObject {
         return AVAudioSession.sharedInstance().recordPermission == .undetermined
     }
 
-    func requestMicrophonePermission() async -> Bool {
+    func requestMicrophonePermission() async -> Bool { await microphoneAccess() }
+
+    private static func systemMicrophoneAccess() async -> Bool {
         if #available(iOS 17.0, *) {
             return await AVAudioApplication.requestRecordPermission()
         }

@@ -103,7 +103,7 @@ final class LocalDeviceDirectory: ObservableObject {
             telemetry?.cancel(); telemetry = nil
         }
         var verified = true
-        var displayTrustRevoked = false
+        var trustRevoked = false
         var lastObservation = Date()
         var revision: UInt64 = AgentEventCursor.initial
         var poll: Task<Void, Never>?
@@ -152,7 +152,7 @@ final class LocalDeviceDirectory: ObservableObject {
     func isOnlineForDisplay(_ agentID: String, at now: Date = Date()) -> Bool {
         guard let peer = peers[agentID] else { return false }
         return LocalDeviceDisplayPolicy.isOnline(verified: peer.verified,
-            trustRevoked: peer.displayTrustRevoked, lastObservation: peer.lastObservation, now: now)
+            trustRevoked: peer.trustRevoked, lastObservation: peer.lastObservation, now: now)
     }
     func presentationMetadata(for agentID: String) -> VoWLANHealthIdentity? {
         isOnlineForDisplay(agentID) ? peers[agentID]?.metadata : nil
@@ -186,6 +186,13 @@ final class LocalDeviceDirectory: ObservableObject {
     }
 
     func hasPendingPairing(agentID: String) -> Bool { pendingPairings[agentID] != nil }
+
+    // A transient poll failure hides the peer from new calls. An existing
+    // call can keep its exact signed route until replacement or loss of trust.
+    func retainsCallRoute(_ route: LocalAgentRoute, agentID: String) -> Bool {
+        guard let peer = peers[agentID] else { return false }
+        return peer.api.route == route && !peer.trustRevoked
+    }
 
     func stagePairing(agentID: String, credential: VoWLANCredential, e2e: E2EPairingKeyChange? = nil) {
         forgotten.remove(agentID)
@@ -292,7 +299,7 @@ final class LocalDeviceDirectory: ObservableObject {
             if !Task.isCancelled, verification[agentID] == token, pendingPairings[agentID] == nil,
                peers[agentID]?.endpoint == endpoint {
                 peers[agentID]?.verified = false
-                peers[agentID]?.displayTrustRevoked = (peers[agentID]?.displayTrustRevoked ?? false) || !LocalDeviceDisplayPolicy.isTransient(error)
+                peers[agentID]?.trustRevoked = (peers[agentID]?.trustRevoked ?? false) || !LocalDeviceDisplayPolicy.isTransient(error)
                 objectWillChange.send()
             }
             throw error
@@ -313,7 +320,7 @@ final class LocalDeviceDirectory: ObservableObject {
             // delayed failure can mark this freshly verified peer offline.
             old.cancelPolling()
             old.revision = AgentEventCursor.initial
-            old.metadata = identity; old.verified = true; old.displayTrustRevoked = false
+            old.metadata = identity; old.verified = true; old.trustRevoked = false
             old.simSlotsReceivedAt = Date()
             old.lastObservation = Date()
         } else {
@@ -452,7 +459,7 @@ final class LocalDeviceDirectory: ObservableObject {
                         let identity = try await self.authenticatedHealth(agentID: agentID,
                             endpoint: peer.endpoint, credential: peer.credential)
                         guard self.peers[agentID] === peer, !Task.isCancelled else { return }
-                        peer.metadata = identity; peer.verified = true; peer.displayTrustRevoked = false
+                        peer.metadata = identity; peer.verified = true; peer.trustRevoked = false
                         peer.simSlotsReceivedAt = Date()
                         peer.lastObservation = Date()
                         peer.revision = AgentEventCursor.initial
@@ -495,7 +502,7 @@ final class LocalDeviceDirectory: ObservableObject {
                         try? await Task.sleep(for: .milliseconds(150)); continue
                     }
                     peer.verified = false
-                    peer.displayTrustRevoked = peer.displayTrustRevoked || !LocalDeviceDisplayPolicy.isTransient(error)
+                    peer.trustRevoked = peer.trustRevoked || !LocalDeviceDisplayPolicy.isTransient(error)
                     self.objectWillChange.send()
                     do {
                         try await Task.sleep(for: .seconds(backoff))
