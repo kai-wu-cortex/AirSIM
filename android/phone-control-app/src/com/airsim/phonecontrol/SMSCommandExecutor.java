@@ -52,6 +52,9 @@ public final class SMSCommandExecutor {
 
     private SMSCommandExecutor() {}
 
+    private static final java.util.concurrent.atomic.AtomicBoolean capabilityFallbackReported =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     @SuppressWarnings("deprecation") // isDeviceSmsCapable() requires API 35.
     static boolean supportsSystemSMS(Context context) {
         PackageManager features = context.getPackageManager();
@@ -64,8 +67,19 @@ public final class SMSCommandExecutor {
         if (!features.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) return false;
         try {
             TelephonyManager phone = context.getSystemService(TelephonyManager.class);
-            return phone != null && (Build.VERSION.SDK_INT >= 35
+            boolean capable = phone != null && (Build.VERSION.SDK_INT >= 35
                     ? phone.isDeviceSmsCapable() : phone.isSmsCapable());
+            // Firmware without the split messaging feature (e.g. HONOR Magic3 Pro
+            // / ELZ-AN10 on Android 14). Record bounded evidence once so a field
+            // log distinguishes the fallback decision from a declared feature.
+            // Never include numbers, message bodies or subscriber identifiers.
+            if (capable && Build.VERSION.SDK_INT >= 33
+                    && capabilityFallbackReported.compareAndSet(false, true)) {
+                BridgeLog.info("sms_capability_fallback missing_feature="
+                        + PackageManager.FEATURE_TELEPHONY_MESSAGING
+                        + " evidence=telephony_plus_sms_capable sdk=" + Build.VERSION.SDK_INT);
+            }
+            return capable;
         } catch (RuntimeException unavailable) {
             return false;
         }
