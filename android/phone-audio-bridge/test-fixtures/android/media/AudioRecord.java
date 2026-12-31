@@ -10,12 +10,16 @@ public class AudioRecord {
     private int mRecordSource;
     public static boolean auditFailure, unrelatedFailure, retryFailure, android17Frames;
     public static int starts, sourceAtStart;
+    // When >= 0, the given source constructs in STATE_UNINITIALIZED (getState()==0),
+    // simulating ROMs where VOICE_DOWNLINK cannot be opened (e.g. HUAWEI C5 LTE).
+    public static int uninitializedSource = -1;
     public int getAudioSource() { return mRecordSource; }
+    public static final int STATE_INITIALIZED = 1;
     public static final int RECORDSTATE_RECORDING = 3;
     public AudioRecord(int source, int rate, int channels, int encoding, int bytes) { live++; mRecordSource = source; requestedSource = source; requestedRate = rate; requestedBuffer = bytes; }
     public boolean setPreferredDevice(AudioDeviceInfo device) { preferred = device; return !rejectPreferred; }
     public static int getMinBufferSize(int rate, int channels, int encoding) { return reject8k && rate == 8000 ? -2 : 320; }
-    public int getState() { return 1; }
+    public int getState() { return mRecordSource == uninitializedSource ? 0 : 1; }
     public int getAudioSessionId() { return 100; }
     public int getRecordingState() { return state; }
     public AudioDeviceInfo getRoutedDevice() { return preferred; }
