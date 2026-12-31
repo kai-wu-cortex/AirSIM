@@ -39,6 +39,7 @@ find "$SCRIPT_DIR/test-fixtures" -name '*.java' -type f -print | sort | sed 's/.
     @"$BUILD_DIR/failure-fixtures.args"
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.BridgeStartupFailureTests
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAuditCompatTests
+"$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureSourceFallbackTests
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.HandsfreeTests
 "$JAVA" -cp "$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.PlaybackAttributionTests
 
@@ -49,6 +50,7 @@ find "$SCRIPT_DIR/attribution-test-fixtures" -name '*.java' -type f -print | sor
     @"$BUILD_DIR/attribution-fixtures.args"
 "$JAVA" -cp "$ATTRIBUTION_TEST_CLASSES:$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAttributionBuilderTests
 "$JAVA" -cp "$ATTRIBUTION_TEST_CLASSES:$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.BridgeStartupFailureTests --builder
+"$JAVA" -cp "$ATTRIBUTION_TEST_CLASSES:$FAILURE_TEST_CLASSES:$TEST_CLASSES:$ANDROID_JAR" com.airsim.bridge.CaptureAttributionFallbackTests
 
 "$JAVAC" --release 17 -cp "$ANDROID_JAR" -d "$PROD_CLASSES" \
     @"$BUILD_DIR/sources.args"

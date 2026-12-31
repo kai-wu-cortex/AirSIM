@@ -31,7 +31,7 @@ public final class CaptureAuditCompatTests {
         check(r.getRecordingState() == 3, "capture starts");
         r.release();
 
-        for (String manufacturer : new String[]{"samsung", "Xiaomi", "HUAWEI"}) {
+        for (String manufacturer : new String[]{"samsung", "Xiaomi", "OnePlus"}) {
             r = recorder(); Build.MANUFACTURER = manufacturer; AudioRecord.auditFailure = true;
             try { PhoneAudioBridge.startRecordingCompat(r, 0); throw new AssertionError("must fail"); }
             catch (NullPointerException expected) {}
@@ -43,10 +43,30 @@ public final class CaptureAuditCompatTests {
         check(AudioRecord.starts == 2 && r.getRecordingState() == 3, "Android 17 audit retries once");
         r.release();
 
-        r = recorder(); Build.VERSION.SDK_INT = 35; AudioRecord.auditFailure = true;
-        try { PhoneAudioBridge.startRecordingCompat(r, 0); throw new AssertionError("must fail"); }
-        catch (NullPointerException expected) {}
-        check(AudioRecord.starts == 1, "unverified SDK unaffected"); r.release();
+        // Magic3 Pro (ELZ-AN00/ELZ-AN10, Android 14): older MagicOS, excluded by
+        // the SDK >= 36 check and by the exact two-frame stack match.
+        r = recorder(); Build.VERSION.SDK_INT = 34; AudioRecord.auditFailure = true;
+        PhoneAudioBridge.startRecordingCompat(r, 0);
+        check(AudioRecord.starts == 2 && AudioRecord.sourceAtStart == 5, "HONOR API 34 audit retries once");
+        check(r.getAudioSource() == 3 && r.getRecordingState() == 3, "Magic3 Pro capture starts with real source");
+        r.release();
+
+        // HUAWEI-badged firmware shares the same platform audit.
+        r = recorder(); Build.MANUFACTURER = "HUAWEI"; Build.VERSION.SDK_INT = 33; AudioRecord.auditFailure = true;
+        PhoneAudioBridge.startRecordingCompat(r, 0);
+        check(AudioRecord.starts == 2 && AudioRecord.sourceAtStart == 5, "HUAWEI audit retries once");
+        r.release();
+
+        // Vendor frames between requireNonNull and startRecording must still match.
+        NullPointerException vendorStack = new NullPointerException("oem");
+        vendorStack.setStackTrace(new StackTraceElement[]{
+            new StackTraceElement("java.util.Objects", "requireNonNull", "Objects.java", 1),
+            new StackTraceElement("com.huawei.iaware.AudioRecordAudit", "check", "AudioRecordAudit.java", 20),
+            new StackTraceElement("android.media.AudioRecord", "startRecording", "AudioRecord.java", 1560)});
+        Build.MANUFACTURER = "HONOR";
+        check(PhoneAudioBridge.matchesCaptureAuditFailure(vendorStack), "vendor-frame audit stack recognized");
+        Build.MANUFACTURER = "samsung";
+        check(!PhoneAudioBridge.matchesCaptureAuditFailure(vendorStack), "vendor-frame stack ignored on other OEM");
 
         r = recorder(); AudioRecord.unrelatedFailure = true;
         try { PhoneAudioBridge.startRecordingCompat(r, 0); throw new AssertionError("must fail"); }

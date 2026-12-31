@@ -68,8 +68,18 @@ public final class PhoneAudioBridge {
         return 3;
     }
 
+    // Some HUAWEI/HONOR ROMs (e.g. HUAWEI C5 LTE / BJS5-AL00, Android 12) cannot
+    // initialize an AudioRecord on VOICE_DOWNLINK(3): getState() returns
+    // STATE_UNINITIALIZED even though Telephony Rx is present. VOICE_CALL(4) can be
+    // initialized and bound to Telephony Rx on the same device and still captures
+    // the downlink (far-end) call audio. Only fall back when the preferred source
+    // fails to initialize; non-affected devices keep the original path unchanged.
+    private static final int VOICE_CALL_SOURCE = 4;
+    private static final java.util.concurrent.atomic.AtomicBoolean captureFallbackReported =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     static AudioRecord createAudioRecord(int bufferSize) {
-        return createAudioRecord(bufferSize, SAMPLE_RATE);
+        return createAudioRecord(bufferSize, SAMPLE_RATE, 0);
     }
 
     private static int captureBuffer(int rate) {
@@ -82,29 +92,52 @@ public final class PhoneAudioBridge {
                 PhoneAudioBridge::captureBuffer);
     }
 
-    private static AudioRecord createAudioRecord(int bufferSize, int rate) {
+    private static AudioRecord buildAttributedRecord(int source, int bufferSize, int rate) {
+        return new AudioRecord.Builder()
+            .setContext(new ShellAttributionContext())
+            .setAudioSource(source)
+            .setAudioFormat(new AudioFormat.Builder()
+                .setEncoding(ENCODING)
+                .setSampleRate(rate)
+                .setChannelMask(CHANNEL_IN)
+                .build())
+            .setBufferSizeInBytes(bufferSize)
+            .build();
+    }
+
+    private static AudioRecord createAudioRecord(int bufferSize, int rate, long started) {
         int uid = Process.myUid();
+        boolean attributed = false;
         if (Build.VERSION.SDK_INT >= 31 && ShellAttributionContext.packageNameForUid(uid) != null) {
             // Inspect the loaded outer class. Class.forName("AudioRecord$Builder")
             // would incorrectly find android.jar's Stub Builder beside a Builder-free fixture.
             for (Class<?> nested : AudioRecord.class.getDeclaredClasses()) {
                 if (nested.getName().equals(AudioRecord.class.getName() + "$Builder")) {
-                    // Keep native permission/construction failures visible; do not retry them
-                    // through the un-attributed constructor that caused the original rejection.
-                    return new AudioRecord.Builder()
-                        .setContext(new ShellAttributionContext())
-                        .setAudioSource(captureSource())
-                        .setAudioFormat(new AudioFormat.Builder()
-                            .setEncoding(ENCODING)
-                            .setSampleRate(rate)
-                            .setChannelMask(CHANNEL_IN)
-                            .build())
-                        .setBufferSizeInBytes(bufferSize)
-                        .build();
+                    attributed = true;
+                    break;
                 }
             }
         }
-        return new AudioRecord(captureSource(), rate, CHANNEL_IN, ENCODING, bufferSize);
+        // Keep native permission/construction failures visible; do not retry them
+        // through the un-attributed constructor that caused the original rejection.
+        AudioRecord recorder = attributed
+                ? buildAttributedRecord(captureSource(), bufferSize, rate)
+                : new AudioRecord(captureSource(), rate, CHANNEL_IN, ENCODING, bufferSize);
+        if (recorder.getState() == AudioRecord.STATE_INITIALIZED) return recorder;
+        recorder.release();
+        recorder = attributed
+                ? buildAttributedRecord(VOICE_CALL_SOURCE, bufferSize, rate)
+                : new AudioRecord(VOICE_CALL_SOURCE, rate, CHANNEL_IN, ENCODING, bufferSize);
+        if (recorder.getState() == AudioRecord.STATE_INITIALIZED
+                && captureFallbackReported.compareAndSet(false, true)) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("builder", Build.MANUFACTURER + "/" + Build.DEVICE);
+            fields.put("preferred_source", captureSource());
+            fields.put("fallback_source", VOICE_CALL_SOURCE);
+            fields.put("result", "ok");
+            emit(started, "capture_source_fallback", fields);
+        }
+        return recorder;
     }
 
     static int playbackUsage() {
@@ -134,10 +167,15 @@ public final class PhoneAudioBridge {
             && now - firstPlaybackAt >= ROUTE_VERIFY_TIMEOUT_MS;
     }
 
-    // Narrow workaround for the HONOR framework audit NPE, seen on Android 16 (AMG-AN00)
-    // and Android 17 (BVL-AN00, MagicOS 11).
-    // Always try the ordinary API first. Do not change native capture construction.
-    private static final int AUDIT_BYPASS_SOURCE_ID = 5;
+    // HONOR/HUAWEI framework audit NPE, seen on Android 16 (AMG-AN00),
+    // Android 17 (BVL-AN00, MagicOS 11) and older MagicOS builds such as
+    // Magic3 Pro (ELZ-AN00/ELZ-AN10, Android 14). The ROM calls
+    // ActivityThread.currentApplication() inside AudioRecord.startRecording()
+    // and requireNonNull()s the result; an app_process helper has no
+    // ActivityThread, so every source except CAMCORDER(5) throws before mState
+    // is read. Always try the ordinary API first and retry exactly once after a
+    // matching failure. Do not change native capture construction.
+    private static final int AUDIT_BYPASS_SOURCE_ID = 5; // CAMCORDER, skipped by the audit
     private static volatile Field recordSourceField;
     private static volatile boolean recordSourceFieldResolved;
     private static final java.util.concurrent.atomic.AtomicBoolean auditBypassReported =
@@ -152,6 +190,7 @@ public final class PhoneAudioBridge {
                     field.setAccessible(true);
                     recordSourceField = field;
                 } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // Undeclared/renamed/inaccessible field: stay honest and start plainly.
                     recordSourceField = null;
                 }
                 recordSourceFieldResolved = true;
@@ -160,18 +199,32 @@ public final class PhoneAudioBridge {
         return recordSourceField;
     }
 
+    /** Device family whose firmware is known to contain the startRecording audit. */
+    static boolean auditBypassCandidate() {
+        String manufacturer = Build.MANUFACTURER;
+        return manufacturer != null
+                && ("HONOR".equalsIgnoreCase(manufacturer) || "HUAWEI".equalsIgnoreCase(manufacturer));
+    }
+
     static boolean matchesCaptureAuditFailure(NullPointerException error) {
-        if (!"HONOR".equalsIgnoreCase(Build.MANUFACTURER) || Build.VERSION.SDK_INT < 36) return false;
+        if (!auditBypassCandidate() || error == null) return false;
         StackTraceElement[] frames = error.getStackTrace();
-        // Android 17 libcore throws from Objects.throwNullPointerException, one frame above requireNonNull.
-        int top = frames.length > 0 && frames[0].getClassName().equals("java.util.Objects")
-                && frames[0].getMethodName().equals("throwNullPointerException") ? 1 : 0;
-        // requireNonNull must throw directly into AudioRecord.startRecording.
-        return frames.length >= top + 2
-                && frames[top].getClassName().equals("java.util.Objects")
-                && frames[top].getMethodName().equals("requireNonNull")
-                && frames[top + 1].getClassName().equals("android.media.AudioRecord")
-                && frames[top + 1].getMethodName().equals("startRecording");
+        // Older HONOR/HUAWEI firmware inserts vendor frames between
+        // Objects.requireNonNull and AudioRecord.startRecording, and Android 17
+        // libcore throws from Objects.throwNullPointerException (one frame above
+        // requireNonNull). The exact two-frame check misses both cases. Require the
+        // same two ingredients, but allow vendor frames in between; the workaround
+        // still retries only once with the same recorder.
+        int requireFrame = -1, startFrame = -1;
+        for (int i = 0; i < Math.min(frames.length, 4); i++) {
+            String owner = frames[i].getClassName(), method = frames[i].getMethodName();
+            if (requireFrame < 0 && "java.util.Objects".equals(owner)
+                    && ("requireNonNull".equals(method) || "throwNullPointerException".equals(method)))
+                requireFrame = i;
+            if (startFrame < 0 && "android.media.AudioRecord".equals(owner)
+                    && "startRecording".equals(method)) startFrame = i;
+        }
+        return requireFrame >= 0 && startFrame > requireFrame;
     }
 
     static void startRecordingCompat(AudioRecord recorder, long started) {
@@ -204,8 +257,7 @@ public final class PhoneAudioBridge {
             try {
                 field.setInt(recorder, original);
             } catch (ReflectiveOperationException | RuntimeException error) {
-                // Never report READY with a mutated source. The caller's endpoint lease
-                // stops/releases capture on failure, preserving the initial exception.
+                // Never report READY with a mutated source. Preserve the primary failure.
                 if (startupFailure != null) startupFailure.addSuppressed(error);
                 else throw new IllegalStateException("capture source restore failed", error);
             }
@@ -331,7 +383,7 @@ public final class PhoneAudioBridge {
             AudioDeviceInfo rx=findTelephonyDevice(true);
             TelephonyDownlinkProfile input = captureProfile(rx);
             phase="create_capture";
-            AudioRecord recorder=createAudioRecord(input.bufferBytes(), input.rate());
+            AudioRecord recorder=createAudioRecord(input.bufferBytes(), input.rate(), started);
             Object lifecycle=new Object();
             AtomicBoolean running=new AtomicBoolean(true);
             Runnable stop=() -> {
@@ -390,7 +442,7 @@ public final class PhoneAudioBridge {
             TelephonyDownlinkProfile input = minimum > 0
                     ? new TelephonyDownlinkProfile(SAMPLE_RATE, minimum) : captureProfile(fallbackRx);
             phase[0] = "create_capture";
-            AudioRecord recorder = createAudioRecord(input.bufferBytes(), input.rate());
+            AudioRecord recorder = createAudioRecord(input.bufferBytes(), input.rate(), started);
             try (AudioEndpointLease capture = new AudioEndpointLease(() -> {
                     if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop();
                 }, recorder::release)) {
