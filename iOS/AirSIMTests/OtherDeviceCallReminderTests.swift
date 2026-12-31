@@ -27,6 +27,22 @@ final class OtherDeviceCallReminderTests: XCTestCase {
         UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
     }
 
+    func testCallNotificationRemovalRunsOffMainAndClearsPendingFirst() async {
+        let pending = expectation(description: "pending removed")
+        let delivered = expectation(description: "delivered removed")
+        let notifier = IncomingCallNotifier(removePending: { ids in
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(ids, ["incoming"])
+            pending.fulfill()
+        }, removeDelivered: { ids in
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(ids, ["incoming"])
+            delivered.fulfill()
+        })
+        notifier.removeNotifications(["incoming"], includingPending: true)
+        await fulfillment(of: [pending, delivered], timeout: 2, enforceOrder: true)
+    }
+
     func testResolvedPushBindsLANSessionWithoutRemovingRealCallWaiting() throws {
         let old = ConnectionModePreference.selected(); ConnectionModePreference.set(.cloud)
         defer { ConnectionModePreference.set(old) }
