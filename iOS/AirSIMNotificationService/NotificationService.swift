@@ -112,8 +112,8 @@ final class NotificationService: UNNotificationServiceExtension {
     private static func carrierCopy(of current: SMSCarrierDelivery,
                                     in delivered: [UNNotification]) -> UNNotificationRequest? {
         var candidates: [(SMSCarrierDelivery, UNNotificationRequest)] = []
-        let cutoff = Date().addingTimeInterval(-90)
-        for previous in delivered where previous.date >= cutoff {
+        let cutoff = Date().addingTimeInterval(-90).timeIntervalSinceReferenceDate
+        for previous in delivered where previous.date.timeIntervalSinceReferenceDate >= cutoff {
             let request = previous.request
             let info = request.content.userInfo
             guard request.trigger is UNPushNotificationTrigger,

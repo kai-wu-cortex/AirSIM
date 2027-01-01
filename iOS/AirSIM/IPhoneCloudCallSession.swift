@@ -154,8 +154,10 @@ struct CloudMediaHealthTracker: Sendable {
     }
 
     mutating func recordUplink(bytes: Int, peak: Int, at timestamp: Date) {
-        guard bytes > 0, timestamp >= uplinkStartedAt,
-              timestamp >= (snapshot.lastUplinkAt ?? uplinkStartedAt) else { return }
+        // Compare scalars to avoid the Date.>= runtime import on early iOS 27.2.
+        let sentAt = timestamp.timeIntervalSinceReferenceDate
+        guard bytes > 0, sentAt >= uplinkStartedAt.timeIntervalSinceReferenceDate,
+              sentAt >= (snapshot.lastUplinkAt ?? uplinkStartedAt).timeIntervalSinceReferenceDate else { return }
         let bucket = Int(timestamp.timeIntervalSince(uplinkStartedAt) * 2)
         if recentUplink.last?.bucket != bucket {
             recentUplink.removeAll { $0.bucket < bucket - 8 }

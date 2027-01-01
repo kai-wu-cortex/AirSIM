@@ -8343,6 +8343,25 @@ final class CloudMediaBindingTests: XCTestCase {
 }
 
 final class CloudDuplexRecoveryTests: XCTestCase {
+    func testUplinkAcceptsEqualTimestampsAndRejectsOldFramesAfterRestart() {
+        let start = Date(timeIntervalSince1970: 10)
+        let restart = start.addingTimeInterval(1)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        health.recordUplink(bytes: 320, peak: 1, at: start)
+        health.recordUplink(bytes: 320, peak: 2, at: start)
+        health.recordUplink(bytes: 320, peak: 3, at: start.addingTimeInterval(0.5))
+        health.recordUplink(bytes: 320, peak: 99, at: start)
+        XCTAssertEqual(health.snapshot.uplinkFrames, 3)
+        XCTAssertEqual(health.snapshot.uplinkPeak, 3)
+        health.beginUplinkWindow(at: restart)
+        health.recordUplink(bytes: 320, peak: 99, at: restart.addingTimeInterval(-0.001))
+        XCTAssertNil(health.snapshot.lastUplinkAt)
+        health.recordUplink(bytes: 320, peak: 4, at: restart)
+        XCTAssertEqual(health.snapshot.lastUplinkAt, restart)
+        XCTAssertEqual(health.snapshot.uplinkFrames, 4)
+        XCTAssertEqual(health.snapshot.uplinkPeak, 4)
+    }
+
     func testExhaustedUplinkCannotBeClearedByDownlinkOldOrMutedSends() {
         let start = Date(timeIntervalSince1970: 10)
         var health = CloudMediaHealthTracker(startedAt: start)
