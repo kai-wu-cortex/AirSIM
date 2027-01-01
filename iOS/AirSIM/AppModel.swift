@@ -486,6 +486,7 @@ final class AppModel: ObservableObject {
     // Retain the backend identity through a local CallKit end (.ending), so
     // a later authoritative terminal event still closes the original lifecycle.
     private var pushedCallIdentity: IncomingVoIPCall?
+    private var answerConfirmation: Task<Void, Never>?
     private var answerSnapshot: CallLifecycleSnapshot?
     private var callAnswerInFlight = false
     /// A non-terminal local call is currently presented (ringing or owned).
@@ -739,7 +740,10 @@ final class AppModel: ObservableObject {
         presentedDeviceCall = route.key
         currentCallTransport = route.transport
         lockedCallTransport = LockedCallTransport(transport: route.transport, generation: route.presentationGeneration ?? route.key.generation)
-        if route.transport == .vowlan, let service = localDevices.api(for: route.key.agentID) {
+        if route.transport == .vowlan,
+           let target = deviceCallRouter.wlanTarget(for: route.systemUUID, agentID: route.key.agentID),
+           target.route == route, localDevices.retainsCallRoute(target.api.route, agentID: route.key.agentID) {
+            let service = target.api
             ownedWLANEpoch = localDevices.transportEpoch(for: route.key.agentID)
             currentVoWLANAgentID = route.key.agentID
             currentLocalAPI = service
@@ -787,9 +791,21 @@ final class AppModel: ObservableObject {
                 slotIndex: latest.slotIndex ?? previousRecord?.slotIndex, slotID: previousRecord?.slotID)
         }
         if finishPushedCallIfNeeded(event, key: key) { return effects }
-        // A rejected/duplicate snapshot is not a new presentation transition.
-        // In particular, a stale terminal must not republish the current .active.
-        guard !effects.isEmpty else { return effects }
+        // A validated repeat can repair a missed presentation transition. Never
+        // replay the cached active state in response to a rejected older event.
+        if effects.isEmpty {
+            guard event.state == .active, callLifecycleSnapshot.state == .connecting,
+                  deviceCalls.active == key, presentedDeviceCall == key,
+                  deviceCallContext.media.owner == key else { return effects }
+            let matches = latest.state == .active && latest.callID == event.callID
+                && latest.transport == event.transport && latest.transportEpoch == event.transportEpoch
+                && latest.backendGeneration == event.backendGeneration && event.replacesCallID == nil
+            traceTerminalProcessing("answer_snapshot", fields: [
+                "registry_state": latest.state.rawValue, "transport_epoch": String(event.transportEpoch),
+                "registry_epoch": String(latest.transportEpoch), "reconcile": String(matches)
+            ])
+            guard matches else { return effects }
+        }
         if latest.state.isTerminal {
             if presentedDeviceCall == key { presentOwnedCall(key, state: latest.state) }
             return effects
@@ -1092,6 +1108,42 @@ final class AppModel: ObservableObject {
         try await deviceCallRouter.answer(key, source: source)
         if deviceCalls.active == key, deviceCalls.latestEvent(for: key)?.state == .active {
             presentOwnedCall(key, state: .active)
+        } else {
+            confirmVoWLANAnswer(key)
+        }
+    }
+
+    // A successful answer command can precede the modem's ACTIVE transition.
+    // Recover a missed event without blocking CallKit or resending the command.
+    private func confirmVoWLANAnswer(_ key: DeviceCallKey) {
+        guard let uuid = callLifecycleSnapshot.callUUID,
+              let target = deviceCallRouter.wlanTarget(for: uuid, agentID: key.agentID),
+              target.route.key == key, callLifecycleSnapshot.state == .connecting else { return }
+        let epoch = localDevices.transportEpoch(for: key.agentID)
+        let generation = callLifecycleSnapshot.generation
+        answerConfirmation?.cancel()
+        answerConfirmation = Task { @MainActor [weak self] in
+            for delay in [350, 700, 1400] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self else { return }
+                @MainActor func stillConnecting() -> Bool {
+                    !Task.isCancelled && self.deviceCalls.active == key && self.presentedDeviceCall == key
+                        && self.deviceCallContext.media.owner == key && self.callLifecycleSnapshot.state == .connecting
+                        && self.isRecoverableVoWLANCall(uuid: uuid, generation: generation, api: target.api)
+                        && self.localDevices.transportEpoch(for: key.agentID) == epoch
+                        && (epoch == 0 || self.localDevices.retainsCallRoute(target.api.route, agentID: key.agentID))
+                        && self.voWLANBackendID(uuid: uuid) == target.backendID
+                }
+                guard stillConnecting() else { return }
+                guard let status = try? await target.api.callStatus(timeout: 2), stillConnecting(),
+                      status.lastPollError.isEmpty, let call = status.active, !call.isTerminal,
+                      call.id == target.backendID, (call.androidID ?? call.id) == key.callID,
+                      call.state == "active" else { continue }
+                self.receiveOwnedCallEvent(.init(agentID: key.agentID, callID: key.callID, state: .active,
+                    transport: .vowlan, transportEpoch: epoch, number: call.number,
+                    direction: call.direction, backendCallID: call.id, slotIndex: call.slotIndex))
+                return
+            }
         }
     }
 
@@ -3015,6 +3067,7 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        answerConfirmation?.cancel()
         clearVoWLANRecovery()
         resetCloudStatusQuery()
         for job in pushResolutionJobs.values { job.cancel() }
@@ -4803,7 +4856,10 @@ final class AppModel: ObservableObject {
         backgroundStandby.suspendForCall()
 
         do {
-            guard let localAPI = reachableLocalAPI else {
+            // A previously successful poll may belong to a different phone.
+            guard let localAPI = reachableLocalAPI,
+                  deviceCalls.active == nil || (currentLocalAPI?.route == localAPI.route
+                    && deviceCallRouter.ownedAgentID(for: localAPI) == deviceCalls.active?.agentID) else {
                 backgroundStandby.resumeAfterCall()
                 errorMessage = "本地语音路由尚未锁定"
                 return
@@ -5097,6 +5153,8 @@ final class AppModel: ObservableObject {
             || previous.callUUID != callLifecycleSnapshot.callUUID
             || previous.generation != callLifecycleSnapshot.generation
             || previous.state != callLifecycleSnapshot.state {
+            answerConfirmation?.cancel()
+            answerConfirmation = nil
             callUpdateWork.cancel()
             // Poll refreshes leave this task alone; a changed call revokes it.
             if previous.callID != callLifecycleSnapshot.callID
@@ -5261,8 +5319,10 @@ final class AppModel: ObservableObject {
             failure: state == .failed ? "Agent 报告通话失败" : nil
         )
         if let agentID {
+            // pollingGeneration invalidates suspended polls only. Using it as a
+            // peer epoch can make every subsequent directory event look stale.
             let effects = receiveDeviceCallEvent(DeviceCallEvent(agentID: agentID, callID: call.id,
-                state: state, transport: .vowlan, transportEpoch: UInt64(max(0, pollingGeneration)),
+                state: state, transport: .vowlan, transportEpoch: localDevices.transportEpoch(for: agentID),
                 number: call.number, direction: call.direction), presentation: presentation)
             guard let key = deviceCalls.key(agentID: agentID, callID: call.id),
                   deviceCallCanPresent(key) || (state.isTerminal && effects.contains(.ended(key))) else { return false }

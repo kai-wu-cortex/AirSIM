@@ -1,4 +1,6 @@
 import XCTest
+import AVFoundation
+import CallKit
 import Foundation
 import Network
 import CryptoKit
@@ -17,12 +19,13 @@ final class LocalDeviceDirectoryTests: XCTestCase {
             healthTransport: { try await boundary.send($0) })
         let credential = try VoWLANCredential(secret: aSecret)
         try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
-        XCTAssertNotNil(directory.api(for: id))
+        let boundRoute = try XCTUnwrap(directory.api(for: id)).route
         for mode in [DisplayHealthBoundary.Mode.timeout, .unavailable] {
             await boundary.set(mode)
             do { try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential); XCTFail("must fail") }
             catch { XCTAssertTrue(LocalDeviceDisplayPolicy.isTransient(error)) }
             XCTAssertNil(directory.api(for: id), "Display grace cannot authorize a call")
+            XCTAssertTrue(directory.retainsCallRoute(boundRoute, agentID: id))
             XCTAssertNil(directory.routes(for: id)?.vowlan)
             XCTAssertNotNil(directory.presentationRoute(for: id))
             let observation = try XCTUnwrap(directory.lastObservation(for: id))
@@ -35,6 +38,7 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         await boundary.set(.timeout)
         do { try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential) } catch {}
         XCTAssertNil(directory.presentationRoute(for: id), "A timeout cannot restore lost trust")
+        XCTAssertFalse(directory.retainsCallRoute(boundRoute, agentID: id))
         await boundary.set(.valid)
         try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: credential)
         XCTAssertNotNil(directory.api(for: id))
@@ -490,6 +494,115 @@ final class LocalDeviceDirectoryTests: XCTestCase {
 
     private let aSecret = Data(repeating: 0x41, count: 32)
     private let bSecret = Data(repeating: 0x42, count: 32)
+    func testLegacyPollingRestartsBeforePushBindingDoNotBlockDirectoryAnswer() async throws {
+        try await verifyPreboundAnswer(replaceEndpoint: false)
+    }
+
+    func testPreboundAnswerUsesReplacementEndpointAfterNewRingingSnapshot() async throws {
+        try await verifyPreboundAnswer(replaceEndpoint: true)
+    }
+
+    private func verifyPreboundAnswer(replaceEndpoint: Bool) async throws {
+        let agentID = "prebound-" + UUID().uuidString
+        defer { VoWLANPairingRecordStore.remove(agentID: agentID) }
+        let old = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
+        ConnectionModePreference.set(.automatic); AndroidAgentBindingPreference.set(agentID)
+        defer {
+            ConnectionModePreference.set(old); AndroidAgentBindingPreference.set(binding)
+            IPhoneCloudCallSession.shared.stop()
+        }
+        let peer = try AuthenticatedHealthPeer(agentID: agentID, secret: aSecret, callID: "call-191")
+        peer.setCallState(nil)
+        defer { peer.stop() }
+        let endpoint = try await peer.start()
+        let offline = RecoveryHealthGate()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            apiFactory: { AirSIMAPI(route: $0, transport: PeerHTTPTransport()) },
+            healthTransport: { request in
+                try await offline.check()
+                return try await AuthenticatedHealthPeer.transport(request)
+            })
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let audioStarted = expectation(description: "phone audio activation reached microphone access")
+        let audio = AudioSessionController(toneOutput: FixtureToneOutput(), microphoneAccess: {
+            audioStarted.fulfill()
+            return false // Stop before requesting permission or starting hardware.
+        })
+        let model = AppModel(audioController: audio,
+            localDirectory: directory, callKitController: controller,
+            historyStore: LocalHistoryStore(directoryURL: path))
+        controller.setEnabled(true)
+        defer { model.stop() }
+        directory.stop()
+        let pushed = try IncomingVoIPCall(userInfo: ["event": "incoming_call", "agent_id": agentID,
+            "call_id": "call-191", "call_uuid": UUID().uuidString, "generation": 7])
+        let reported = expectation(description: "APNs system call reported")
+        controller.reportIncomingPush(pushed, systemReport: { _, _, done in done(nil) }) { error in
+            XCTAssertNil(error); reported.fulfill()
+        }
+        await fulfillment(of: [reported], timeout: 2)
+        // Legacy polling sees the call before the first directory verification.
+        ConnectionModePreference.set(.bluetooth)
+        model.restartPolling()
+        model.restartPolling()
+        ConnectionModePreference.set(.automatic)
+        let ringing = CallRecord(id: "call-191", index: 1, direction: "incoming", state: "incoming",
+            number: nil, startedAt: Date(), updatedAt: Date(), endedAt: nil, missed: false)
+        _ = model.applyAgentCallRecord(ringing, agentID: agentID)
+        try await directory.verifyPairing(agentID: agentID, endpoint: endpoint, credential: VoWLANCredential(secret: aSecret))
+        var epoch = directory.transportEpoch(for: agentID)
+        _ = model.receiveOwnedCallEvent(.init(agentID: agentID, callID: "call-191", state: .ringing,
+            transport: .vowlan, transportEpoch: epoch, backendCallID: "call-191"))
+        peer.setCallState("incoming")
+        let api = try XCTUnwrap(directory.api(for: agentID))
+        let status = try await api.callStatus()
+        let key = try XCTUnwrap(model.deviceCalls.key(agentID: agentID, callID: "call-191"))
+        XCTAssertTrue(model.reconcileResolvedPushedCall(pushed, status: status, key: key, api: api))
+        await offline.setOffline(true)
+        do {
+            try await directory.verifyPairing(agentID: agentID, endpoint: endpoint, credential: VoWLANCredential(secret: aSecret))
+            XCTFail("Expected transient health failure")
+        } catch URLError.networkConnectionLost {}
+        XCTAssertNil(directory.api(for: agentID))
+        var replacement: AuthenticatedHealthPeer?
+        defer { replacement?.stop() }
+        if replaceEndpoint {
+            let next = try AuthenticatedHealthPeer(agentID: agentID, secret: aSecret, callID: "call-191")
+            replacement = next
+            await offline.setOffline(false)
+            let nextEndpoint = try await next.start()
+            try await directory.verifyPairing(agentID: agentID, endpoint: nextEndpoint, credential: VoWLANCredential(secret: aSecret))
+            let nextEpoch = directory.transportEpoch(for: agentID)
+            XCTAssertGreaterThan(nextEpoch, epoch)
+            epoch = nextEpoch
+            model.receiveOwnedCallEvent(.init(agentID: agentID, callID: "call-191", state: .ringing,
+                transport: .vowlan, transportEpoch: epoch, backendCallID: "call-191"))
+        }
+        try await model.callKitAnswer(uuid: pushed.uuid, origin: .system)
+        XCTAssertEqual(peer.commands.filter { $0.path == "/api/calls/answer" }.count, replaceEndpoint ? 0 : 1)
+        if let replacement {
+            XCTAssertEqual(replacement.commands.filter { $0.path == "/api/calls/answer" }.map(\.callID), ["call-191"])
+        }
+        let provider = CXProvider(configuration: CXProviderConfiguration())
+        defer { provider.invalidate() }
+        controller.provider(provider, didActivate: AVAudioSession.sharedInstance())
+        for _ in 0..<100 where !controller.audioSessionIsActive {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.audioSessionIsActive)
+        XCTAssertEqual(model.callLifecycleSnapshot.state, .connecting)
+        _ = model.receiveOwnedCallEvent(.init(agentID: agentID, callID: "call-191", state: .active,
+            transport: .vowlan, transportEpoch: epoch, backendCallID: "call-191"))
+        XCTAssertEqual(model.callLifecycleSnapshot.state, .active)
+        XCTAssertEqual(model.callLifecycleSnapshot.callUUID, pushed.uuid)
+        await fulfillment(of: [audioStarted], timeout: 2)
+        _ = model.receiveOwnedCallEvent(.init(agentID: agentID, callID: "call-191", state: .ended,
+            transport: .vowlan, transportEpoch: epoch, backendCallID: "call-191"))
+        XCTAssertEqual(model.callLifecycleSnapshot.state, .ended)
+    }
+
     func testPushedVoWLANRemoteEndClosesOriginalSystemCall() async throws {
         let old = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.automatic); AndroidAgentBindingPreference.set("A")
@@ -745,6 +858,18 @@ final class LocalDeviceDirectoryTests: XCTestCase {
     }
 
     func testColdLaunchPushIsAdoptedBeforeVoWLANAnswer() async throws {
+        try await verifyColdLaunchAnswer(registryAlreadyActive: false)
+    }
+
+    func testRepeatedActiveSnapshotRepairsConnectingLifecycle() async throws {
+        try await verifyColdLaunchAnswer(registryAlreadyActive: true)
+    }
+
+    func testHangupWhileAnswerConfirmationIsPendingIgnoresLateActive() async throws {
+        try await verifyColdLaunchAnswer(registryAlreadyActive: false, endDuringConfirmation: true)
+    }
+
+    private func verifyColdLaunchAnswer(registryAlreadyActive: Bool, endDuringConfirmation: Bool = false) async throws {
         let old = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.automatic); AndroidAgentBindingPreference.set("A")
         defer {
@@ -755,8 +880,14 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         peer.setCallState(nil)
         defer { peer.stop() }
         let endpoint = try await peer.start()
+        let gate = ResponseGate()
+        let held = endDuringConfirmation ? expectation(description: "active status response") : nil
         let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
-            apiFactory: { AirSIMAPI(route: $0, transport: PeerHTTPTransport()) },
+            apiFactory: { route in
+                guard let held else { return AirSIMAPI(route: route, transport: PeerHTTPTransport()) }
+                return AirSIMAPI(route: route, transport: GatedPeerHTTPTransport(gate: gate, held: held,
+                    heldPath: "/api/calls/status", activeOnly: true))
+            },
             healthTransport: AuthenticatedHealthPeer.transport)
         try await directory.verifyPairing(agentID: "A", endpoint: endpoint, credential: VoWLANCredential(secret: aSecret))
         let controller = CallKitController(observesSystemCallbacks: false); controller.setEnabled(true)
@@ -779,8 +910,30 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         try await model.callKitAnswer(uuid: pushed.uuid, origin: .system)
         XCTAssertEqual(model.callLifecycleSnapshot.state, .connecting)
         XCTAssertNil(model.callConnectedAt)
-        _ = model.receiveOwnedCallEvent(.init(agentID: "A", callID: "cold-call", state: .active,
-            transport: .vowlan, transportEpoch: directory.transportEpoch(for: "A"), backendCallID: "cold-call"))
+        // With the directory stopped, the status check must recover both a
+        // missing event and an event that only made it into the registry.
+        if registryAlreadyActive {
+            let epoch = directory.transportEpoch(for: "A")
+            _ = model.deviceCalls.apply(.init(agentID: "A", callID: "cold-call", state: .active,
+                transport: .vowlan, transportEpoch: epoch, backendCallID: "cold-call"))
+            _ = model.receiveOwnedCallEvent(.init(agentID: "A", callID: "cold-call", state: .active,
+                transport: .vowlan, transportEpoch: epoch - 1, backendCallID: "cold-call"))
+            XCTAssertEqual(model.callLifecycleSnapshot.state, .connecting)
+        }
+        peer.setCallState("active")
+        if let held {
+            await fulfillment(of: [held], timeout: 3)
+            try await model.callKitEnd(uuid: pushed.uuid)
+            await gate.release()
+            await Task.yield()
+            XCTAssertEqual(model.callLifecycleSnapshot.state, .ended)
+            XCTAssertNil(model.deviceCalls.active)
+            XCTAssertNil(controller.currentSystemCallUUID)
+            return
+        }
+        for _ in 0..<100 where model.callLifecycleSnapshot.state == .connecting {
+            try await Task.sleep(for: .milliseconds(30))
+        }
         XCTAssertEqual(model.callLifecycleSnapshot.state, .active)
         XCTAssertTrue(peer.commands.contains { $0.path == "/api/calls/answer" })
         controller.reportCurrentCallEnded(reason: .remoteEnded)
@@ -1952,9 +2105,17 @@ private struct GatedPeerHTTPTransport: AirSIMHTTPTransport {
     let gate: ResponseGate
     let held: XCTestExpectation
     var heldPath = "/api/calls/events"
+    var activeOnly = false
     func send(_ request: URLRequest, uploadFileURL: URL?) async throws -> WiredHTTPResponse {
         let response = try await AuthenticatedHealthPeer.transport(request)
-        if request.url?.path == heldPath { held.fulfill(); await gate.wait() }
+        if request.url?.path == heldPath {
+            if activeOnly {
+                let json = try JSONSerialization.jsonObject(with: response.body) as? [String: Any]
+                guard (json?["active"] as? [String: Any])?["state"] as? String == "active" else { return response }
+            }
+            held.fulfill()
+            await gate.wait()
+        }
         return response
     }
 }

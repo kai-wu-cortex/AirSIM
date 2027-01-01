@@ -422,8 +422,8 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
 
         Task { @MainActor in
             defer {
-                center.removeDeliveredNotifications(
-                    withIdentifiers: [response.notification.request.identifier]
+                IncomingCallNotifier.shared.removeNotifications(
+                    [response.notification.request.identifier], backgroundTask: CallNotificationCleanup()
                 )
                 completionHandler()
             }
@@ -941,6 +941,25 @@ enum CallNotificationTruth {
     }
 }
 
+// Push and notification action handlers can finish before the system
+// notification service replies. Keep cleanup runnable without delaying CallKit.
+@MainActor
+final class CallNotificationCleanup {
+    private var token: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        token = UIApplication.shared.beginBackgroundTask(withName: "AirSIM call notifications") { [weak self] in
+            Task { @MainActor in self?.end() }
+        }
+    }
+
+    func end() {
+        guard token != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(token)
+        token = .invalid
+    }
+}
+
 /// App 在后台检测到模块来电后发送本地通知；不依赖 APNs 或远程服务器。
 @MainActor
 final class IncomingCallNotifier {
@@ -950,6 +969,21 @@ final class IncomingCallNotifier {
     private var missedIDs = Set(UserDefaults.standard.stringArray(forKey: "airsim.missed-notification.ids.v1") ?? [])
     private(set) var currentCallID: String?
     private var notifiedCallIDs: [String] = []
+    // Notification removal can wait synchronously for the system service.
+    // Keep it off the CallKit answer path and ordered with local delivery.
+    private let incomingRequests = DispatchQueue(label: "AirSIM.incoming-notifications")
+
+    private let removePending: @Sendable ([String]) -> Void
+    private let removeDelivered: @Sendable ([String]) -> Void
+
+    init(removePending: @escaping @Sendable ([String]) -> Void = {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: $0)
+    }, removeDelivered: @escaping @Sendable ([String]) -> Void = {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: $0)
+    }) {
+        self.removePending = removePending
+        self.removeDelivered = removeDelivered
+    }
 
     func requestAuthorization() {
         IncomingCallNotification.registerCategory()
@@ -971,13 +1005,25 @@ final class IncomingCallNotifier {
 
     func reconcilePush(_ info: [AnyHashable: Any]) {
         guard ["active", "ended"].contains(info["phase"] as? String ?? "") else { return }
-        removeStaleIncoming(info: info)
+        let cleanup = CallNotificationCleanup()
         if CallNotificationTruth.isMissedPush(info), let key = CallNotificationTruth.key(info) {
             missedTasks.removeValue(forKey: key)?.cancel()
             remember(key)
-            let center = UNUserNotificationCenter.current()
-            center.removeDeliveredNotifications(withIdentifiers: [localMissedID(key)])
-            center.removePendingNotificationRequests(withIdentifiers: [localMissedID(key)])
+            removeNotifications([localMissedID(key)], includingPending: true)
+        }
+        // The lookup's final queue entry also covers the missed alert above.
+        removeStaleIncoming(info: info, backgroundTask: cleanup)
+    }
+
+    func removeNotifications(_ ids: [String], includingPending: Bool = false,
+                             backgroundTask: CallNotificationCleanup? = nil) {
+        guard !ids.isEmpty || backgroundTask != nil else { return }
+        incomingRequests.async { [removePending, removeDelivered] in
+            if !ids.isEmpty {
+                if includingPending { removePending(ids) }
+                removeDelivered(ids)
+            }
+            if let backgroundTask { Task { @MainActor in backgroundTask.end() } }
         }
     }
 
@@ -989,7 +1035,7 @@ final class IncomingCallNotifier {
         if missedIDs.count > 512 { missedIDs = [key] }
         UserDefaults.standard.set(Array(missedIDs), forKey: "airsim.missed-notification.ids.v1")
     }
-    private func removeStaleIncoming(info: [AnyHashable: Any]) {
+    private func removeStaleIncoming(info: [AnyHashable: Any], backgroundTask: CallNotificationCleanup? = nil) {
         let center = UNUserNotificationCenter.current()
         Task { @MainActor in
             let delivered = await center.deliveredNotifications()
@@ -998,7 +1044,7 @@ final class IncomingCallNotifier {
                     .contains($0.request.content.categoryIdentifier)
                     && CallNotificationTruth.matches(info, $0.request.content.userInfo)
             }.map { $0.request.identifier }
-            center.removeDeliveredNotifications(withIdentifiers: stale)
+            removeNotifications(stale, backgroundTask: backgroundTask)
         }
     }
 
@@ -1011,7 +1057,7 @@ final class IncomingCallNotifier {
                 missedTasks.removeValue(forKey: key)?.cancel()
                 if call.connectedAt != nil {
                     remember(key)
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [localMissedID(key)])
+                    removeNotifications([localMissedID(key)])
                 }
             }
             // Never replay imported history on launch. An old Agent's explicit
@@ -1044,8 +1090,7 @@ final class IncomingCallNotifier {
                         identifier: self.localMissedID(key), content: content, trigger: nil))
                     // APNs or corrected history may arrive while add() yields.
                     if Task.isCancelled || self.missedIDs.contains(key) {
-                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.localMissedID(key)])
-                        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [self.localMissedID(key)])
+                        self.removeNotifications([self.localMissedID(key)], includingPending: true)
                     } else { self.remember(key) }
                 } catch { /* A later history update may retry. */ }
             }
@@ -1058,9 +1103,7 @@ final class IncomingCallNotifier {
         }
         let nextID = call.flatMap { ["incoming", "waiting"].contains($0.state) ? $0.id : nil }
         if let old = currentCallID, old != nextID {
-            let center = UNUserNotificationCenter.current()
-            center.removeDeliveredNotifications(withIdentifiers: ["airsim.incoming.\(old)"])
-            center.removePendingNotificationRequests(withIdentifiers: ["airsim.incoming.\(old)"])
+            removeNotifications(["airsim.incoming.\(old)"], includingPending: true)
         }
         currentCallID = nextID
         guard presentIncoming, !appIsActive,
@@ -1072,21 +1115,23 @@ final class IncomingCallNotifier {
         notifiedCallIDs.append(call.id)
         if notifiedCallIDs.count > 32 { notifiedCallIDs.removeFirst() }
 
-        let content = UNMutableNotificationContent()
-        content.title = "AirSIM 来电"
-        content.body = CallNotificationTruth.body(number: call.number, callerName: callerName,
-            slotIndex: call.slotIndex ?? call.slotID)
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
-        content.categoryIdentifier = IncomingCallNotification.categoryIdentifier
-        content.userInfo = CallNotificationTruth.info(call)
-        content.userInfo["action_call_id"] = call.id
-        let request = UNNotificationRequest(
-            identifier: "airsim.incoming.\(call.id)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
+        incomingRequests.async {
+            let content = UNMutableNotificationContent()
+            content.title = "AirSIM 来电"
+            content.body = CallNotificationTruth.body(number: call.number, callerName: callerName,
+                slotIndex: call.slotIndex ?? call.slotID)
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.categoryIdentifier = IncomingCallNotification.categoryIdentifier
+            content.userInfo = CallNotificationTruth.info(call)
+            content.userInfo["action_call_id"] = call.id
+            let request = UNNotificationRequest(
+                identifier: "airsim.incoming.\(call.id)",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request)
+        }
     }
 }
 
