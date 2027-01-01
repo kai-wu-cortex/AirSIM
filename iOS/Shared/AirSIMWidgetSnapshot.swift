@@ -137,6 +137,7 @@ struct SIMSignalSummary: Codable, Equatable, Hashable, Identifiable, Sendable {
 /// Never contains pairing secrets or endpoints, or authorizes a carrier command.
 struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
     static let kind = "AirSIMDeviceWidget"
+    static let statusKind = "AirSIMDeviceStatusWidget"
     static let freshness: TimeInterval = 300
     static let recentRecordLimit = 5
     static func badgeText(_ count: Int) -> String? {
@@ -201,6 +202,44 @@ struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
         Self.recentRecords(messages ?? [], for: agentID, agent: \.agentID, date: \.date)
     }
 
+    // A Relay heartbeat, a LAN observation and an authenticated BLE session can
+    // coexist. Expire each separately, never reconstruct all three from transport.
+    struct StatusCard: Codable, Equatable, Sendable {
+        enum State: String, Codable, Sendable {
+            case online, lastOnline, offline, disabled, unknown
+        }
+        struct Link: Codable, Equatable, Sendable {
+            let state: State
+            let observedAt: Date?
+
+            func value(at date: Date) -> State {
+                if state == .disabled { return .disabled }
+                guard let observedAt else { return .unknown }
+                let age = date.timeIntervalSince(observedAt)
+                return age >= -60 && age < AirSIMWidgetSnapshot.freshness ? state : .unknown
+            }
+        }
+
+        let brand: String
+        let agentTitle: String
+        let wlan: Link
+        let bluetooth: Link
+        let cloud: Link
+        // Only offsets in the accompanying sorted SIM display rows. No Telecom IDs.
+        var callRow: Int? = nil
+        var embeddedRows: [Int] = []
+
+        var observations: [Date] { [wlan, bluetooth, cloud].compactMap(\.observedAt) }
+
+        func hasSamePresentation(as other: Self, at date: Date) -> Bool {
+            brand == other.brand && agentTitle == other.agentTitle &&
+                callRow == other.callRow && embeddedRows == other.embeddedRows &&
+                wlan.value(at: date) == other.wlan.value(at: date) &&
+                bluetooth.value(at: date) == other.bluetooth.value(at: date) &&
+                cloud.value(at: date) == other.cloud.value(at: date)
+        }
+    }
+
     struct Device: Codable, Equatable, Identifiable, Sendable {
         let id: String
         let name: String
@@ -213,6 +252,40 @@ struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
         var battery: AndroidBatteryReading? = nil
         var unreadMessages: Int? = nil
         var unseenMissedCalls: Int? = nil
+        var statusCard: StatusCard? = nil
+
+        // Keep the calling SIM visible even on an eSIM device with many lines.
+        func visibleLines(limit: Int) -> [SIMSignalSummary] {
+            let lines = simSignals ?? []
+            guard limit > 0 else { return [] }
+            guard lines.count > limit, let selected = statusCard?.callRow,
+                  let index = lines.firstIndex(where: { $0.id == selected }), index >= limit
+            else { return Array(lines.prefix(limit)) }
+            return Array(lines.prefix(limit - 1)) + [lines[index]]
+        }
+
+        func statusTimelineDates(from now: Date) -> [Date] {
+            var dates = (statusCard?.observations ?? []).map { $0.addingTimeInterval(AirSIMWidgetSnapshot.freshness) }
+            if let battery { dates.append(battery.observedAt.addingTimeInterval(AirSIMWidgetSnapshot.freshness)) }
+            dates += (simSignals ?? []).compactMap { $0.signal?.expiresAt }
+            // Coalesce subsecond samples and cross the expiry boundary even
+            // after converting millisecond timestamps to Foundation dates.
+            let expirations = dates.filter { $0 > now && $0.timeIntervalSince(now) <= 360 }
+                .map { Date(timeIntervalSince1970: ceil($0.timeIntervalSince1970)) }
+            return [now] + Set(expirations).sorted()
+        }
+
+        func hasSameCard(as old: Self, at now: Date) -> Bool {
+            guard id == old.id, name == old.name, phoneNumber == old.phoneNumber,
+                  simSignals?.map(\.withoutSignal) == old.simSignals?.map(\.withoutSignal),
+                  simSignals?.map({ $0.signal?.freshLevel(at: now) }) == old.simSignals?.map({ $0.signal?.freshLevel(at: now) }),
+                  battery?.percent == old.battery?.percent, battery?.charging == old.battery?.charging,
+                  battery?.isFresh(at: now) == old.battery?.isFresh(at: now) else { return false }
+            if let statusCard, let previous = old.statusCard {
+                return statusCard.hasSamePresentation(as: previous, at: now)
+            }
+            return statusCard == old.statusCard
+        }
 
         func isFresh(at date: Date) -> Bool {
             guard let observedAt else { return false }
@@ -234,6 +307,24 @@ struct AirSIMWidgetSnapshot: Codable, Equatable, Sendable {
         var unseen: Bool? = nil
     }
     static var empty: Self { .init(generatedAt: .distantPast, devices: [], calls: []) }
+    func statusDevice() -> Device? {
+        guard let id = controls?.currentAgentID, !id.isEmpty else { return devices.first }
+        return devices.first { $0.id == id }
+    }
+
+    static func statusPreview(at now: Date = Date()) -> Device {
+        let stamp = now.timeIntervalSince1970 * 1000
+        return .init(id: "preview-xiaomi", name: "Xiaomi M2004J19C", transport: "VoWLAN",
+                     recentlyReachable: true, observedAt: now,
+                     simSignals: [.init(id: 0, title: "SIM 1", signal: .init(level: 4, observedAtMS: stamp),
+                                        phoneNumber: "+86 138 •••• 6028", carrierName: "中国电信")],
+                     battery: .init(percent: 83, charging: false, observedAtMS: stamp),
+                     statusCard: .init(brand: "xiaomi", agentTitle: "Standalone",
+                                       wlan: .init(state: .online, observedAt: now),
+                                       bluetooth: .init(state: .offline, observedAt: now),
+                                       cloud: .init(state: .lastOnline, observedAt: now),
+                                       callRow: 0))
+    }
     static func mask(_ number: String?) -> String {
         let digits = (number ?? "").filter(\.isNumber)
         guard digits.count >= 7 else { return "号码已隐藏" }
@@ -299,7 +390,7 @@ struct AirSIMWidgetStore {
 }
 
 enum AirSIMWidgetDestination: String, CaseIterable {
-    case status, dial, messages, contacts, recents
+    case status, deviceInfo, dial, messages, contacts, recents
     func url(agentID: String? = nil) -> URL {
         var c = URLComponents()
         c.scheme = "airsim"; c.host = "widget"; c.path = "/" + rawValue

@@ -18,6 +18,7 @@ struct DeviceCallEvent: Sendable {
     var direction: String = "incoming"
     var backendCallID: String? = nil
     var slotIndex: Int? = nil
+    var bearerFailure: Bool = false
 }
 
 enum DeviceCallEffect: Equatable, Sendable {

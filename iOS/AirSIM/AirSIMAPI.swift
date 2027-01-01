@@ -170,25 +170,30 @@ struct AirSIMAPI: Sendable {
     // A signed HTTP request alone would expose the configuration to the LAN.
     // Require the reply to authenticate the operation, pairing, target and request ID.
     func privateRelayCommand(_ op: String, agentID: String? = nil, profile: PrivateRelayProfile? = nil,
-                             registration: AgentPushRegistration? = nil, smsKey: Data? = nil) async throws -> String {
+                             registration: AgentPushRegistration? = nil, smsKey: Data? = nil,
+                             previousDeviceID: String? = nil) async throws -> String {
         guard let credential = route.credential else { throw PrivateRelayError.missingAgent }
         let requestID = try PrivateRelayFormat.random(16)
         var input: [String: Any] = ["op": op, "request_id": requestID]
         input["agent_id"] = agentID
         input["device_id"] = profile?.deviceID
-        if let registration, let smsKey {
+        input["previous_device_id"] = previousDeviceID
+        if let registration {
             input["registration"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration))
+        }
+        if let smsKey {
             input["e2e_key"] = smsKey.base64EncodedString().replacingOccurrences(of: "+", with: "-")
                 .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         }
         let sealed = try PrivateRelayBox.seal(JSONSerialization.data(withJSONObject: input), secret: credential.secret)
-        let reply: PrivateRelayBox = try await postDecoded("api/push/private", sealed, timeout: op == "apply" ? 20 : 5)
+        let writesRegistration = op == "apply" || op == "replace"
+        let reply: PrivateRelayBox = try await postDecoded("api/push/private", sealed, timeout: writesRegistration ? 20 : 5)
         let output = try reply.open(secret: credential.secret)
         guard let agent = output["agent_id"] as? String, !agent.isEmpty,
               output["request_id"] as? String == requestID, output["op"] as? String == op,
               agentID == nil || agentID == agent,
               profile == nil || (output["configured"] as? Bool == true && output["device_id"] as? String == profile?.deviceID),
-              op != "apply" || output["relay_url"] as? String == profile?.origin else {
+              !(writesRegistration || op == "check_replace") || output["relay_url"] as? String == profile?.origin else {
             throw PrivateRelayError.wrongAgent
         }
         return agent

@@ -1,13 +1,15 @@
 import SwiftUI
 import AppIntents
-import ActivityKit
 
 /// AirSIM iPhone/iPad 入口：三星 VoWLAN 与独立云端 Relay。
 @main
 struct AirSIMIPadApp: App {
     // One lazy instance for both scene presentation and background widget intents.
     // Do not wait for onAppear, or create a second transport/CallKit owner.
-    private static let productionModel = AppModel()
+    // A locked shortcut can renew the system card without constructing the
+    // app's call stack or releasing a cold-launch PushKit handler.
+    private static let island = LiveActivityController()
+    private static let productionModel = AppModel(liveActivityController: island)
     @UIApplicationDelegateAdaptor(AirSIMNotificationDelegate.self) private var appDelegate
     @StateObject private var model: AppModel
     @StateObject private var settings = AppSettings()
@@ -39,11 +41,11 @@ struct AirSIMIPadApp: App {
 
     @MainActor
     static func setIslandVisible(_ enabled: Bool) async throws {
-        if enabled && !ActivityAuthorizationInfo().areActivitiesEnabled {
-            throw IslandShortcutError.activitiesDisabled
+        let wasEnabled = LiveActivityVisibilityPreference.isEnabled()
+        try await island.setVisibilityFromShortcut(enabled)
+        if wasEnabled != enabled && LiveActivityVisibilityPreference.isEnabled() == enabled {
+            VoIPPushController.shared.setLiveActivityEnabled(enabled)
         }
-        let model = Self.productionModel
-        await model.setLiveActivityFromShortcut(enabled)
     }
 
     var body: some Scene {
@@ -80,32 +82,32 @@ struct AirSIMIPadApp: App {
     }
 }
 
-private enum IslandShortcutError: LocalizedError {
-    case activitiesDisabled
-    var errorDescription: String? {
-        "系统未允许 AirSIM 的实时活动，请在系统设置中开启实时活动后重试。"
-    }
-}
-
-struct EnableAirSIMIslandIntent: AppIntent {
+struct EnableAirSIMIslandIntent: LiveActivityStartingIntent {
     static var title: LocalizedStringResource = "开启灵动岛"
-    static var description = IntentDescription("打开 AirSIM 并开启灵动岛与锁屏实时活动，与设置中的显示灵动岛开关同步。")
-    static var openAppWhenRun: Bool = true
+    static var description = IntentDescription("开启 AirSIM 灵动岛与锁屏实时活动。重复运行会创建新的实时活动，重新计时。")
+    static var openAppWhenRun: Bool = false
     @MainActor func perform() async throws -> some IntentResult {
         try await AirSIMIPadApp.setIslandVisible(true)
         return .result()
     }
 }
 
-struct DisableAirSIMIslandIntent: AppIntent {
+struct DisableAirSIMIslandIntent: LiveActivityStartingIntent {
     static var title: LocalizedStringResource = "关闭灵动岛"
-    static var description = IntentDescription("打开 AirSIM 并关闭灵动岛与锁屏实时活动，不断开设备或结束通话。")
-    static var openAppWhenRun: Bool = true
+    static var description = IntentDescription("关闭 AirSIM 灵动岛与锁屏实时活动，保留设备连接和通话。")
+    static var openAppWhenRun: Bool = false
     @MainActor func perform() async throws -> some IntentResult {
         try await AirSIMIPadApp.setIslandVisible(false)
         return .result()
     }
 }
+
+// Keep the iOS 16 starting capability and the original automation identifiers.
+// On iOS 17+ use the current background Live Activity protocol as well.
+@available(iOS 17.0, *)
+extension EnableAirSIMIslandIntent: LiveActivityIntent {}
+@available(iOS 17.0, *)
+extension DisableAirSIMIslandIntent: LiveActivityIntent {}
 
 struct AirSIMAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {

@@ -826,6 +826,72 @@ final class RecentCallDialTargetTests: XCTestCase {
         XCTAssertEqual(original?.simAccount, "card-2")
     }
 
+    func testCarrierResourceEvidenceIsOptionalAndNeedsAnAnsweredOutgoingCall() throws {
+        let bare = #""id":"backend","index":0,"direction":"outgoing","state":"ended","started_at":10,"updated_at":35,"ended_at":35,"missed":false"#
+        func decode(_ fields: String) throws -> CallRecord {
+            try JSONDecoder().decode(CallRecord.self, from: Data("{\(bare)\(fields)}".utf8))
+        }
+        XCTAssertFalse(try decode("").endedWithBearerFailure)
+        XCTAssertFalse(try decode(#","connected_at":14,"carrier_resource_unavailable":"510""#).endedWithBearerFailure)
+        XCTAssertFalse(try decode(#","carrier_resource_unavailable":true"#).endedWithBearerFailure)
+        let actual = try decode(#","connected_at":14,"carrier_resource_unavailable":true"#)
+        XCTAssertTrue(actual.endedWithBearerFailure)
+        XCTAssertEqual(actual.connectedDuration, 21)
+        let scoped = actual.scopedHistory(to: "agent")
+        XCTAssertTrue(scoped.endedWithBearerFailure)
+        XCTAssertTrue(try JSONDecoder().decode(CallRecord.self, from: JSONEncoder().encode(scoped)).endedWithBearerFailure)
+        XCTAssertTrue(try decode("").scopedHistory(to: "agent").preservingHistoryEvidence(from: scoped).endedWithBearerFailure)
+        var incoming = record()
+        incoming.carrierResourceUnavailable = true
+        incoming.connectedAt = Date()
+        incoming.missed = false
+        XCTAssertFalse(incoming.endedWithBearerFailure)
+    }
+
+    func testCarrierInterruptionRequiresTheLiveOwnedCallAndTheOriginalCard() throws {
+        let roster = try slots()
+        let key = DeviceCallKey(agentID: "phone", callID: "dial", generation: 3)
+        let uuid = UUID()
+        let origin = CarrierInterruption.Origin(number: "10000", agentID: key.agentID, account: "card-2", slots: roster)
+        let route = LockedDeviceCallRoute(key: key, transport: .vowlan, systemUUID: uuid, dialOrigin: origin)
+        func offer(id: UUID? = nil, generation: UInt64 = 3, state: CallLifecycleState = .active,
+                   source: CallLifecycleSource = .agent, local: Bool = false, agent: String = "phone",
+                   transport: CallTransport = .vowlan, direction: String = "outgoing",
+                   confirmed: Bool = true, slot: Int = 1) -> CarrierInterruption? {
+            let previous = CallLifecycleSnapshot(callID: key.callID, callUUID: id ?? uuid, generation: generation,
+                state: state, source: .agent, timestamp: Date(), traceID: nil, failure: nil)
+            let event = DeviceCallEvent(agentID: agent, callID: "android", state: .ended, transport: transport,
+                transportEpoch: 1, number: "10086", direction: direction, slotIndex: slot, bearerFailure: confirmed)
+            return route.interruption(for: event, previous: previous, source: source, locallyEnded: local)
+        }
+        let retry = try XCTUnwrap(offer())
+        XCTAssertEqual(retry.id, uuid)
+        XCTAssertEqual(retry.origin.number, "10000", "never substitute the terminal event's number")
+        XCTAssertEqual(retry.line?.simAccount, "card-2")
+        XCTAssertTrue(retry.permits(agentID: "phone", slots: roster.reversed()))
+        XCTAssertFalse(retry.permits(agentID: "second", slots: roster))
+        XCTAssertFalse(retry.permits(agentID: "phone", slots: []))
+        XCTAssertFalse(retry.permits(agentID: "phone", slots: roster + [roster[1]]))
+        let changed = try JSONDecoder().decode([AndroidSIMSlot].self,
+            from: Data(#"[{"id":"other-card","label":"SIM 2","slot_index":1}]"#.utf8))
+        XCTAssertFalse(retry.permits(agentID: "phone", slots: changed))
+        XCTAssertNil(offer(slot: 0)?.line)
+        XCTAssertFalse(retry.isCurrent(at: retry.offeredAt.addingTimeInterval(90)))
+        XCTAssertFalse(retry.isCurrent(at: retry.offeredAt.addingTimeInterval(-1)))
+        XCTAssertNil(offer(id: UUID()))
+        XCTAssertNil(offer(generation: 4))
+        XCTAssertNil(offer(state: .connecting))
+        XCTAssertNil(offer(state: .ended))
+        XCTAssertNil(offer(state: .ending))
+        XCTAssertNil(offer(source: .app))
+        XCTAssertNil(offer(local: true))
+        XCTAssertNil(offer(agent: "second"))
+        XCTAssertNil(offer(transport: .bluetooth))
+        XCTAssertNil(offer(transport: .cloud))
+        XCTAssertNil(offer(direction: "incoming"))
+        XCTAssertNil(offer(confirmed: false))
+    }
+
     func testCallbackDispatchIgnoresDialpadDeviceAndRevalidatesSIMBeforeSending() async throws {
         let defaults = UserDefaults.standard
         let keys = ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1",

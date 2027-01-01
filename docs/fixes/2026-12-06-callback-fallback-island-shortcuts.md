@@ -8,12 +8,11 @@
 
 ## 快捷指令
 
-新增“开启灵动岛”“关闭灵动岛”两个 App Intent 及 App Shortcut，在快捷指令 App 的 AirSIM 动作中可搜索。两者执行时打开 AirSIM，复用唯一 AppModel 和设置页的显示开关；不创建第二套连接或通话控制器。
+在「快捷指令」中搜索 AirSIM，使用「开启灵动岛」或「关闭灵动岛」。两个动作与设置中的显示开关同步，保留已有自动化的动作标识，执行时无需主动打开主界面。
 
-开启动作在系统禁止实时活动时给出中文原因，不假报成功。关闭动作等待活动清理完成，持久化关闭设置，阻止后续轮询重建，不结束通话、修改 SIM 或断开设备。开启后依现有前台与系统权限规则恢复活动。
+早期实现会打开主界面并刷新已有的实时活动。[Apple 对单个活动规定了 8 小时上限](https://developer.apple.com/documentation/activitykit/displaying-live-data-with-live-activities)，更新内容无法延长这段时间。现在每次执行「开启灵动岛」都会申请新的活动，确认新活动运行后才结束旧活动。权限不足或系统拒绝启动时，快捷指令报告失败。关闭动作等待卡片清理完成，阻止轮询重建，保留通话、SIM 和连接。
 
-采用前台执行以兼容现有最低系统版本。参考 Apple ActivityKit 文档：
-https://developer.apple.com/documentation/activitykit/activity
+定时续期和真机验收见[灵动岛设备状态与重复活动修复](../live-activity-status-reconciliation.md#快捷指令定时续期)。
 
 ## 验证
 

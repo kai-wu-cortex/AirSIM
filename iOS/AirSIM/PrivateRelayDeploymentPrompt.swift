@@ -1,20 +1,51 @@
-/// Public instructions only. Never interpolate a profile, invitation or device credentials.
+import Foundation
+
+/// Only public deployment parameters. Never read a pairing, invitation, existing
+/// Relay address, push token or key. The gateway is included only by explicit choice.
 enum PrivateRelayDeploymentPrompt {
-    static let text = """
-    请用 Docker 在我授权的服务器上部署独立的 AirSIM 自建 Relay，让 iPhone 和安卓能通过它收发短信和通话。保留已有服务、配置和持久卷，不改生产 Relay。
+    static func make(bundleID: String?, address: String = "",
+                     gateway: String? = nil, includeGateway: Bool = false) -> String? {
+        guard let bundleID, bundleID.utf8.count <= 255,
+              bundleID.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\z"#, options: .regularExpression) != nil
+        else { return nil }
+        let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var host = ""
+        if !input.isEmpty {
+            guard let origin = PrivateRelayFormat.enteredOrigin(input), origin != gateway,
+                  let url = URL(string: origin), let name = url.host, name.contains("."),
+                  !name.hasSuffix(".local"), !name.hasSuffix(".localhost"),
+                  !RelayEgressGate.isLocalRequest(URLRequest(url: url)) else { return nil }
+            host = String(origin.dropFirst("https://".count))
+            if let first = UInt8(name.prefix(while: { $0 != "." })), name.allSatisfy({ $0.isNumber || $0 == "." }),
+               first == 0 || first >= 224 { return nil }
+        }
+        let target = host.isEmpty
+            ? "优先用我的域名，否则用已核实可入站的固定公网 IPv4。将地址赋给 HOST，不带协议或路径。"
+            : "确认 \(host) 指向目标主机。"
+        let wake: String
+        if includeGateway {
+            guard let gateway, PrivateRelayFormat.origin(gateway) == gateway else { return nil }
+            wake = "只部署用户的自建 Relay。唤醒网关由签名方维护，只配置命令中的网关地址。匿名检查网关 /v1/wake/healthz，只有 404 或 405 时才兼容检查旧版 /healthz。必须返回 ok=true、service=airsim-wake，普通 Relay 的健康响应不能算唤醒可用。已有实例若网关不同，先征得我确认再更新 WAKE_GATEWAY_URL 和执行 ./start.sh update。不要安装或索取 Apple 密钥。"
+        } else {
+            wake = "默认不配置官方唤醒网关。"
+        }
+        let suffix = includeGateway ? (gateway.map { " " + $0 } ?? "") : ""
+        let enable = includeGateway ? "确认 iPhone 唤醒网关与 WAKE_GATEWAY_URL 一致，检查连接后手动开启唤醒。" : "官方唤醒需手动开启。"
+        let external = host.contains(":")
+        let mode = external ? "用已有 HTTPS 反代。" :
+            "公网 TCP 80、443 可用时由 Caddy 自动签证书。已有 HTTPS 反代时改用 ./start.sh --external。"
+        let destination = host.isEmpty ? "\"$HOST\"" : host
+        return """
+        请在我已授权的服务器上直接部署 AirSIM 扫码版自建 Relay，自动执行到验收并交付扫码入口。仅遇缺少权限、目标不明或服务冲突时一次问清。勿索取密码、私钥或配对码。
 
-    1. 先检查环境
-    优先使用我提供的同版本源码。也可从 https://github.com/kai-wu-cortex/AirSIM 获取匹配版本。进入 push-relay-worker/self-hosted，先读 PRIVATE-RELAY.md 和 start.sh。缺少脚本时请向我索取对应源码。若没有终端权限，请给我可在服务器上运行的命令，并标明尚未执行。
-    确认域名或固定公网 IPv4、DNS、Docker Engine、Docker Compose v2、端口占用和已有部署。若需要更改防火墙、反向代理或覆盖已有配置，先征得我确认。不要向我索取密码、私钥或配对码。
-
-    2. 选择一种部署方式
-    默认只部署自建 Relay。若我需要锁屏推送且有与 iPhone 客户端匹配的官方唤醒网关，首次启动时将它的 HTTPS 地址追加到命令末尾。不要猜测网关地址。自签名客户端需先核对 ALLOWED_BUNDLE_ID。
-    将示例域名换成我的实际地址。用非交互方式执行，避免输出一次性二维码。
-    • TCP 80 和 443 空闲且公网可达时，运行 ./start.sh relay.example.com 让 Caddy 管理证书。
-    • 已有 HTTPS 入口时，运行 ./start.sh --external relay.example.com 并按文档反代至 127.0.0.1:8787，支持 WSS。只对外提供 /healthz、/v1/* 和 /v2/*，禁止公开维护端口和 Docker 套接字。
-
-    3. 检查并交付
-    运行 ./start.sh status，检查容器、证书、外部 HTTPS 的 /healthz 返回值和 WSS 连通性。区分已通过、失败和待手机验证的项目。给出服务地址、排错及保留数据的回退方法。
-    请提示我在自己的可信终端进入上述目录运行 ./start.sh pair。不要将二维码、邀请链接或密钥发到聊天或日志。引导我在 5 分钟内用 iPhone「设置 → 设备 → 云端 Relay」（部分布局为「连接与设备 → 云端 Relay」）扫码，核对地址，与同一 Wi-Fi 下的 Android Standalone 同步或添加设备。按需手动开启官方唤醒，再检查心跳、短信和双向通话。
-    """
+        1. \(target)检查 DNS、端口、磁盘、Git、Docker Engine 和 Compose v2，按授权补齐。保留生产服务和持久卷，隔离目录、AIRSIM_PRIVATE_PROJECT 和端口。已有实例核对 .private-relay.env 和 ./start.sh status，匹配且健康就复用。未经允许不覆盖配置、不改防火墙。
+        2. 缺少源码时在新目录执行
+        git clone --depth 1 --branch tether https://github.com/kai-wu-cortex/AirSIM.git AirSIM-tether
+        cd AirSIM-tether/push-relay-worker/self-hosted
+        3. 核对 PRIVATE-RELAY.md 和 start.sh。\(mode)反代仅转发 /healthz、/v1/*、/v2/* 到 127.0.0.1:8787，支持 WebSocket 和长轮询。\(wake)首次部署用非交互命令
+        ALLOWED_BUNDLE_ID=\(bundleID) ./start.sh \(external ? "--external " : "")\(destination)\(suffix) >/dev/null
+        4. 用 ./start.sh status 检查容器，外网验证 HTTPS、WSS 和 /healthz。核对 ok、service、origin、private_bundle_id、wake_gateway 及 private_relay、e2e_sms、agent_command_routing 三项能力。按授权修复并复测，未实测项标明待验证。
+        5. 在我的私密终端用 ./start.sh pair 显示二维码。无法私密展示就给一条含目录及项目名的扫码命令。勿将二维码、邀请链接或令牌写入对话、日志或公网。引导我 5 分钟内用 iPhone「设置 → 设备 → 云端 Relay → 服务器配置」扫码，同一 Wi-Fi 同步安卓。迁移先补收短信，点「更换自建 Relay」，中断可退回。\(enable)简报地址、验收结果、回退方法和通话短信测试步骤。
+        """
+    }
 }

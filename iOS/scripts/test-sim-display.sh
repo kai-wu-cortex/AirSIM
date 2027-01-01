@@ -73,6 +73,45 @@ let noSignal = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"i
 precondition(AndroidSIMSlot.signalSummaries(noSignal).map(\.phoneNumber) == rows.map(\.phoneNumber))
 let many = try JSONDecoder().decode([AndroidSIMSlot].self, from: JSONSerialization.data(withJSONObject:(0..<8).map { ["id":"card-\($0)","label":"SIM","slot_index":$0,"number":"1380000000\($0)"] }))
 precondition(AndroidSIMSlot.signalSummaries(many).count == 8, "show all reported SIMs, not only the first four")
+// The new card keeps the exact SIM order from the verified display data.
+precondition(legacyDevice.statusCard == nil)
+precondition(AndroidSIMSlot.widgetRows(slots, matching: rows, selectedID: "B").call == 1)
+precondition(AndroidSIMSlot.widgetRows(slots, matching: rows, selectedID: nil).call == nil)
+precondition(AndroidSIMSlot.widgetRows(slots + [slots[0]], matching: rows, selectedID: "B").call == nil)
+precondition(AndroidSIMSlot.widgetRows(slots, matching: rows.reversed(), selectedID: "B").call == nil)
+let embeddedSlot = try JSONDecoder().decode(AndroidSIMSlot.self, from: Data(#"{"id":"esim-opaque-42","label":"SIM","slot_index":1,"is_embedded":true}"#.utf8))
+let pair = [embeddedSlot,slots[1]]
+let mapped = AndroidSIMSlot.widgetRows(pair, matching: AndroidSIMSlot.signalSummaries(pair), selectedID: embeddedSlot.id)
+precondition(mapped.call == 1 && mapped.embedded == [1])
+var statusDevice = AirSIMWidgetSnapshot.statusPreview(at: now)
+statusDevice.simSignals = AndroidSIMSlot.signalSummaries(many)
+statusDevice.statusCard?.callRow = 7
+precondition(statusDevice.visibleLines(limit: 2).map(\.id) == [0,7])
+precondition(statusDevice.visibleLines(limit: 0).isEmpty)
+precondition(statusDevice.visibleLines(limit: 1).first?.id == 7)
+let savedStatus = try JSONEncoder().encode(statusDevice)
+precondition(!String(decoding: savedStatus, as: UTF8.self).contains("card-7"))
+let restoredStatus = try JSONDecoder().decode(AirSIMWidgetSnapshot.Device.self, from: savedStatus)
+precondition(restoredStatus == statusDevice)
+let card = restoredStatus.statusCard!
+precondition(card.wlan.value(at: now) == .online && card.bluetooth.value(at: now) == .offline)
+precondition(card.cloud.value(at: now) == .lastOnline && card.cloud.value(at: staleTime) == .unknown)
+precondition(AirSIMWidgetSnapshot.StatusCard.Link(state: .disabled, observedAt: nil).value(at: staleTime) == .disabled)
+precondition(AirSIMWidgetSnapshot.StatusCard.Link(state: .online, observedAt: nil).value(at: now) == .unknown)
+precondition(statusDevice.statusTimelineDates(from: now) == [now, staleTime])
+precondition(statusDevice.statusTimelineDates(from: staleTime) == [staleTime])
+var revised = statusDevice
+revised.statusCard?.callRow = 1
+precondition(!statusDevice.hasSameCard(as: revised, at: now))
+revised = statusDevice
+revised.unreadMessages = 9
+precondition(statusDevice.hasSameCard(as: revised, at: now))
+var current = AirSIMWidgetSnapshot.preview(at: now)
+current.devices.reverse()
+precondition(current.statusDevice()?.id == current.controls?.currentAgentID)
+current.devices.removeLast()
+precondition(current.statusDevice() == nil, "removed phone must not fall back to another paired device")
+print("Status widget checks passed: old snapshots, independent expiry, current phone, dual SIM, eSIM, ambiguous account and read-only display")
 precondition(AndroidSIMSlot.signalSummaries([blank])[0].title == "SIM 未知")
 precondition(AndroidSIMSlot.signalSummaries([blank])[0].slotBadge == nil)
 let labeled = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"id":"ax","label":"SIM 2","slot_index":-1},{"id":"bx","label":"SIM 0","slot_index":-1}]"#.utf8))

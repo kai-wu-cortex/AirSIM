@@ -14,22 +14,114 @@ struct PrivateRelayChecks {
         do { try op(); fatalError("Invalid input accepted") } catch {}
     }
 
+    static func checkSharedGateway() async throws {
+        let origin = "https://192.0.2.10"
+        func mock(_ wakeStatus: Int, _ service: String = "airsim-push-relay",
+                  privateRelay: Bool = false, expectFallback: Bool = false) -> PrivateRelayClient {
+            PrivateRelayClient { request in
+                let url = request.url!
+                precondition(request.httpMethod == "GET" && request.httpBody == nil && !request.httpShouldHandleCookies)
+                precondition(request.value(forHTTPHeaderField: "Authorization") == nil && url.query == nil)
+                let wake = url.path == "/v1/wake/healthz"
+                precondition(url.absoluteString == origin + (wake ? "/v1/wake/healthz" : "/healthz"))
+                if !wake { precondition(expectFallback || wakeStatus == 200) }
+                let code = wake ? wakeStatus : 200
+                let name = wake && code == 200 ? "airsim-wake" : service
+                let response: [String: Any] = ["ok": code == 200, "service": name,
+                    "capabilities": privateRelay ? ["private_relay": 1] : [:]]
+                return (try JSONSerialization.data(withJSONObject: response),
+                        HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+        let shared = mock(200)
+        let ordinary = await shared.relayService(origin)
+        let wake = try await shared.wakeHealth(pinned: origin)
+        precondition(ordinary == .standard && wake == .reachable)
+        let dedicated = await mock(200, "airsim-wake").relayService(origin)
+        let qr = await mock(200, privateRelay: true).relayService(origin)
+        precondition(dedicated == .wakeOnly && qr == .privateRelay)
+        for code in [404, 405] {
+            let legacy = try await mock(code, "airsim-wake", expectFallback: true).wakeHealth(pinned: origin)
+            let relayOnly = try await mock(code, expectFallback: true).wakeHealth(pinned: origin)
+            precondition(legacy == .reachable && relayOnly == .wrongService)
+        }
+        for code in [302, 403, 429, 500, 503] {
+            let outage = try await mock(code, "airsim-wake").wakeHealth(pinned: origin)
+            precondition(outage == .unavailable)
+        }
+        print("Shared origin checks passed: ordinary Relay, private QR, wake namespace, legacy fallback, outage")
+    }
+
     static func main() async throws {
+        try await checkSharedGateway()
         // The clipboard template must work before pairing and contain only public examples.
-        let prompt = PrivateRelayDeploymentPrompt.text
-        for fragment in ["https://github.com/kai-wu-cortex/AirSIM", "push-relay-worker/self-hosted",
-                         "PRIVATE-RELAY.md", "Docker Compose", "./start.sh relay.example.com",
-                         "./start.sh --external", "./start.sh status", "/healthz", "WSS",
-                         "./start.sh pair", "5 分钟", "官方唤醒", "生产", "持久卷",
-                         "设置 → 设备 → 云端 Relay", "非交互", "私钥"] {
+        let bundle = "org.example.airsim"
+        let prompt = PrivateRelayDeploymentPrompt.make(bundleID: bundle)!
+        for fragment in ["直接部署", "--branch tether https://github.com/kai-wu-cortex/AirSIM",
+                         "push-relay-worker/self-hosted", "PRIVATE-RELAY.md", "Docker Engine", "Compose v2",
+                         "ALLOWED_BUNDLE_ID=org.example.airsim ./start.sh \"$HOST\" >/dev/null",
+                         "./start.sh --external", "./start.sh status", "/healthz", "WSS", "private_bundle_id",
+                         "private_relay", "agent_command_routing", "wake_gateway", "./start.sh pair", "5 分钟",
+                         "默认不配置官方唤醒", "生产", "持久卷", "匹配且健康就复用", "未实测项", "私密终端",
+                         "设置 → 设备 → 云端 Relay → 服务器配置", "更换自建 Relay", "非交互", "私钥"] {
             precondition(prompt.contains(fragment), "Missing deployment step: " + fragment)
         }
         for forbidden in ["airsim://", "device_secret", "Bearer ", "BEGIN PRIVATE KEY",
-                          "down -v", "docker system prune", ":18443", ":18444"] {
+                          "down -v", "docker system prune", ":18443", ":18444", "https://wake.example"] {
             precondition(!prompt.contains(forbidden), "Unsafe deployment template")
         }
-        precondition(prompt.count < 1100)
-        print("Private Relay deployment prompt passed")
+        precondition(prompt.count < 1100, "Too long: \(prompt.count)")
+        let custom = PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: " https://Relay.example:443/ ")!
+        precondition(custom.contains("./start.sh relay.example >/dev/null") && !custom.contains("$HOST"))
+        let withWake = PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: "relay.example:8443",
+                                                         gateway: "https://wake.example", includeGateway: true)!
+        precondition(withWake.contains("./start.sh --external relay.example:8443 https://wake.example >/dev/null"))
+        let pin = PrivateRelayFormat.enteredGateway("  HTTPS://Custom.Example:9443/ \n")
+        precondition(pin == "https://custom.example:9443")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://192.0.2.15:18443") == "192.0.2.15:18443")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://192.0.2.15:18444") == "192.0.2.15:18444")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://wake.example/api?key=secret") == "wake.example:443")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://user:pass@wake.example") == nil)
+        precondition(PrivateRelayFormat.diagnosticAddress("") == nil)
+        precondition(PrivateRelayFormat.enteredGateway("Wake.Example:443/") == "https://wake.example")
+        precondition(PrivateRelayFormat.enteredGateway("192.0.2.10:8443") == "https://192.0.2.10:8443")
+        for bad in ["", "http://wake.example", "https://localhost", "127.0.0.1", "0.0.0.0", "127.1",
+                    "https://user:pass@wake.example", "https://wake.example:65536", "https://wake.example:0",
+                    "https://wake.example/healthz", "https://wake.example?token=x", "https://wake.example#x",
+                    "wake.example:44:443", "wake.example;echo", "wake.example\ncommand", "wake.example%2ftest"] {
+            precondition(PrivateRelayFormat.enteredGateway(bad) == nil, bad)
+        }
+        let withCustom = PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: "relay.example",
+                                                            gateway: pin, includeGateway: true)!
+        precondition(withCustom.contains("./start.sh relay.example https://custom.example:9443 >/dev/null"))
+        precondition(withCustom.contains("WAKE_GATEWAY_URL") && withCustom.contains("airsim-wake"))
+        precondition(withCustom.contains("/v1/wake/healthz") && withCustom.contains("404 或 405"))
+        precondition(!withCustom.contains("https://wake.example"))
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: "relay.example", gateway: pin) == custom)
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: "CUSTOM.example:9443/",
+                                                      gateway: pin, includeGateway: true) == nil)
+        for bad in ["https://", "127.0.0.1", "10.1.2.3", "192.168.1.2", "host", "http://test.example",
+                    "0.0.0.0", "224.0.0.1", "255.255.255.255", "nas.local", "agent.localhost",
+                    "test.example/?a=b", "host.example:80:443", "host.example:0", "relay.example/path",
+                    "user:pass@relay.example", "test.example\nnew line", "test.example; echo", "$(test).example"] {
+            precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: bad) == nil)
+        }
+        for bad in [nil, "", "x.y\n", "app.abc && run", "x.y;"] as [String?] {
+            precondition(PrivateRelayDeploymentPrompt.make(bundleID: bad) == nil)
+        }
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, address: "relay.example",
+                                                       gateway: "https://relay.example") == nil)
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, gateway: "https://wake.example") == prompt)
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, includeGateway: true) == nil)
+        precondition(PrivateRelayDeploymentPrompt.make(bundleID: bundle, gateway: "https://wake.example/x", includeGateway: true) == nil)
+        if CommandLine.arguments.count == 3 {
+            let output = URL(fileURLWithPath: CommandLine.arguments[2])
+            try JSONEncoder().encode([prompt, custom, withWake, withCustom]).write(to: output)
+            let standard = PrivateRelayDeploymentPrompt.make(bundleID: "com.eric3u.airsim")!
+            try (standard + "\n").write(to: output.deletingLastPathComponent().appendingPathComponent("DEPLOY-PROMPT.txt"),
+                                       atomically: true, encoding: .utf8)
+        }
+        print("Private Relay deployment prompt passed: automatic host, explicit host, optional gateway, safe input")
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let v = try JSONDecoder().decode(Vector.self, from: data)
         let id = String(repeating: "a", count: 64)
@@ -38,6 +130,10 @@ struct PrivateRelayChecks {
         let uri = "airsim://relay/v1?origin=https%3A%2F%2Frelay.example%3A8443&invite=\(id)&expires=1800000299999"
         let qr = try PrivateRelayInvite(uri, now: now)
         precondition(qr.origin == origin && qr.invite == id)
+        try qr.validateDestination("  \(origin)\n", replacing: "https://old.example", now: now)
+        rejects { try qr.validateDestination("https://relay.example", now: now) }
+        rejects { try qr.validateDestination(replacing: origin, now: now) }
+        rejects { try qr.validateDestination(now: now.addingTimeInterval(300)) }
         for bad in [uri + "&wake=https://wrong.invalid", uri + "&invite=\(id)", uri + "#x",
                     uri.replacingOccurrences(of: "https", with: "http"),
                     uri.replacingOccurrences(of: "8443", with: "8443%2Fadmin"),
@@ -67,9 +163,9 @@ struct PrivateRelayChecks {
         let other = PrivateRelayProfile(origin: origin, deviceID: String(repeating: "1",count:32), deviceSecret: v.device_secret)
         rejects { _ = try other.open(v.event, now: now) }
         let trusted = "https://wake.example"
-        rejects { _ = try PrivateRelayClient.trustedGateway(build: nil, advertised: trusted, origin: origin) }
-        rejects { _ = try PrivateRelayClient.trustedGateway(build: trusted, advertised: origin, origin: origin) }
-        let actual = try PrivateRelayClient.trustedGateway(build: trusted, advertised: trusted, origin: origin)
+        rejects { _ = try PrivateRelayClient.trustedGateway(pinned: nil, advertised: trusted, origin: origin) }
+        rejects { _ = try PrivateRelayClient.trustedGateway(pinned: trusted, advertised: origin, origin: origin) }
+        let actual = try PrivateRelayClient.trustedGateway(pinned: trusted, advertised: trusted, origin: origin)
         precondition(actual == trusted)
         var registration = AgentPushRegistration(cloudModeEnabled: true, deviceID: p.deviceID, deviceSecret: p.deviceSecret,
             token: "forbidden", alertToken: "forbidden", watchVoIPToken: "forbidden", watchBundleID: "forbidden",
@@ -153,15 +249,17 @@ struct PrivateRelayChecks {
         }
         for pin in [nil,"https://changed.example",origin] {
             do {
-                try await wakeClient.enroll(grant, build: pin, profile: p, proof: Data(), voip:"", alert:"",
+                try await wakeClient.enroll(grant, pinned: pin, profile: p, proof: Data(), voip:"", alert:"",
                                             environment:"sandbox", bundle:"com.example.test")
                 fatalError("pin mismatch accepted")
-            } catch PrivateRelayError.wakeUnavailable {}
+            } catch PrivateRelayError.wakeUnavailable where pin == nil {
+            } catch PrivateRelayError.gatewayMismatch where pin == "https://changed.example" {
+            } catch PrivateRelayError.gatewayConflict where pin == origin {}
         }
-        try await wakeClient.enroll(grant, build: trusted, profile: p, proof: Data(repeating:8,count:96),
+        try await wakeClient.enroll(grant, pinned: trusted, profile: p, proof: Data(repeating:8,count:96),
                 voip:tokens["voip_token"]!, alert:tokens["alert_token"]!, environment:"sandbox", bundle:"com.example.test")
         try await wakeClient.setWake(p, grant: grant)
-        try await wakeClient.revoke(grant, build: trusted, profile: p)
+        try await wakeClient.revoke(PrivateRelayRevocation(grant))
 
         let rejected = PrivateRelayClient { req in
             (Data(), HTTPURLResponse(url: URL(string: trusted + req.url!.path)!,statusCode:200,

@@ -7,10 +7,25 @@ struct RelayPathState: Equatable {
     enum Link: Equatable { case unknown, checking, available, warning, failed, off }
     enum Agent: Equatable { case unpaired, unconfirmed, online, offline }
     enum Probe: Equatable { case idle, checking, received(Agent), unconfigured, failed }
-    enum Mode: Equatable { case standard, hosted, pending, restoring, locked, local, paused }
+    enum Mode: Equatable { case standard, hosted, pending, replacing, restoring, locked, local, paused }
     enum Wake: Equatable {
         case off, unsupported, revoking, unavailable, waiting, authorized, expired
         case standard, missingTokens, paused
+
+        var label: String {
+            switch self {
+            case .off: return "已关闭"
+            case .paused: return "已暂停"
+            case .unsupported: return "未配置"
+            case .revoking: return "待撤销"
+            case .unavailable: return "不可用"
+            case .waiting: return "待确认"
+            case .authorized: return "已授权"
+            case .expired: return "待续期"
+            case .standard: return "令牌就绪"
+            case .missingTokens: return "令牌未齐"
+            }
+        }
     }
     enum Scenario: String, CaseIterable, Identifiable {
         case live = "实时状态"
@@ -147,7 +162,7 @@ struct RelayPathState: Equatable {
     var agentText: String {
         switch mode {
         case .local, .paused, .locked: return "未检查"
-        case .pending, .restoring: return "待同步"
+        case .pending, .replacing, .restoring: return "待同步"
         default: break
         }
         switch probe {
@@ -161,6 +176,7 @@ struct RelayPathState: Equatable {
     var relayText: String {
         switch mode {
         case .pending: return "待确认"
+        case .replacing: return "更换中"
         case .restoring: return "恢复中"
         case .locked: return "待解锁"
         case .local, .paused: return "已暂停"
@@ -188,18 +204,7 @@ struct RelayPathState: Equatable {
     }
     var wakeText: String {
         guard usable else { return "已暂停" }
-        switch wake {
-        case .off: return "已关闭"
-        case .paused: return "已暂停"
-        case .unsupported: return "未配置"
-        case .revoking: return "待撤销"
-        case .unavailable: return "不可用"
-        case .waiting: return "待确认"
-        case .authorized: return "已授权"
-        case .expired: return "待续期"
-        case .standard: return "令牌就绪"
-        case .missingTokens: return "令牌未齐"
-        }
+        return wake.label
     }
 
     var guidance: String {
@@ -208,6 +213,7 @@ struct RelayPathState: Equatable {
         case .paused: return "云端通知已关闭。恢复连接后再检查收取状态。"
         case .locked: return "请解锁 iPhone 后重新打开此页。"
         case .pending: return "等待安卓确认配置。请连接同一 Wi-Fi 后重试同步。"
+        case .replacing: return "更换尚未完成。请在「服务器配置」继续更换或退回上一个自建 Relay。"
         case .restoring: return "正在恢复原来的 Relay，已暂停自动同步。"
         default: break
         }

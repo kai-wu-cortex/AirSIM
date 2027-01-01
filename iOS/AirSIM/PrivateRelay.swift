@@ -4,6 +4,8 @@ import Security
 
 enum PrivateRelayError: LocalizedError {
     case invalidInvite, expired, wrongServer, wrongBundle, unavailable, missingAgent, wrongAgent, locked, busy, wakeUnavailable, pending
+    case sameOrigin, addressMismatch, replacementUnavailable, replacementPending, replacementWakePending
+    case invalidGateway, gatewayConflict, gatewayMismatch, gatewayRevocationPending
     var errorDescription: String? {
         switch self {
         case .invalidInvite: return "请扫描自建 Relay 生成的配置二维码。"
@@ -15,13 +17,49 @@ enum PrivateRelayError: LocalizedError {
         case .wrongAgent: return "安卓设备未确认配置，请检查版本、网络和通话状态。"
         case .locked: return "无法访问设备密钥，请解锁后重试。"
         case .busy: return "请在通话结束且设备同步完成后再操作。"
-        case .wakeUnavailable: return "官方唤醒尚不可用，请确认版本、通知权限与服务器配置。前台收取不受影响。"
+        case .wakeUnavailable: return "唤醒尚不可用，请确认通知权限、网关服务与 Apple 推送配置。前台收取不受影响。"
+        case .invalidGateway: return "请填写唤醒网关的 HTTPS 域名或 IPv4，可带端口。不要填写路径、账号或参数。"
+        case .gatewayConflict: return "请使用你部署的自建 Relay 地址，勿将它填作唤醒网关。官方唤醒由 AirSIM 开发者维护。"
+        case .gatewayMismatch: return "网关地址与自建 Relay 的 WAKE_GATEWAY_URL 不一致，请核对域名和端口。"
+        case .gatewayRevocationPending: return "尚未确认原唤醒通道停用，地址未更改。请恢复网络后重试。"
         case .pending: return "安卓回执未确认。请保持两台设备在同一 Wi-Fi，重试同步或撤销本次配置。"
+        case .sameOrigin: return "这已经是当前的自建 Relay 地址。"
+        case .addressMismatch: return "配置码和填写的服务器地址不一致，请核对域名与端口。"
+        case .replacementUnavailable: return "安卓未确认更换。请确保所有关联手机已更新 Standalone、连接同一 Wi-Fi，且短信加密已就绪。"
+        case .replacementWakePending: return "旧唤醒通道暂未确认关闭。新配置已保存，恢复网络后可继续更换，无需重新扫码。"
+        case .replacementPending: return "部分设备尚未确认。请保持所有关联手机在同一 Wi-Fi，继续更换或退回上一个自建 Relay。"
         }
     }
 }
 
 enum PrivateRelayFormat {
+    /// Normalise typed input only. Server, invite and persisted values must
+    /// already be exact origins and must never choose the phone's destination.
+    static func enteredOrigin(_ raw: String) -> String? {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("https://") { host.removeFirst(8) }
+        if host.hasSuffix("/") { host.removeLast() }
+        if host.hasSuffix(":443"), host.filter({ $0 == ":" }).count == 1 { host.removeLast(4) }
+        return origin("https://" + host)
+    }
+
+    static func enteredGateway(_ raw: String) -> String? {
+        guard let value = enteredOrigin(raw), let host = URLComponents(string: value)?.host,
+              host.contains("."), !host.hasSuffix(".localhost") else { return nil }
+        if host.allSatisfy({ $0.isNumber || $0 == "." }),
+           let first = UInt8(host.prefix(while: { $0 != "." })),
+           first == 0 || first == 127 || first >= 224 { return nil }
+        return value
+    }
+
+    /// Only report public endpoints, never URL credentials, paths or queries.
+    static func diagnosticAddress(_ raw: String) -> String? {
+        guard let url = URLComponents(string: raw),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+        return "\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
+    }
+
     static func hex(_ value: String, count: Int) -> Bool {
         value.utf8.count == count && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -56,6 +94,13 @@ struct PrivateRelayInvite: Equatable {
     let invite: String
     let expires: Int64
 
+    func validateDestination(_ address: String = "", replacing current: String? = nil, now: Date = Date()) throws {
+        let expected = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard expected.isEmpty || expected == origin else { throw PrivateRelayError.addressMismatch }
+        guard current != origin else { throw PrivateRelayError.sameOrigin }
+        guard expires > Int64(now.timeIntervalSince1970 * 1000) else { throw PrivateRelayError.expired }
+    }
+
     init(_ raw: String, now: Date = Date()) throws {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 1024, text.hasPrefix("airsim://relay/v1?"),
@@ -88,6 +133,16 @@ struct PrivateRelayProfile: Codable, Equatable, Sendable {
     var agents = [String]()
     // Only the paired iPhone can re-use or restore its previous SMS keys.
     var previousKeys: [String: E2EKeyRecord] = [:]
+    // Only present while switching. Keep both per-phone keys stable across lost
+    // acknowledgements and restarts, independently of the original standard backup.
+    struct Replacement: Codable, Equatable, Sendable {
+        let origin: String
+        let deviceID: String
+        let deviceSecret: String
+        var oldKeys: [String: Data] = [:]
+        var newKeys: [String: Data] = [:]
+    }
+    var replacement: Replacement?
     struct WakeGrant: Codable, Equatable, Sendable {
         let gateway: String
         let route: String
@@ -100,7 +155,7 @@ struct PrivateRelayProfile: Codable, Equatable, Sendable {
 
     var identity: [String: String] { ["device_id": deviceID, "device_secret": deviceSecret] }
     var wakeEnabled: Bool { wake?.retiring == false && wake?.refreshedAt != nil }
-    var ready: Bool { !pending && restoring != true }
+    var ready: Bool { !pending && restoring != true && replacement == nil }
 
     func acceptsAgent(_ id: String) -> Bool {
         ready && agents.contains(id)
@@ -195,6 +250,18 @@ enum PrivateRelayVault {
 
     static func save(_ profile: PrivateRelayProfile?) throws {
         try writeData(profile.map { try JSONEncoder().encode($0) }, "profile")
+    }
+
+    // A local trust choice, independent of QR codes, Relay migrations and Android.
+    static func gatewayOverride() throws -> String? {
+        guard let data = try readData("wake-gateway") else { return nil }
+        guard let value = String(data: data, encoding: .utf8),
+              PrivateRelayFormat.enteredGateway(value) == value else { throw PrivateRelayError.invalidGateway }
+        return value
+    }
+
+    static func saveGatewayOverride(_ value: String?) throws {
+        try writeData(value.map { Data($0.utf8) }, "wake-gateway")
     }
 
     static func revocations() throws -> [PrivateRelayRevocation] {

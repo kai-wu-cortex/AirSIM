@@ -14,6 +14,57 @@ final class SMSConversationPresentationTests: XCTestCase {
     private let second = SMSReplyLine(agentID: "redmi", accountID: "account-B", number: "13800000002",
                                       subID: 42, slot: "SIM 2")
 
+    func testRedmi10000ReplyAndUnidentifiedReceiptUseOneTimelineAndKeepBothIDs() {
+        let sent = SMSMessage(sender: "10000", content: "查询", code: nil, timestamp: Date(timeIntervalSince1970: 10),
+                              deliveryID: nil, direction: .outgoing, sourceAgentID: first.agentID,
+                              simSlot: first.slot, simSubID: first.subID, simNumber: first.number)
+        let reply = SMSMessage(sender: "10000", content: "回执", code: nil, timestamp: Date(timeIntervalSince1970: 11),
+                               deliveryID: "carrier-1", direction: .incoming, sourceAgentID: first.agentID)
+        var mu300 = reply
+        mu300.sourceAgentID = "mu300"
+        mu300.simSlot = "SIM 1"
+        for rows in [[reply, sent, mu300], [mu300, sent, reply]] {
+            let index = SMSConversationIndex(rows)
+            XCTAssertEqual(index.groups.count, 2)
+            XCTAssertEqual(index.groups[sent.conversationKey], [sent, reply])
+            XCTAssertEqual(index.groups[mu300.conversationKey], [mu300])
+            XCTAssertEqual(index.resolved(reply.conversationKey), sent.conversationKey)
+            XCTAssertEqual(index.notification(sender: "10000", messageID: reply.id), sent.conversationKey)
+            XCTAssertEqual(index.notification(sender: "10000", messageID: mu300.id), mu300.conversationKey)
+            XCTAssertNil(index.notification(sender: "10000", messageID: nil))
+            XCTAssertEqual(index.groups[sent.conversationKey]?.last?.simDeliveryLabel, "接收于 SIM 未知")
+        }
+        let pair = SMSConversationIndex([sent, reply])
+        XCTAssertEqual(pair.notification(sender: "10000", messageID: nil), sent.conversationKey)
+        XCTAssertEqual(SMSReplyLine.suggested(in: [sent, reply], candidates: [first]), first)
+        XCTAssertNil(SMSReplyLine.suggested(in: [sent, reply], candidates: [second, first]))
+        XCTAssertNil(SMSReplyLine.suggested(in: [sent, reply], candidates: [second]))
+        XCTAssertNil(SMSReplyLine.suggested(in: [reply], candidates: [first]))
+    }
+
+    func testIncompleteSMSNeverCrossesDevicesOrConflictingCards() {
+        let known = received("a")
+        let partial = received("b", slot: nil, number: nil)
+        let unknown = received("c", slot: nil, sub: nil, number: nil)
+        let old = received("d", device: nil, slot: nil, sub: nil, number: nil)
+        let unique = SMSConversationIndex([old, unknown, partial, known])
+        XCTAssertEqual(unique.groups.count, 2)
+        XCTAssertEqual(unique.groups[known.conversationKey]?.count, 3)
+        XCTAssertEqual(unique.groups[old.conversationKey], [old])
+        let additional = received("e", slot: first.slot, sub: first.subID, number: first.number)
+        let dual = SMSConversationIndex([additional, partial, unknown, known])
+        XCTAssertEqual(dual.groups.count, 3)
+        XCTAssertEqual(dual.groups[unknown.conversationKey], [unknown])
+        XCTAssertEqual(dual.groups[known.conversationKey]?.count, 2)
+        XCTAssertEqual(dual.notification(sender: unknown.sender, messageID: unknown.id), unknown.conversationKey)
+        let replacement = received("f", number: "13900000001")
+        let reused = SMSConversationIndex([known, partial, replacement, unknown])
+        XCTAssertEqual(reused.groups.count, 4)
+        let slotOnly = received("g", sub: nil, number: nil)
+        XCTAssertEqual(SMSConversationIndex([known, slotOnly]).groups.count, 2)
+        XCTAssertEqual(SMSConversationIndex([unknown]).groups[unknown.conversationKey], [unknown])
+    }
+
     func testConversationKeySeparatesPhonesCardsAndUnknownHistory() {
         let card1 = received("a", slot: "SIM 1", sub: 1, number: first.number)
         let card2 = received("b")

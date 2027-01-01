@@ -66,12 +66,7 @@ struct SMSConversationKey: Hashable {
     }
 
     static func notification(sender: String, messageID: String?, in messages: [SMSMessage]) -> Self? {
-        if let messageID {
-            return messages.first { !$0.isOutgoing && $0.id == messageID }?.conversationKey
-        }
-        // Legacy notifications only have a sender. Never open a different line by recency.
-        let keys = Set(messages.lazy.filter { $0.sender == sender }.map(\.conversationKey))
-        return keys.count == 1 ? keys.first : nil
+        SMSConversationIndex(messages).notification(sender: sender, messageID: messageID)
     }
 }
 
@@ -79,6 +74,64 @@ extension SMSMessage {
     var conversationKey: SMSConversationKey {
         SMSConversationKey(sender: sender, agentID: sourceAgentID, number: simNumber,
                            subID: simSubID, slot: simSlot)
+    }
+}
+
+/// Resolve incomplete Android notifications for display only. Rebuild from
+/// the complete history before filtering, so search, selection and deep links
+/// agree. Never write inferred SIMs back to receipts, IDs or deletion markers.
+struct SMSConversationIndex {
+    private struct Peer: Hashable {
+        let sender: String
+        let agent: String
+    }
+    private var aliases: [SMSConversationKey: SMSConversationKey] = [:]
+    private(set) var groups: [SMSConversationKey: [SMSMessage]] = [:]
+
+    init(_ messages: [SMSMessage]) {
+        let raw = Dictionary(grouping: messages, by: \.conversationKey)
+        var peers: [Peer: [SMSConversationKey]] = [:]
+        for key in raw.keys {
+            guard let agent = key.agentID, !key.sender.isEmpty else { continue }
+            peers[Peer(sender: key.sender, agent: agent), default: []].append(key)
+        }
+        for keys in peers.values where keys.count > 1 {
+            // A delivery may contain a subscription but no line number. Only
+            // bridge it when the same peer's history proves a unique mapping.
+            var numbersBySub: [Int: Set<SMSConversationKey>] = [:]
+            for key in keys {
+                guard case .number = key.line else { continue }
+                for row in raw[key] ?? [] {
+                    if let sub = row.simSubID { numbersBySub[sub, default: []].insert(key) }
+                }
+            }
+            for key in keys {
+                guard case let .subscription(sub) = key.line, let candidates = numbersBySub[sub],
+                      candidates.count == 1, let matched = candidates.first else { continue }
+                aliases[key] = matched
+            }
+            // A missing SIM is not evidence for either card on a dual-line
+            // thread. A slot alone also cannot identify a replacement SIM.
+            if let unknown = keys.first(where: { $0.line == .unknown }) {
+                let known = Set(keys.filter { $0 != unknown }.map { aliases[$0] ?? $0 })
+                if known.count == 1 { aliases[unknown] = known.first }
+            }
+        }
+        for (key, rows) in raw {
+            groups[aliases[key] ?? key, default: []].append(contentsOf: rows)
+        }
+        groups = groups.mapValues(SMSConversationPresentation.chronological)
+    }
+
+    func resolved(_ key: SMSConversationKey) -> SMSConversationKey { aliases[key] ?? key }
+
+    func notification(sender: String, messageID: String?) -> SMSConversationKey? {
+        if let messageID {
+            return groups.first { $0.value.contains { !$0.isOutgoing && $0.id == messageID } }?.key
+        }
+        // Legacy notifications only have a sender. Never choose a device by recency.
+        let matches = groups.keys.filter { $0.sender == sender }
+        return matches.count == 1 ? matches.first : nil
     }
 }
 
@@ -93,6 +146,19 @@ struct SMSReplyLine: Equatable {
 
     func conversation(with sender: String) -> SMSConversationKey {
         SMSConversationKey(sender: sender, agentID: agentID, number: number, subID: subID, slot: slot)
+    }
+
+    static func suggested(in rows: [SMSMessage], candidates: [Self]) -> Self? {
+        guard let last = rows.last else { return nil }
+        guard last.conversationKey.line == .unknown else { return suggested(for: last, candidates: candidates) }
+        // An unknown receipt can share a timeline, but cannot select a card.
+        // Only reuse a corroborated line on a single-line device.
+        guard let agent = last.conversationKey.agentID,
+              candidates.filter({ $0.agentID == agent }).count == 1,
+              let known = rows.last(where: {
+                  $0.sender == last.sender && $0.sourceAgentID == agent && $0.conversationKey.line != .unknown
+              }) else { return nil }
+        return suggested(for: known, candidates: candidates)
     }
 
     static func suggested(for message: SMSMessage, candidates: [Self]) -> Self? {

@@ -43,6 +43,8 @@ for (slots, selected, passed) in [
     report.checkSIMRoster(slots, selectedID: selected)
     report.completedAt = Date()
     precondition(report.allPassed == passed)
+    report.wakeAgreement = "唤醒网关地址不匹配"
+    precondition(report.allPassed == passed, "optional wake status must not change the Relay verdict")
     precondition(!report.copyText.contains(androidID))
 }
 print("Cloud SIM wire and diagnostics passed: roundtrip, empty/missing roster, exact selection, mismatch, default, identifier privacy")

@@ -8,6 +8,7 @@ struct AirSIMLiveActivityBundle: WidgetBundle {
     var body: some Widget {
         AirSIMLiveActivityWidget()
         AirSIMDeviceWidget()
+        AirSIMDeviceStatusWidget()
     }
 }
 

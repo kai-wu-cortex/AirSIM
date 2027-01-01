@@ -20,6 +20,14 @@ s = (root/'AirSIM/APIModels.swift').read_text()
 models = s[s.index('struct CallRecord:'):s.index('struct CallStatus:')]
 models += s[s.index('struct AndroidSIMSlot:'):s.index('struct AndroidAgentMetadata:')]
 models += s[s.index('struct RecentCallSIMPresentation:'):s.index('struct RecentCallGroup:')]
+registry = (root/'AirSIM/DeviceCallRegistry.swift').read_text()
+models += registry[registry.index('struct DeviceCallKey:'):registry.index('enum DeviceCallEffect:')]
+lifecycle = (root/'AirSIM/CallLifecycleStore.swift').read_text()
+models += lifecycle[lifecycle.index('enum CallLifecycleState:'):lifecycle.index('struct CallLifecycleStore:')]
+router = (root/'AirSIM/DeviceCallActionRouter.swift').read_text()
+models += router[router.index('struct LockedDeviceCallRoute:'):router.index('@MainActor')]
+push = (root/'AirSIM/VoIPPushController.swift').read_text()
+models += push[push.index('enum CallTransport:'):push.index('enum CallTransportPathLossAction:')]
 (src/'Models.swift').write_text('import Foundation\n'+models)
 snapshot = (root/'Shared/AirSIMWidgetSnapshot.swift').read_text()
 (src/'Signals.swift').write_text('import Foundation\n'+snapshot[snapshot.index('struct AndroidSIMSignal:'):snapshot.index('struct AirSIMWidgetSnapshot:')])

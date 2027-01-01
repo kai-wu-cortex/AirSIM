@@ -47,6 +47,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>仅在你点击「保存到相册」时保存微信赞助码，方便你在微信中选择这张图片。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫描你的自建 Relay 配置二维码。图像仅在本机识别。</string>
 	<key>AirSIMWakeGatewayURL</key>

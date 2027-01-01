@@ -1411,6 +1411,10 @@ struct RecentsView: View {
                                 if call.missed { Text("未接通").font(.caption).foregroundStyle(.red) }
                                 else if let duration = call.connectedDuration { Text("通话时长 \(Int(duration) / 60) 分 \(Int(duration) % 60) 秒").font(.caption).foregroundStyle(.secondary) }
                                 else { Text("通话时长未记录").font(.caption).foregroundStyle(.secondary) }
+                                if call.endedWithBearerFailure {
+                                    Label(L10n.t("运营商语音资源不足，通话中断"), systemImage: "exclamationmark.triangle")
+                                        .font(.caption).foregroundStyle(.orange)
+                                }
                             }
                         }.padding(.vertical, 5)
                     }
@@ -1601,8 +1605,8 @@ struct MessagesView: View {
     let openConversation: (SMSConversationKey) -> Void
 
     private var conversations: [(key: SMSConversationKey, messages: [SMSMessage])] {
-        Dictionary(grouping: model.messages, by: \.conversationKey)
-            .map { (key: $0.key, messages: SMSConversationPresentation.chronological($0.value)) }
+        model.smsConversations.groups
+            .map { (key: $0.key, messages: $0.value) }
             .filter { key, messages in
                 let query = state.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 return PhoneContentSearch.smsMatches(sender: key.sender, contactName: contacts.contact(for: key.sender)?.name,
@@ -1894,9 +1898,7 @@ struct MessageThreadView: View {
     }
 
     private var messages: [SMSMessage] {
-        model.messages
-            .filter { $0.conversationKey == conversation }
-            .sorted { $0.timestamp < $1.timestamp }
+        model.smsConversations.groups[conversation] ?? []
     }
 
 
@@ -1918,8 +1920,7 @@ struct MessageThreadView: View {
         if let chosenLine {
             return lines.contains(chosenLine) ? chosenLine : nil
         }
-        guard let latest = messages.last else { return nil }
-        return SMSReplyLine.suggested(for: latest, candidates: lines)
+        return SMSReplyLine.suggested(in: messages, candidates: lines)
     }
 
     private var replyFeedback: SMSSubmissionFeedback? {
@@ -2120,7 +2121,7 @@ struct MessageThreadView: View {
             let sent = await model.sendSMS(to: recipient, content: body, replyLine: line)
             if sent {
                 if reply == draft { reply = "" }
-                conversation = line.conversation(with: recipient)
+                conversation = model.smsConversations.resolved(line.conversation(with: recipient))
                 chosenLine = nil
             }
             sendingReply = false

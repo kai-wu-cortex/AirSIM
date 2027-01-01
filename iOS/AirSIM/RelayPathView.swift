@@ -38,6 +38,7 @@ struct RelayPathMonitor: View {
         if controller.isSelected {
             guard let profile = controller.profile else { return .locked }
             if profile.restoring == true { return .restoring }
+            if profile.replacement != nil { return .replacing }
             if profile.pending { return .pending }
         }
         guard signaling else { return .paused }
@@ -57,11 +58,7 @@ struct RelayPathMonitor: View {
         if !controller.isSelected {
             return VoIPPushController.shared.privateWakeTokens != nil ? .standard : .missingTokens
         }
-        let p = controller.active
-        return RelayPathState.wakeStatus(enabled: p?.wakeEnabled == true, hasGrant: p?.wake != nil,
-            configured: controller.hasOfficialGateway, confirmed: controller.relayWakeConfirmed,
-            renewalFailed: controller.wakeRefreshFailed,
-            age: p?.wake?.refreshedAt.map { Date().timeIntervalSince($0) })
+        return controller.wakeStatus
     }
 
     var body: some View {
@@ -72,8 +69,8 @@ struct RelayPathMonitor: View {
             channels: lastScope == target && phase == .active ? channels : nil)
         let request = Refresh(scope: target, enabled: phase == .active && scenario == .live && !busy && display.usable,
                               generation: generation)
-        let canEnable = signaling && controller.hasOfficialGateway && profile?.wake == nil
-        RelayPathPanel(live: display, updated: lastScope == target ? lastCheck : nil,
+        let canEnable = signaling && controller.hasWakeGateway && profile?.wake == nil
+        RelayPathPanel(live: display, wakeTitle: controller.wakeTitle, updated: lastScope == target ? lastCheck : nil,
                        scenario: $scenario,
                        wakeSwitch: profile == nil ? nil : Binding(get: { controller.active?.wakeEnabled == true },
                                                                 set: changeWake),
@@ -121,6 +118,7 @@ struct RelayPathMonitor: View {
 /// The same panel renders live facts and examples, with separate controls for the two modes.
 struct RelayPathPanel: View {
     let live: RelayPathState
+    let wakeTitle: String
     let updated: Date?
     @Binding var scenario: RelayPathState.Scenario
     let wakeSwitch: Binding<Bool>?
@@ -306,7 +304,7 @@ struct RelayPathPanel: View {
         case .agent: return ("安卓", display.agentText, display.agent)
         case .relay: return (display.isPrivate ? "自建 Relay" : "云端 Relay", display.relayText, display.relay)
         case .phone: return ("iPhone", display.phoneText, display.phone)
-        case .wake: return (display.isPrivate ? "官方唤醒 → APNs" : "系统推送 · APNs", display.wakeText, display.notification)
+        case .wake: return (display.isPrivate ? wakeTitle + " → APNs" : "系统推送 · APNs", display.wakeText, display.notification)
         }
     }
 
@@ -319,13 +317,13 @@ struct RelayPathPanel: View {
             return "安卓定期向 Relay 报告心跳。只检查当前设备，超过 150 秒没有新心跳就标记为超时。"
         case .relay: return "蓝线表示通话音频、指令和短信的中继路径。状态查询成功只能确认能访问 Relay，双向声音需要通话验证。"
         case .phone: return display.isPrivate
-            ? "AirSIM 在前台通过自建 Relay 接收来电和短信。锁屏后是否能及时提醒，取决于下方的官方唤醒与系统通知权限。"
+            ? "AirSIM 在前台通过自建 Relay 接收来电和短信。锁屏后是否能及时提醒，取决于下方的唤醒设置与系统通知权限。"
             : "iPhone 用已保存的配置查询云端设备。只有 Relay 验证成功才会显示已验证。"
         case .wake:
             if display.isPrivate {
                 if display.wake == .unavailable { return "请检查网关配置、设备验证和通知权限。若中继已停用唤醒，请关闭后重新开启。前台收取独立运行。" }
-                if display.wake == .unsupported { return "当前版本未配置官方唤醒网关。前台仍可通过自建 Relay 收取。" }
-                return "开启后，自建 Relay 把唤醒请求交给官方网关，再由 Apple 推送。官方网关接收随机路由标识和加密事件，不转发通话音频。已授权不保证送达。"
+                if display.wake == .unsupported { return "请在服务器配置中设置唤醒网关。前台仍可通过自建 Relay 收取。" }
+                return "开启后，自建 Relay 将唤醒请求交给所选网关，再由 Apple 推送。网关接收随机路由标识和加密事件，不转发通话音频。已授权不保证送达。"
             }
             return "普通 Relay 通过 Apple 推送来电和短信通知。令牌就绪只表示 iPhone 已取得推送令牌。"
         }
@@ -465,10 +463,10 @@ struct RelayPathPanel: View {
                 .buttonStyle(.plain).accessibilityHint("查看通知投递说明")
                 .accessibilityIdentifier("relay.path.wake")
                 if preview {
-                    Toggle("模拟官方唤醒", isOn: $exampleWake)
+                    Toggle("模拟唤醒", isOn: $exampleWake)
                         .labelsHidden().fixedSize().tint(blue).accessibilityIdentifier("relay.path.exampleWake")
                 } else if let wakeSwitch {
-                    Toggle("官方唤醒", isOn: wakeSwitch)
+                    Toggle(wakeTitle, isOn: wakeSwitch)
                         .labelsHidden().fixedSize().tint(blue).disabled(!canEdit)
                         .accessibilityIdentifier("relay.private.wake")
                 }

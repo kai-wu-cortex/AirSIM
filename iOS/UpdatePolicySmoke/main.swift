@@ -54,6 +54,17 @@ print("AppReleasePolicy: \(checks) checks passed")
 // Exercise persistent side effects and transport failures, not view/source text.
 let suite = "AirSIM.UpdateTests.\(UUID().uuidString)"
 let defaults = UserDefaults(suiteName: suite)!
+let seenKey = "airsim.app-update.notes-seen"
+await MainActor.run {
+    let clean = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 92,
+                                    permitsExternalUpdates: false)
+    check(clean.needsNotes, "first launch shows the bundled overview even without external update checks")
+    check(defaults.string(forKey: seenKey) == nil, "an interrupted presentation must not mark the overview seen")
+    defaults.set("0.9.8#92", forKey: seenKey)
+    let upgrading = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 92)
+    check(upgrading.needsNotes, "old carousel acknowledgement must not suppress the new overview")
+    check(defaults.string(forKey: seenKey) == "0.9.8#92", "only explicit acknowledgement can replace the previous marker")
+}
 var requests = 0
 let controller = await MainActor.run {
     AppUpdateController(defaults: defaults, installed: "0.9.8", build: 92, now: { now }, fetch: {
@@ -64,6 +75,9 @@ await MainActor.run {
     check(controller.needsNotes, "notes pending before actual display")
     controller.acknowledgeNotes()
     check(!controller.needsNotes, "acknowledged notes remain pending")
+    check(defaults.string(forKey: seenKey) == "0.9.8#92#overview", "overview marker includes version and build")
+    check(AppUpdateController(defaults: defaults, installed: "0.9.9", build: 92).needsNotes,
+          "new marketing version must show its own overview")
     check(!AppUpdateController(defaults: defaults, installed: "0.9.8", build: 92).needsNotes,
           "acknowledgement must survive process recreation")
     check(AppUpdateController(defaults: defaults, installed: "0.9.8", build: 93).needsNotes,

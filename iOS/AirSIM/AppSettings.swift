@@ -121,6 +121,10 @@ enum L10n {
 
     private static let english: [String: String] = [
         "全部": "All", "未接来电": "Missed", "搜索号码": "Search numbers",
+        "重拨": "Redial", "运营商语音资源不足，通话中断": "Call dropped due to limited carrier capacity",
+        "运营商语音资源不足": "Carrier voice capacity unavailable",
+        "无法确认原 SIM，请在拨号页选卡。": "Original SIM unavailable. Choose a SIM in Dial.",
+        "原设备的 VoWLAN 连接不可用，未重拨。": "The original phone is unavailable over VoWLAN. No call was placed.",
         "查看设备信息": "View device details", "长按查看设备信息": "Touch and hold for device details",
         "设备已移除": "Device removed", "当前": "Current", "上次在线": "Last seen online", "关闭卡片": "Close card",
         "关闭": "Off", "云端": "Cloud", "通话卡": "Calls", "暂无 SIM 卡信息": "No SIM details available",
@@ -131,6 +135,7 @@ enum L10n {
         "列表省略缺失信息和当前可用卡片，通话详情仍显示完整信息。": "Hide missing details and alternative SIMs in Recents. Call details still show all available information.",
         "%d 次通话": "%d calls", "信息 · 短信": "Text Message",
         "拨号": "Dial", "最近": "Recents", "最近通话": "Recents", "短信": "Messages", "联系人": "Contacts", "通讯录": "Contacts", "设置": "Settings",
+        "赞助 AirSIM": "Support AirSIM", "当前版本更新内容": "What’s New",
         "首页": "Home", "设备": "Devices", "通信": "Phone", "支持": "Support",
         "通信设置": "Calls & Messages", "帮助与支持": "Help & Support",
         "连接与设备": "Connections & Devices", "添加设备": "Add Device", "连接你的安卓手机或 U30 Air": "Connect an Android phone or U30 Air",

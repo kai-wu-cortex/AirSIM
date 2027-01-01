@@ -21,6 +21,11 @@ struct CallRecord: Codable, Equatable, Sendable, Identifiable {
     var historyEstimated: Bool? = nil
     var slotIndex: Int? = nil
     var slotID: Int? = nil
+    var carrierResourceUnavailable: Bool? = nil
+    var endedWithBearerFailure: Bool {
+        carrierResourceUnavailable == true && isTerminal && direction == "outgoing"
+            && connectedAt != nil && !missed
+    }
     /// Negative/unsupported values mean unknown, not SIM 0. A valid legacy
     /// slot_id can still identify the line when slot_index is a sentinel.
     var physicalSIMSlotIndex: Int? {
@@ -41,6 +46,7 @@ struct CallRecord: Codable, Equatable, Sendable, Identifiable {
         case androidID = "android_id"
         case sourceAgentID = "source_agent_id", sourceCallID = "source_call_id"
         case historyEstimated = "history_estimated"
+        case carrierResourceUnavailable = "carrier_resource_unavailable"
         case slotIndex = "slot_index", slotID = "slot_id"
     }
     // Merge history facts only. Missing legacy connected_at is not evidence
@@ -49,6 +55,7 @@ struct CallRecord: Codable, Equatable, Sendable, Identifiable {
         guard id == previous.id, sourceAgentID == previous.sourceAgentID else { return self }
         var result = self
         if result.connectedAt == nil { result.connectedAt = previous.connectedAt }
+        if result.isTerminal, previous.endedWithBearerFailure { result.carrierResourceUnavailable = true }
         if result.physicalSIMSlotIndex == nil { result.slotIndex = previous.physicalSIMSlotIndex }
         if result.slotID == nil || result.slotID! < 0 { result.slotID = previous.slotID }
         if result.direction == "incoming", result.isTerminal {
@@ -62,6 +69,7 @@ struct CallRecord: Codable, Equatable, Sendable, Identifiable {
             index: index, direction: direction, state: state, number: number, startedAt: startedAt,
             updatedAt: updatedAt, endedAt: endedAt, missed: missed, androidID: androidID)
         copy.connectedAt = connectedAt
+        copy.carrierResourceUnavailable = carrierResourceUnavailable
         copy.slotIndex = slotIndex; copy.slotID = slotID
         copy.sourceAgentID = agentID; copy.sourceCallID = id; copy.historyEstimated = historyEstimated
         return copy
@@ -88,7 +96,8 @@ extension CallRecord {
             sourceCallID: try values.decodeIfPresent(String.self, forKey: .sourceCallID),
             historyEstimated: try values.decodeIfPresent(Bool.self, forKey: .historyEstimated),
             slotIndex: try values.decodeIfPresent(Int.self, forKey: .slotIndex),
-            slotID: try values.decodeIfPresent(Int.self, forKey: .slotID)
+            slotID: try values.decodeIfPresent(Int.self, forKey: .slotID),
+            carrierResourceUnavailable: try? values.decode(Bool.self, forKey: .carrierResourceUnavailable)
         )
     }
 }
@@ -272,18 +281,33 @@ struct AndroidSIMSlot: Codable, Equatable, Identifiable, Sendable {
         case isDefaultVoice = "is_default_voice"
         case isDefaultSMS = "is_default_sms"
     }
-    static func signalSummaries(_ slots: [Self]) -> [SIMSignalSummary] {
+    private static func displaySlots(_ slots: [Self]) -> [Self] {
         var seen = Set<String>()
         return slots.filter { seen.insert($0.id).inserted }.sorted {
             let a = $0.slotIndex.flatMap { (0..<8).contains($0) ? $0 : nil } ?? Int.max
             let b = $1.slotIndex.flatMap { (0..<8).contains($0) ? $0 : nil } ?? Int.max
             return a == b ? $0.id < $1.id : a < b
-        }.enumerated().map { index, slot in
+        }
+    }
+    static func signalSummaries(_ slots: [Self]) -> [SIMSignalSummary] {
+        displaySlots(slots).enumerated().map { index, slot in
             let title = slot.displaySlotTitle
             return SIMSignalSummary(id: index, title: title, signal: slot.signal,
                                     phoneNumber: slot.displayNumber.map { String($0.prefix(32)) },
                                     carrierName: slot.carrierName)
         }
+    }
+    /// Project the validated account to an ordinal only if this is the same
+    /// displayed roster. A stale row or an ambiguous account gets no call badge.
+    static func widgetRows(_ slots: [Self], matching rows: [SIMSignalSummary], selectedID: String?)
+        -> (call: Int?, embedded: [Int]) {
+        guard !slots.isEmpty, signalSummaries(slots).map(\.withoutSignal) == rows.map(\.withoutSignal)
+        else { return (nil, []) }
+        let ordered = displaySlots(slots)
+        let embedded = ordered.indices.filter { ordered[$0].isEmbedded == true }
+        guard let selectedID, !selectedID.isEmpty, slots.filter({ $0.id == selectedID }).count == 1
+        else { return (nil, embedded) }
+        return (ordered.firstIndex { $0.id == selectedID }, embedded)
     }
     /// Android uses -1 when the physical slot cannot be resolved. Never turn it
     /// into SIM 0 or infer a slot from the opaque account/subscription identifier.
@@ -1797,7 +1821,7 @@ struct RecentCallSIMPresentation: Equatable {
 
 /// Use the historical line when resolvable; otherwise the caller can use the
 /// dial pad selection via resolveOrCurrentSelection (nil means ordinary dialing).
-struct RecentCallDialTarget: Equatable {
+struct RecentCallDialTarget: Equatable, Sendable {
     let agentID: String
     let simAccount: String
     let slotIndex: Int?
@@ -1825,6 +1849,56 @@ struct RecentCallDialTarget: Equatable {
         self.agentID == agentID && slots.filter {
             $0.id == simAccount && $0.slotIndex == slotIndex
         }.count == 1
+    }
+}
+
+/// Only created from the local dial request. A terminal packet cannot supply
+/// a redial number, pick a different device or select a replacement SIM.
+struct CarrierInterruption: Identifiable, Equatable, Sendable {
+    struct Origin: Equatable, Sendable {
+        let number: String
+        let agentID: String
+        let account: String?
+        let slot: Int?
+        let subscription: Int?
+
+        init(number: String, agentID: String, account: String?, slots: [AndroidSIMSlot]) {
+            self.number = number
+            self.agentID = agentID
+            self.account = account
+            let matches = slots.filter { $0.id == account }
+            let selected = matches.count == 1 ? matches.first : nil
+            slot = selected?.slotIndex
+            subscription = selected?.subID
+        }
+    }
+
+    let id: UUID
+    let origin: Origin
+    let line: RecentCallDialTarget?
+    let offeredAt: Date
+    static let lifetime: TimeInterval = 90
+
+    init(id: UUID, origin: Origin, observedSlot: Int?, now: Date = Date()) {
+        self.id = id
+        self.origin = origin
+        offeredAt = now
+        if let account = origin.account, !account.isEmpty,
+           let slot = origin.slot, (0..<8).contains(slot), observedSlot == nil || observedSlot == slot {
+            line = RecentCallDialTarget(agentID: origin.agentID, simAccount: account, slotIndex: slot)
+        } else {
+            line = nil
+        }
+    }
+
+    func isCurrent(at now: Date = Date()) -> Bool {
+        (0..<Self.lifetime).contains(now.timeIntervalSince(offeredAt))
+    }
+
+    func permits(agentID: String, slots: [AndroidSIMSlot]) -> Bool {
+        guard let line, line.permits(agentID: agentID, slots: slots) else { return false }
+        let matches = slots.filter { $0.id == line.simAccount }
+        return matches.count == 1 && (origin.subscription == nil || matches.first?.subID == origin.subscription)
     }
 }
 

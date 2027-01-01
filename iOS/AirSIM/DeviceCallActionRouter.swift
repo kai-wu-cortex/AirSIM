@@ -6,6 +6,17 @@ struct LockedDeviceCallRoute: Equatable, Sendable {
     let systemUUID: UUID
     var presentationCallID: String? = nil
     var presentationGeneration: UInt64? = nil
+    var dialOrigin: CarrierInterruption.Origin? = nil
+
+    func interruption(for terminal: DeviceCallEvent, previous: CallLifecycleSnapshot,
+                      source: CallLifecycleSource, locallyEnded: Bool) -> CarrierInterruption? {
+        guard let dialOrigin, transport == .vowlan, terminal.transport == .vowlan,
+              terminal.agentID == key.agentID, terminal.direction == "outgoing",
+              terminal.state.isTerminal, terminal.bearerFailure, source == .agent, !locallyEnded,
+              previous.state == .active, previous.callUUID == systemUUID,
+              previous.generation == (presentationGeneration ?? key.generation) else { return nil }
+        return CarrierInterruption(id: systemUUID, origin: dialOrigin, observedSlot: terminal.slotIndex)
+    }
 }
 
 @MainActor
@@ -97,6 +108,7 @@ final class DeviceCallActionRouter {
     }
     func dial(agentID: String, number: String, mode: AirSIMConnectionMode,
               reservationID: UUID? = nil, simAccount: String? = nil,
+              simSlots: [AndroidSIMSlot] = [],
               operationID: String = UUID().uuidString.lowercased()) async throws -> LockedDeviceCallRoute {
         guard context.registry.active == nil, context.media.owner == nil,
               context.admissionReservation == nil || context.admissionReservation == reservationID else { throw DeviceCallRoutingError.busy }
@@ -106,7 +118,9 @@ final class DeviceCallActionRouter {
             transport: transport, transportEpoch: service.epoch, number: number, direction: "outgoing"))
         guard let key = context.registry.key(agentID: agentID, callID: operation),
               context.registry.activate(key), context.media.acquire(key) else { throw DeviceCallRoutingError.busy }
-        let route = LockedDeviceCallRoute(key: key, transport: transport, systemUUID: uuid)
+        let route = LockedDeviceCallRoute(key: key, transport: transport, systemUUID: uuid,
+            dialOrigin: transport == .vowlan
+                ? .init(number: number, agentID: agentID, account: simAccount, slots: simSlots) : nil)
         routes[key] = route
         targets[key] = Target(backend: service, identity: .init(callID: operation, backendID: operation, generation: nil))
         pendingDials.insert(key)
@@ -185,7 +199,8 @@ final class DeviceCallActionRouter {
             state: call.state == "failed" ? .failed : .ended,
             transport: .vowlan, transportEpoch: target.backend.epoch,
             backendGeneration: target.identity.generation,
-            number: call.number, direction: call.direction, backendCallID: call.id), mode: mode)
+            number: call.number, direction: call.direction, backendCallID: call.id,
+            slotIndex: call.physicalSIMSlotIndex, bearerFailure: call.endedWithBearerFailure), mode: mode)
         return context.registry.latestEvent(for: key)?.state.isTerminal == true
     }
 
@@ -205,10 +220,17 @@ final class DeviceCallActionRouter {
         }
         if event.state.isTerminal,
            let key = context.registry.key(agentID: event.agentID, callID: event.callID),
-           context.registry.active == key, let route = routes[key], route.transport != event.transport {
+           context.registry.active == key, let route = routes[key] {
             // Generations belong to their lane. The owned backend must confirm
             // its exact call mapping before another lane can terminate its media.
-            return []
+            guard route.transport == event.transport else { return [] }
+            // A second path can also deliver the final status (directory poll).
+            // Check both IDs there as well, never just the displayed number.
+            if event.bearerFailure, route.transport == .vowlan {
+                guard let target = targets[key], !pendingDials.contains(key),
+                      target.identity.callID == event.callID,
+                      target.identity.backendID == event.backendCallID else { return [] }
+            }
         }
         let effects = context.registry.apply(event)
         guard let key = context.registry.key(agentID: event.agentID, callID: event.callID),

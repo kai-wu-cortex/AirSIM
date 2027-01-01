@@ -176,9 +176,15 @@ final class LiveActivityReconciliationTests: XCTestCase {
     func testShortcutVisibilityUsesSettingsPreferenceAndDoesNotEndCall() async throws {
         let defaults = UserDefaults.standard
         let key = LiveActivityVisibilityPreference.key
+        let timestampKey = LiveActivityVisibilityPreference.lastShortcutRenewalKey
+        let lastRenewal = defaults.object(forKey: timestampKey)
         let previous = defaults.object(forKey: key)
-        defer { defaults.set(previous, forKey: key) }
+        defer {
+            defaults.set(previous, forKey: key)
+            defaults.set(lastRenewal, forKey: timestampKey)
+        }
         let store = MemoryActivityStore([])
+        store.available = false // No foreground creation during the shortcut.
         let controller = LiveActivityController(store: store)
         let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
             callKitController: CallKitController(observesSystemCallbacks: false),
@@ -190,11 +196,10 @@ final class LiveActivityReconciliationTests: XCTestCase {
         model.callKitDidReceiveIncoming(call)
         let selection = AndroidAgentBindingPreference.selected()
         let lifecycle = model.callLifecycleSnapshot
-        await model.setLiveActivityFromShortcut(true)
-        await publish(controller, online: true)
+        try await controller.setVisibilityFromShortcut(true)
         XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertFalse(store.values.isEmpty)
-        await model.setLiveActivityFromShortcut(false)
+        try await controller.setVisibilityFromShortcut(false)
         XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertTrue(store.values.isEmpty, "Shortcut must await activity termination")
         await publish(controller, online: true)
@@ -202,8 +207,7 @@ final class LiveActivityReconciliationTests: XCTestCase {
         XCTAssertEqual(model.callLifecycleSnapshot.callUUID, lifecycle.callUUID)
         XCTAssertEqual(model.callLifecycleSnapshot.state, lifecycle.state)
         XCTAssertEqual(AndroidAgentBindingPreference.selected(), selection)
-        await model.setLiveActivityFromShortcut(true)
-        await publish(controller, online: true)
+        try await controller.setVisibilityFromShortcut(true)
         XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertEqual(store.values.count, 1)
     }
@@ -573,8 +577,199 @@ final class LiveActivityReconciliationTests: XCTestCase {
 }
 
 @MainActor
+final class IslandShortcutRenewalTests: XCTestCase {
+    private typealias State = AirSIMCallActivityAttributes.ContentState
+    private let suite = "AirSIMTests.island." + UUID().uuidString
+    private var defaults: UserDefaults { UserDefaults(suiteName: suite)! }
+
+    func testScheduledStartsReplaceBeforeExpiryWithoutOpeningApp() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        store.afterEnd = { [weak store] _ in
+            XCTAssertEqual(store?.values.filter(\.isRunning).count, 1, "Retire the old ID only after starting its successor")
+        }
+        var started: [String: Int] = [:]
+        for hour in 0...48 {
+            // Ordinary refreshes can't create a card in the background or reset its lifetime.
+            store.values.removeAll { hour - (started[$0.id] ?? hour) >= 8 }
+            let before = store.values.first?.id
+            await controller.update(call: nil, callerName: nil, moduleOnline: false,
+                cloudOnline: true, radio: nil, appIsActive: false, force: true)
+            XCTAssertEqual(store.values.first?.id, before)
+            if hour.isMultiple(of: 6) {
+                try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+                let id = try XCTUnwrap(store.values.first?.id)
+                XCTAssertNil(started.updateValue(hour, forKey: id), "Renewal needs a new ActivityKit ID")
+            }
+            XCTAssertEqual(store.values.count, 1, "Missing or duplicate card at hour \(hour)")
+            XCTAssertEqual(store.values.first?.state.phase, .cloudStandby)
+        }
+        XCTAssertEqual(store.created, 9)
+        XCTAssertEqual(store.ended.count, 8)
+    }
+
+    func testLockedColdStartKeepsStatusAndReappliesNumberPrivacy() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = LiveActivitySIMNumberPreference.defaults
+        let key = LiveActivitySIMNumberPreference.key
+        let saved = preferences.object(forKey: key)
+        defer { preferences.set(saved, forKey: key) }
+        preferences.set(false, forKey: key)
+        let old = State(callID: "", number: "", displayName: "等待 Agent 来电", phase: .standby,
+            startedAt: .distantPast, transport: .vowlan, agentDeviceName: "Phone A",
+            agentPhoneNumber: "12345678900", agentPage: 1)
+        let store = MemoryActivityStore([.init(id: "previous", state: old, isRunning: true)])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.ended, ["previous"])
+        let card = try XCTUnwrap(store.values.first)
+        XCTAssertEqual(card.state.agentDeviceName, "Phone A")
+        XCTAssertEqual(card.state.agentPage, 1)
+        XCTAssertEqual(card.state.transport, .vowlan)
+        XCTAssertNil(card.state.agentPhoneNumber)
+        XCTAssertEqual(card.state.simNumbersVisible, false)
+    }
+
+    func testExpiredOrLegacyCallCardIsNotReplayed() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prior = State(callID: "legacy", number: "123", displayName: "Caller", phase: .active, startedAt: Date())
+        let ended = State(callID: "", number: "", displayName: "旧状态", phase: .standby, startedAt: Date())
+        let store = MemoryActivityStore([.init(id: "legacy", state: prior, isRunning: true),
+                                         .init(id: "expired", state: ended, isRunning: false)])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.values.count, 1)
+        XCTAssertEqual(store.values.first?.state.phase, .offline)
+        XCTAssertEqual(store.values.first?.state.number, "")
+        XCTAssertEqual(store.values.first?.state.callID, "")
+        XCTAssertEqual(Set(store.ended), ["legacy", "expired"])
+    }
+
+    func testFailedReplacementKeepsWorkingCardAndReportsFailure() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let id = try XCTUnwrap(store.values.first?.id)
+        let timestampKey = LiveActivityVisibilityPreference.lastShortcutRenewalKey
+        XCTAssertGreaterThan(defaults.double(forKey: timestampKey), 0)
+        defaults.set(12345.0, forKey: timestampKey)
+        for rejected in [true, false] {
+            store.rejectCreation = rejected
+            store.newActivityRunning = false
+            do {
+                try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+                XCTFail("An unconfirmed replacement must not return success")
+            } catch IslandShortcutError.startFailed {}
+            XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+            XCTAssertEqual(defaults.double(forKey: timestampKey), 12345.0)
+            XCTAssertEqual(store.values.filter(\.isRunning).map(\.id), [id])
+            XCTAssertFalse(store.ended.contains(id))
+        }
+        store.newActivityRunning = true
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.values.count, 1)
+        XCTAssertNotEqual(store.values.first?.id, id)
+        XCTAssertGreaterThan(defaults.double(forKey: timestampKey), 12345.0)
+    }
+
+    func testDeniedOrFailedFirstStartPreservesDisabledSetting() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(false, defaults: defaults)
+        store.allowsActivities = false
+        do {
+            try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+            XCTFail("Permission denial must reach Shortcuts")
+        } catch IslandShortcutError.activitiesDisabled {}
+        store.allowsActivities = true
+        store.rejectCreation = true
+        do {
+            try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+            XCTFail("A failed request must reach Shortcuts")
+        } catch IslandShortcutError.startFailed {}
+        store.rejectCreation = false
+        await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil, appIsActive: true)
+        XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: LiveActivityVisibilityPreference.lastShortcutRenewalKey))
+        XCTAssertTrue(store.values.isEmpty)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+        XCTAssertEqual(store.values.count, 1)
+    }
+
+    func testRenewalWaitsForPriorWriteAndUsesNewestStatus() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let suspended = expectation(description: "status write in flight")
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = { await withCheckedContinuation { resume = $0; suspended.fulfill() } }
+        let write = Task {
+            await controller.update(call: nil, callerName: nil, moduleOnline: false, cloudOnline: true,
+                radio: nil, appIsActive: false)
+        }
+        await fulfillment(of: [suspended], timeout: 2)
+        let submitted = expectation(description: "renewal waiting")
+        let renewal = Task {
+            submitted.fulfill()
+            try await controller.setVisibilityFromShortcut(true, defaults: self.defaults)
+        }
+        await fulfillment(of: [submitted], timeout: 2)
+        XCTAssertEqual(store.created, 1)
+        store.beforeUpdate = nil
+        resume?.resume()
+        await write.value
+        try await renewal.value
+        XCTAssertEqual(store.created, 2)
+        XCTAssertEqual(store.values.map(\.id), ["created-2"])
+        XCTAssertEqual(store.values.first?.state.phase, .cloudStandby)
+    }
+
+    func testStopOverridesRenewalWaitingForStatusWrite() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let suspended = expectation(description: "status write in flight")
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = { await withCheckedContinuation { resume = $0; suspended.fulfill() } }
+        let write = Task {
+            await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil, appIsActive: false)
+        }
+        await fulfillment(of: [suspended], timeout: 2)
+        let submitted = expectation(description: "renewal waiting")
+        let renewal = Task {
+            submitted.fulfill()
+            try await controller.setVisibilityFromShortcut(true, defaults: self.defaults)
+        }
+        await fulfillment(of: [submitted], timeout: 2)
+        controller.setEnabled(false)
+        resume?.resume()
+        await write.value
+        do {
+            try await renewal.value
+            XCTFail("A queued renewal must not override a later disable")
+        } catch IslandShortcutError.interrupted {}
+        XCTAssertEqual(store.created, 1)
+        XCTAssertTrue(store.values.isEmpty)
+    }
+}
+
+@MainActor
 final class MemoryActivityStore: LiveActivityStore {
+    var allowsActivities = true
     var available = true
+    var rejectCreation = false
+    var newActivityRunning = true
     var onActivityAdded: (() -> Void)?
     var values: [LiveActivityEntry]
     var created = 0
@@ -587,9 +782,10 @@ final class MemoryActivityStore: LiveActivityStore {
     init(_ values: [LiveActivityEntry]) { self.values = values }
     func entries() -> [LiveActivityEntry] { values }
     func create(_ state: AirSIMCallActivityAttributes.ContentState) throws -> String {
+        if rejectCreation { throw CocoaError(.fileWriteUnknown) }
         created += 1
         let id = "created-\(created)"
-        values.append(.init(id: id, state: state, isRunning: true))
+        values.append(.init(id: id, state: state, isRunning: newActivityRunning))
         return id
     }
     func update(_ id: String, state: AirSIMCallActivityAttributes.ContentState) async {
@@ -6141,6 +6337,64 @@ final class AirSIMWidgetTests: XCTestCase {
         }
     }
 
+    func testDeviceStatusTimelineExpiresEachObservationIndependently() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var device = AirSIMWidgetSnapshot.statusPreview(at: now)
+        device.statusCard = .init(brand: "xiaomi", agentTitle: "Standalone",
+            wlan: .init(state: .online, observedAt: now.addingTimeInterval(-60)),
+            bluetooth: .init(state: .offline, observedAt: now),
+            cloud: .init(state: .lastOnline, observedAt: now.addingTimeInterval(-250)))
+        XCTAssertEqual(device.statusTimelineDates(from: now), [0, 50, 240, 300].map(now.addingTimeInterval))
+        let card = try XCTUnwrap(device.statusCard)
+        let later = now.addingTimeInterval(50)
+        XCTAssertEqual(card.wlan.value(at: later), .online)
+        XCTAssertEqual(card.bluetooth.value(at: later), .offline)
+        XCTAssertEqual(card.cloud.value(at: later), .unknown)
+        XCTAssertEqual(card.cloud.value(at: now), .lastOnline)
+        XCTAssertNotEqual(AirSIMWidgetSnapshot.kind, AirSIMWidgetSnapshot.statusKind)
+        XCTAssertNil(AirSIMWidgetSnapshot.empty.statusDevice())
+    }
+
+    func testRenderDeviceStatusCard() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let one = AirSIMWidgetSnapshot.statusPreview(at: now)
+        var two = one
+        two.simSignals?.append(.init(id: 1, title: "SIM 2",
+            signal: .init(level: 2, observedAtMS: now.timeIntervalSince1970 * 1000),
+            phoneNumber: "+86 139 •••• 1072", carrierName: "中国联通"))
+        two.statusCard?.callRow = 1
+        two.statusCard?.embeddedRows = [1]
+        let samples: [(String, AirSIMWidgetSnapshot.Device?, WidgetFamily, CGFloat, CGFloat, DynamicTypeSize)] = [
+            ("medium", one, .systemMedium, 338, 158, .large),
+            ("large", one, .systemLarge, 338, 354, .large),
+            ("dual", two, .systemLarge, 338, 354, .large),
+            ("compact", two, .systemMedium, 292, 141, .accessibility2),
+            ("big-text", two, .systemLarge, 292, 311, .accessibility2),
+            ("expired", two, .systemMedium, 321, 148, .large),
+            ("empty", nil, .systemMedium, 338, 158, .large)
+        ]
+        for scheme in [ColorScheme.light, .dark] {
+            for (name, device, family, width, height, size) in samples {
+                let date = name == "expired" ? now.addingTimeInterval(301) : now
+                let view = AirSIMDeviceStatusWidgetView(device: device, date: date, family: family)
+                    .frame(width: width, height: height)
+                    .background(scheme == .dark ? Color(white: 0.11) : Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                    .environment(\.locale, Locale(identifier: "zh_CN"))
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.dynamicTypeSize, size)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 3
+                let image = try XCTUnwrap(renderer.uiImage)
+                XCTAssertEqual(image.size, CGSize(width: width, height: height))
+                let attachment = XCTAttachment(image: image)
+                attachment.name = "device-status-\(name)-\(scheme)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+    }
+
     func testRenderEveryWidgetFamilyInLightDarkAndLargeText() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let fixtures: [(String, WidgetFamily, CGFloat, CGFloat)] = [
@@ -8810,6 +9064,15 @@ final class DistributionResourcesTests: XCTestCase {
         _ = await updates.check(manual: true)
         XCTAssertTrue(fetched)
         XCTAssertNotNil(defaults.object(forKey: "airsim.app-update.attempt"))
+    }
+
+    func testBundledSponsorCodeAndAddOnlyPermission() throws {
+        let resource = try XCTUnwrap(Bundle.main.url(forResource: "SponsorWeChat", withExtension: "jpg"))
+        let code = try XCTUnwrap(SponsorCode.bundled)
+        XCTAssertEqual(code.url, resource)
+        let purpose = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String)
+        XCTAssertFalse(purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription"))
     }
 
     func testMainBundleContainsPrivacyReasonsAndLicense() throws {

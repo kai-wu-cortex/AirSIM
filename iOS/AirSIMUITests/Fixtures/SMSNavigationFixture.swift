@@ -158,7 +158,9 @@ struct SMSNavigationFixture {
         }
         let updates = AppUpdateController(defaults: defaults, fetch: { [] },
             fetchAndroid: { throw URLError(.notConnectedToInternet) })
-        updates.acknowledgeNotes()
+        if ProcessInfo.processInfo.environment["AIRSIM_UI_WHATS_NEW"] != "1" {
+            updates.acknowledgeNotes()
+        }
         return Self(model: model, updates: updates, defaults: defaults)
     }
 }

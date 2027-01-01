@@ -517,6 +517,7 @@ final class LocalDeviceDirectory: ObservableObject {
         default: state = .connecting
         }
         return DeviceCallEvent(agentID: agentID, callID: call.androidID ?? call.id, state: terminal ? .ended : state,
-            transport: .vowlan, transportEpoch: epoch, number: call.number, direction: call.direction, backendCallID: call.id, slotIndex: call.slotIndex)
+            transport: .vowlan, transportEpoch: epoch, number: call.number, direction: call.direction,
+            backendCallID: call.id, slotIndex: call.physicalSIMSlotIndex, bearerFailure: call.endedWithBearerFailure)
     }
 }

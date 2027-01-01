@@ -226,6 +226,59 @@ extension EnvironmentValues {
     }
 }
 
+private struct CarrierInterruptionBanner: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let notice: CarrierInterruption
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: "phone.down.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("运营商语音资源不足"))
+                        .font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    if let slot = notice.line?.slotIndex {
+                        Text(notice.origin.number)
+                            .monospacedDigit().lineLimit(1).truncationMode(.middle)
+                        let device = model.pairedDeviceRecords.first { $0.id == notice.origin.agentID }?.displayName
+                        Text(["SIM \(slot + 1)", device].compactMap { $0 }.joined(separator: " · "))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text(L10n.t("无法确认原 SIM，请在拨号页选卡。"))
+                    }
+                }
+                .font(.caption).accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize { retryButton }
+                Button { model.dismissCarrierInterruption(notice.id) } label: {
+                    Image(systemName: "xmark").font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .accessibilityLabel(L10n.t("关闭卡片"))
+            }
+            if typeSize.isAccessibilitySize { retryButton }
+        }
+        .padding(.leading, 14).padding(.trailing, 2).padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal)
+        .accessibilityIdentifier("carrier-interruption")
+    }
+
+    @ViewBuilder private var retryButton: some View {
+        if notice.line != nil {
+            Button(L10n.t("重拨")) {
+                Task { await model.retryCarrierCall(notice.id) }
+            }
+            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+            .controlSize(.large).fixedSize(horizontal: true, vertical: false)
+            .disabled(model.isBusy)
+            .accessibilityIdentifier("carrier-redial")
+        }
+    }
+}
+
 /// 五个主要目的地使用系统 TabView；iOS 26 原生标签栏负责 Liquid Glass、
 /// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
@@ -239,6 +292,7 @@ struct RootView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var appUpdatePresentation: AppUpdatePresentation?
+    @State private var widgetDevice: AndroidAgentPresentation?
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
     @AppStorage("airsim.settings.return-tab") private var settingsReturnTab = PhoneTab.dial
     @State private var settingsSection = AirSIMSettingsTab.devices
@@ -320,10 +374,16 @@ struct RootView: View {
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
                 .buttonStyle(.plain).padding(.horizontal)
+            } else if let notice = model.carrierInterruption, appUpdateCallIdle,
+                      notice.isCurrent(), scenePhase == .active {
+                CarrierInterruptionBanner(notice: notice)
             }
         }
         .sheet(item: $model.focusedOtherDeviceCall, onDismiss: presentAppUpdateIfIdle) { reminder in
             OtherDeviceCallSheet(reminder: reminder).environmentObject(model)
+        }
+        .sheet(item: $widgetDevice, onDismiss: presentAppUpdateIfIdle) { device in
+            DeviceInfoCard(deviceID: device.id).environmentObject(model)
         }
         .fullScreenCover(isPresented: Binding(
             get: { !firstConnectionComplete && !appUpdates.needsNotes && appUpdatePresentation == nil && appUpdateCallIdle },
@@ -563,8 +623,8 @@ struct RootView: View {
 
     private func presentAppUpdateIfIdle() {
         guard scenePhase == .active, appUpdatePresentation == nil,
-              appUpdateCallIdle, model.focusedOtherDeviceCall == nil,
-              model.errorMessage == nil else { return }
+              appUpdateCallIdle, model.focusedOtherDeviceCall == nil, widgetDevice == nil,
+              model.carrierInterruption == nil, model.errorMessage == nil else { return }
         if appUpdates.needsNotes {
             appUpdatePresentation = .notes
         } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
@@ -582,8 +642,10 @@ struct RootView: View {
     }
 
     private func handleAppUpdateCallChange() {
-        if !appUpdateCallIdle { appUpdatePresentation = nil }
-        else { presentAppUpdateIfIdle() }
+        if !appUpdateCallIdle {
+            widgetDevice = nil
+            appUpdatePresentation = nil
+        } else { presentAppUpdateIfIdle() }
     }
 
     private var selectedTabBinding: Binding<PhoneTab> {
@@ -722,7 +784,7 @@ struct RootView: View {
     private func openSMSConversation(_ sender: String, messageID: String?) {
         minimizeCall()
         model.reloadMessagesFromLocalStore()
-        if let key = SMSConversationKey.notification(sender: sender, messageID: messageID, in: model.messages) {
+        if let key = model.smsConversations.notification(sender: sender, messageID: messageID) {
             showSMSConversation(key)
         } else {
             showingConversation = false
@@ -754,13 +816,24 @@ struct RootView: View {
         if let target = AirSIMWidgetDestination.parse(url) {
             // Widget links only navigate. Never treat a widget tap as a dial or
             // SMS-send command, and never retarget an established call.
-            if let id = target.agentID,
+            if target.destination != .deviceInfo, let id = target.agentID,
                !model.callLifecycleSnapshot.state.representsCall,
                !IPhoneCloudCallSession.shared.hasActiveCall,
                model.pairedAndroidAgents.contains(where: { $0.id == id }) {
                 model.bindAndroidAgent(id)
             }
             switch target.destination {
+            case .deviceInfo:
+                // An older timeline may still refer to a different phone.
+                // Inspect that exact phone without changing the current binding.
+                guard appUpdateCallIdle, appUpdatePresentation == nil, model.focusedOtherDeviceCall == nil,
+                      !model.callLifecycleSnapshot.state.representsCall,
+                      !IPhoneCloudCallSession.shared.hasActiveCall,
+                      !CallKitController.shared.managesCurrentCall else { return }
+                guard let id = target.agentID,
+                      let device = model.pairedDeviceHistory.first(where: { $0.id == id })
+                else { selectedTab = .settings; return }
+                widgetDevice = device
             case .status: selectedTab = .settings
             case .dial: selectedTab = .dial
             case .messages: openMessagesDuringCall()

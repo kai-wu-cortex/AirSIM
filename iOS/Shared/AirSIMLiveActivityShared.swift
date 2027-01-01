@@ -495,6 +495,7 @@ enum LiveActivitySIMSignalPreference {
 
 enum LiveActivityVisibilityPreference {
     static let key = "airsim.live-activity-enabled"
+    static let lastShortcutRenewalKey = "airsim.live-activity-last-shortcut-renewal"
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: key) as? Bool ?? true

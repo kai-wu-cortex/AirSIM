@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-OUT=$(mktemp -d /tmp/airsim-ios-update-tests.XXXXXX)
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/airsim-ios-update-tests.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT
 python3 - "$ROOT" "$OUT" <<'PY'
 from pathlib import Path
@@ -13,3 +13,5 @@ channel = source[source.index('enum AppUpdateChannel {'):source.index('struct Ap
 PY
 xcrun swiftc "$ROOT/AirSIM/AppReleasePolicy.swift" "$OUT/AppUpdateChannel.swift" "$ROOT/AirSIM/AppUpdateController.swift" "$ROOT/UpdatePolicySmoke/main.swift" -o "$OUT/tests"
 "$OUT/tests"
+xcrun swiftc "$ROOT/AirSIM/Sponsorship.swift" "$ROOT/UpdatePolicySmoke/SponsorshipChecks.swift" -o "$OUT/sponsor"
+"$OUT/sponsor" "$ROOT/AirSIM/SponsorWeChat.jpg" "$@"

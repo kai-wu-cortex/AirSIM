@@ -234,10 +234,34 @@ struct LiveActivityEntry {
     let isRunning: Bool
 }
 
+enum IslandShortcutError: LocalizedError {
+    case activitiesDisabled
+    case limitReached
+    case foregroundRequired
+    case startFailed
+    case interrupted
+
+    var errorDescription: String? {
+        switch self {
+        case .activitiesDisabled:
+            return "请在 iPhone 系统设置中允许 AirSIM 使用实时活动。"
+        case .limitReached:
+            return "实时活动数量已达系统上限，请先关闭不需要的活动再重试。"
+        case .foregroundRequired:
+            return "系统暂未允许在后台启动实时活动，请打开 AirSIM 后重试。"
+        case .startFailed:
+            return "新的实时活动未能启动，请稍后重试。"
+        case .interrupted:
+            return "灵动岛操作已被中断，请重试。"
+        }
+    }
+}
+
 /// Keep the system boundary injectable so restart, duplicate and suspended-update
 /// races can be exercised without creating real lock-screen activities in tests.
 @MainActor
 protocol LiveActivityStore: AnyObject {
+    var allowsActivities: Bool { get }
     var available: Bool { get }
     var onActivityAdded: (() -> Void)? { get set }
     func entries() -> [LiveActivityEntry]
@@ -251,10 +275,11 @@ final class SystemLiveActivityStore: LiveActivityStore {
     var onActivityAdded: (() -> Void)?
     private var handles: [String: Activity<AirSIMCallActivityAttributes>] = [:]
     private var observation: Task<Void, Never>?
+    var allowsActivities: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && ActivityAuthorizationInfo().areActivitiesEnabled
+    }
     var available: Bool {
-        UIApplication.shared.applicationState == .active
-            && UIDevice.current.userInterfaceIdiom == .phone
-            && ActivityAuthorizationInfo().areActivitiesEnabled
+        UIApplication.shared.applicationState == .active && allowsActivities
     }
 
     init() {
@@ -278,9 +303,18 @@ final class SystemLiveActivityStore: LiveActivityStore {
     }
 
     func create(_ state: AirSIMCallActivityAttributes.ContentState) throws -> String {
-        let activity = try Activity.request(attributes: AirSIMCallActivityAttributes(moduleName: "AirSIM"),
-            content: ActivityContent(state: state, staleDate: state.simSignalExpirationDate),
-            pushType: LiveActivityCreationPolicy.pushType(localModeEnabled: !CloudModePreference.isEnabled()))
+        let activity: Activity<AirSIMCallActivityAttributes>
+        do {
+            activity = try Activity.request(attributes: AirSIMCallActivityAttributes(moduleName: "AirSIM"),
+                content: ActivityContent(state: state, staleDate: state.simSignalExpirationDate),
+                pushType: LiveActivityCreationPolicy.pushType(localModeEnabled: !CloudModePreference.isEnabled()))
+        } catch ActivityAuthorizationError.denied {
+            throw IslandShortcutError.activitiesDisabled
+        } catch ActivityAuthorizationError.targetMaximumExceeded, ActivityAuthorizationError.globalMaximumExceeded {
+            throw IslandShortcutError.limitReached
+        } catch ActivityAuthorizationError.visibility {
+            throw IslandShortcutError.foregroundRequired
+        }
         handles[activity.id] = activity
         VoIPPushController.shared.observeLiveActivity(activity)
         return activity.id
@@ -303,8 +337,9 @@ final class SystemLiveActivityStore: LiveActivityStore {
 /// mutations: @MainActor alone does not prevent reentrancy across await.
 @MainActor
 final class LiveActivityController {
+    private typealias State = AirSIMCallActivityAttributes.ContentState
     private struct Request {
-        let state: AirSIMCallActivityAttributes.ContentState
+        let state: State
         let appIsActive: Bool
         let force: Bool
     }
@@ -312,11 +347,13 @@ final class LiveActivityController {
     private var selectedID: String?
     private var desired: Request?
     private var revision = 0
+    private var stopGeneration = 0
     private var needsSync = false
     private var syncing = false
     private var syncWaiters: [CheckedContinuation<Void, Never>] = []
     private let idleStartedAt = Date()
     private var enabled = true
+    var currentAgentSnapshot: (() -> LiveActivityAgentSnapshot?)?
 
     init(store: (any LiveActivityStore)? = nil) {
         self.store = store ?? SystemLiveActivityStore()
@@ -331,11 +368,84 @@ final class LiveActivityController {
     func setEnabled(_ enabled: Bool) {
         self.enabled = enabled
         if !enabled {
+            stopGeneration &+= 1
             desired = nil
             revision &+= 1
             needsSync = true
             Task { [weak self] in await self?.drain() }
         }
+    }
+
+    /// Only a user-invoked LiveActivityIntent may request a replacement in the
+    /// background. Activity.update and staleDate never reset the eight-hour limit.
+    func setVisibilityFromShortcut(_ visible: Bool, defaults: UserDefaults = .standard) async throws {
+        let key = LiveActivityVisibilityPreference.key
+        guard visible else {
+            defaults.set(false, forKey: key)
+            setEnabled(false)
+            await drain()
+            return
+        }
+
+        // Keep request() inside perform()'s task, after any suspended ActivityKit
+        // mutation. An intervening stop must win over a queued renewal.
+        let generation = stopGeneration
+        while syncing {
+            await withCheckedContinuation { syncWaiters.append($0) }
+        }
+        try Task.checkCancellation()
+        guard generation == stopGeneration else { throw IslandShortcutError.interrupted }
+        guard store.allowsActivities else { throw IslandShortcutError.activitiesDisabled }
+
+        let entries = store.entries()
+        let state = desired?.state ?? recoveredStatus(from: entries)
+        let wasVisible = LiveActivityVisibilityPreference.isEnabled(defaults: defaults)
+        // The push-token observer checks this preference synchronously at creation.
+        if !wasVisible { defaults.set(true, forKey: key) }
+        let replacementID: String
+        do {
+            replacementID = try store.create(visibleState(state))
+            guard !entries.contains(where: { $0.id == replacementID }),
+                  store.entries().contains(where: { $0.id == replacementID && $0.isRunning })
+            else { throw IslandShortcutError.startFailed }
+        } catch {
+            if !wasVisible { defaults.set(false, forKey: key) }
+            throw error as? IslandShortcutError ?? .startFailed
+        }
+
+        // Select the new handle before removing any previous card. A rejected
+        // request leaves a working activity and the previous selection intact.
+        enabled = true
+        selectedID = replacementID
+        desired = Request(state: state, appIsActive: false, force: false)
+        revision &+= 1
+        needsSync = true
+        await drain()
+        guard enabled, generation == stopGeneration else { throw IslandShortcutError.interrupted }
+        guard store.entries().contains(where: { $0.id == replacementID && $0.isRunning })
+        else { throw IslandShortcutError.startFailed }
+        defaults.set(Date().timeIntervalSince1970, forKey: LiveActivityVisibilityPreference.lastShortcutRenewalKey)
+    }
+
+    private func recoveredStatus(from entries: [LiveActivityEntry]) -> State {
+        // A locked cold launch may have only the system card. Never resurrect
+        // old call controls, caller details or a terminated activity.
+        let status = entries.filter {
+            $0.isRunning && $0.state.callID.isEmpty && $0.state.number.isEmpty
+                && [.standby, .cloudStandby, .offline].contains($0.state.phase)
+        }
+        if let previous = status.first(where: { $0.id == selectedID }) ?? status.first {
+            return previous.state
+        }
+        return LiveActivityStateBuilder.make(call: nil, callerName: nil, moduleOnline: false,
+            radio: nil, agent: currentAgentSnapshot?(), idleStartedAt: idleStartedAt)
+    }
+
+    private func visibleState(_ state: State) -> State {
+        state.applyingSIMVisibility(
+            showNumbers: LiveActivitySIMNumberPreference.isEnabled,
+            showSignals: LiveActivitySIMSignalPreference.isEnabled,
+            privacyMode: LiveActivityNumberPrivacyPreference.isEnabled)
     }
 
     func update(
@@ -375,6 +485,7 @@ final class LiveActivityController {
     }
 
     func stop() async {
+        stopGeneration &+= 1
         desired = nil
         revision &+= 1
         needsSync = true
@@ -409,10 +520,7 @@ final class LiveActivityController {
                 }
                 continue
             }
-            let state = request.state.applyingSIMVisibility(
-                showNumbers: LiveActivitySIMNumberPreference.isEnabled,
-                showSignals: LiveActivitySIMSignalPreference.isEnabled,
-                privacyMode: LiveActivityNumberPrivacyPreference.isEnabled)
+            let state = visibleState(request.state)
             let running = entries.filter(\.isRunning).sorted { $0.id < $1.id }
             let selected = running.first { $0.id == selectedID } ?? running.first
             selectedID = selected?.id

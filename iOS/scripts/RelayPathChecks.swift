@@ -51,9 +51,12 @@ enum RelayPathChecks {
         precondition(p.phone == .warning)
         p.wake = .authorized
         p.probe = .received(.online)
-        for mode in [State.Mode.local, .paused, .locked, .pending, .restoring] {
+        for mode in [State.Mode.local, .paused, .locked, .pending, .replacing, .restoring] {
             p.mode = mode
             precondition(!p.usable && [p.relay, p.phone, p.agent, p.notification].allSatisfy { $0 == .off })
+            if mode == .replacing {
+                precondition(p.relayText == "更换中" && p.guidance.contains("继续更换") && p.guidance.contains("退回"))
+            }
         }
         precondition(State.wakeStatus(enabled: true, hasGrant: true, configured: true, confirmed: false,
                                       renewalFailed: false, age: 100) == .unavailable)

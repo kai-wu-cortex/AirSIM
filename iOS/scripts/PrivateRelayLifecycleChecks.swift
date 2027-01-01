@@ -4,10 +4,11 @@ import Foundation
 
 enum Bundle {
     static let main = Fixture()
+    static var builtInGateway: String? = "https://wake.example"
     struct Fixture {
         let bundleIdentifier: String? = "org.example.airsim"
         func object(forInfoDictionaryKey key: String) -> Any? {
-            key == "AirSIMWakeGatewayURL" ? "https://wake.example" : nil
+            key == "AirSIMWakeGatewayURL" ? Bundle.builtInGateway : nil
         }
     }
 }
@@ -47,6 +48,17 @@ final class KeychainE2EKeyStore {
 }
 enum PrivateRelayVault {
     static var data: Data?
+    static var savedGateway: String?
+    static var rejectGatewaySave = false
+    static var locked = false
+    static func gatewayOverride() throws -> String? {
+        if locked { throw PrivateRelayError.locked }
+        return savedGateway
+    }
+    static func saveGatewayOverride(_ value: String?) throws {
+        if rejectGatewaySave { throw PrivateRelayError.locked }
+        savedGateway = value
+    }
     static var queue: [PrivateRelayRevocation] = []
     static func revocations() throws -> [PrivateRelayRevocation] { queue }
     static func saveRevocations(_ entries: [PrivateRelayRevocation]) throws { queue = entries }
@@ -59,8 +71,13 @@ final class RelayEgressGate: @unchecked Sendable {
     static let shared = RelayEgressGate()
     var isBlocked = false
     var requests = [String]()
+    var gatewayCalls = [URL]()
+    var failRelayHealth = false
     var failRevoke = false
     var failWake = false
+    var refuseClaim = false
+    var claims = [String]()
+    var advertised = "https://wake.example"
     var gatewayCode = 200
     var gatewayReady = true
     var gatewayService = "airsim-wake"
@@ -68,7 +85,10 @@ final class RelayEgressGate: @unchecked Sendable {
         let url = request.url!
         let path = url.path
         precondition(!isBlocked && url.scheme == "https")
-        if url.host == "wake.example", path == "/healthz" {
+        let isGateway = url.host == "wake.example" || url.host == "custom.example" ||
+            (url.host == "standard.example" && path.hasPrefix("/v1/wake/"))
+        if isGateway { gatewayCalls.append(url) }
+        if isGateway, path == "/v1/wake/healthz" {
             precondition(request.httpMethod == "GET" && request.httpBody == nil && url.query == nil)
             precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
             requests.append("wake/healthz")
@@ -76,21 +96,35 @@ final class RelayEgressGate: @unchecked Sendable {
             return (try JSONSerialization.data(withJSONObject: health),
                     HTTPURLResponse(url: url, statusCode: gatewayCode, httpVersion: nil, headerFields: nil)!)
         }
-        precondition(url.host == (path.hasPrefix("/v1/wake/") ? "wake.example" : "self.example"))
+        precondition(path.hasPrefix("/v1/wake/") ? isGateway :
+            url.host == "self.example" || url.host == "next.example")
         requests.append(path)
         let json: [String: Any]
         switch path {
         case "/healthz":
-            json = ["ok": true, "service": "airsim-push-relay", "origin": "https://self.example",
-                    "private_bundle_id": "org.example.airsim", "wake_gateway": "https://wake.example",
+            precondition(request.httpMethod == "GET" && request.httpBody == nil && url.query == nil)
+            if failRelayHealth { throw URLError(.cannotConnectToHost) }
+            json = ["ok": true, "service": "airsim-push-relay", "version": "0.2.1", "origin": "https://" + url.host!,
+                    "private_bundle_id": "org.example.airsim", "wake_gateway": advertised,
                     "capabilities": ["private_relay": 1, "e2e_sms": 1, "agent_command_routing": 1]]
-        case "/v1/private/claim", "/v1/wake/enroll": json = ["registered": true]
+        case "/v1/private/claim":
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(body["voip_token"] == nil && body["e2e_key"] == nil && body["previous_device_id"] == nil)
+            claims.append(body["device_id"] as! String)
+            if refuseClaim { return (Data(), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!) }
+            json = ["registered": true]
+        case "/v1/wake/enroll":
+            precondition(url.absoluteString == advertised + path)
+            json = ["registered": true]
         case "/v1/wake/revoke":
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(Set(body.keys) == ["route","owner"])
             if failRevoke { throw URLError(.timedOut) }
             json = ["revoked": true]
         case "/v1/private/wake":
             if failWake { throw URLError(.timedOut) }
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            if body["enabled"] as? Bool == true { precondition(body["gateway"] as? String == advertised) }
             json = ["enabled": body["enabled"]!]
         default: fatalError("Unexpected HTTP request")
         }
@@ -132,6 +166,7 @@ final class VoIPPushController {
     var registrationAPIs: (() -> [AirSIMAPI])? { { self.apis } }
     var privateWakeTokens: (voip: String, alert: String)? = (String(repeating: "a", count: 64), String(repeating: "b", count: 64))
     func callInProgress() -> Bool { busy }
+    func standardRelayURL() -> String { "https://standard.example" }
     @MainActor func withPrivateRelayChange(_ operation: () async throws -> Void) async throws { try await operation() }
 }
 final class AirSIMAPI {
@@ -140,19 +175,34 @@ final class AirSIMAPI {
     let route: Route
     var local = false
     var loseAck = false
+    var supportsReplacement = true
+    var installedID: String?
+    var installedKey: Data?
+    var replacements = [Data]()
     var applied = [Data]()
     var restores = 0
     init(_ id: String) { route = Route(id: id) }
     func pushStatus() async throws -> Status { Status(preservesLocalPairing: local) }
     func privateRelayCommand(_ op: String, agentID: String? = nil, profile: PrivateRelayProfile? = nil,
-                             registration: AgentPushRegistration? = nil, smsKey: Data? = nil) async throws -> String {
+                             registration: AgentPushRegistration? = nil, smsKey: Data? = nil,
+                             previousDeviceID: String? = nil) async throws -> String {
         if op == "probe" { return route.id }
         precondition(route.id == agentID && profile != nil && !local)
-        if op == "apply" {
+        if op == "check_replace" {
+            guard supportsReplacement, installedID == profile?.deviceID, registration == nil,
+                  let smsKey, smsKey == installedKey else { throw PrivateRelayError.wrongAgent }
+            return route.id
+        } else if op == "apply" || op == "replace" {
             precondition(registration?.privateRelay == true && smsKey?.count == 32)
             precondition(KeychainE2EKeyStore.shared.items[route.id]?.key == smsKey)
-            applied.append(smsKey!)
-        } else { precondition(op == "restore"); restores += 1 }
+            if op == "replace" {
+                precondition(previousDeviceID != nil && previousDeviceID != profile?.deviceID)
+                precondition(installedID == previousDeviceID || installedID == profile?.deviceID)
+                replacements.append(smsKey!)
+            } else { applied.append(smsKey!) }
+            installedID = profile?.deviceID
+            installedKey = smsKey
+        } else { precondition(op == "restore"); restores += 1; installedID = nil; installedKey = nil }
         if loseAck { throw URLError(.timedOut) }
         return route.id
     }
@@ -216,6 +266,309 @@ struct PrivateRelayLifecycleChecks {
         c.foregroundChanged()
         precondition(c.inboxState == .idle && c.relayWakeConfirmed == nil)
         print("PrivateRelayForegroundChecks passed: resume, gating, one listener, no stale poll, timeout recovery")
+    }
+
+    @MainActor static func checkReplacement(_ c: PrivateRelayController, _ qr: PrivateRelayInvite) async throws {
+        let push = VoIPPushController.shared, wire = RelayEgressGate.shared, keys = KeychainE2EKeyStore.shared
+        let first = AirSIMAPI("first"), second = AirSIMAPI("second")
+        let backup = E2EKeyRecord(key: Data(repeating: 6, count: 32), deviceID: "standard")
+        keys.items = ["first": backup]
+        let next = try PrivateRelayInvite("airsim://relay/v1?origin=https://next.example&invite=" +
+            String(repeating: "4", count: 64) + "&expires=\(Int64(Date().timeIntervalSince1970 * 1000)+300000)")
+        push.apis = [first, second]
+        PairedAndroidDeviceStore.current = ["first", "second"]
+        CloudSignalingPreference.set(false)
+        try await c.install(qr)
+        try await c.sync(second)
+        try await c.setWake(true)
+        let original = c.active!, oldKeys = keys.items, count = wire.claims.count
+        precondition(original.wakeEnabled && original.previousSignaling == false)
+        await rejects { try await c.replace(qr, from: original.deviceID) }
+        await rejects { try await c.replace(next, from: "stale-view") }
+        push.apis = [first]
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        push.apis.append(second)
+        second.supportsReplacement = false
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        second.supportsReplacement = true
+        second.installedKey = Data(repeating: 1, count: 32)
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        second.installedKey = oldKeys["second"]?.key
+        wire.isBlocked = true
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        wire.isBlocked = false
+        push.busy = true
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        push.busy = false
+        precondition(wire.claims.count == count && c.active == original)
+        wire.refuseClaim = true
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        wire.refuseClaim = false
+        precondition(c.active == original && keys.items == oldKeys && first.replacements.isEmpty)
+        // Even a simultaneous outage of the old Relay and gateway must not waste a claimed QR.
+        wire.failWake = true
+        wire.failRevoke = true
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        let claimed = wire.claims.count
+        precondition(c.profile?.replacement?.origin == next.origin && c.profile?.wake?.retiring == true)
+        precondition(c.conflictsWithPrivateRelay(next.origin) && c.conflictsWithPrivateRelay(qr.origin))
+        precondition(keys.items == oldKeys && first.replacements.isEmpty && second.replacements.isEmpty)
+        await rejects { try await c.resumeReplacement(undo: false) }
+        precondition(wire.claims.count == claimed)
+        wire.failWake = false
+        wire.failRevoke = false
+        // Lose the first ACK. Neither phone may auto-register until both agree again.
+        first.loseAck = true
+        await rejects { try await c.resumeReplacement(undo: false) }
+        precondition(wire.claims.count == claimed)
+        let pending = try PrivateRelayVault.read()!
+        precondition(c.active == nil && pending == c.profile && pending.pending && !pending.ready)
+        precondition(pending.wake == nil && pending.replacement?.origin == next.origin)
+        precondition(first.installedID == pending.replacement?.deviceID && second.installedID == original.deviceID)
+        precondition(wire.requests.suffix(2) == ["/v1/private/wake", "/v1/wake/revoke"])
+        await rejects { try await c.sync(second) }
+        await rejects { try await c.install(nil) }
+        await rejects { try await c.restore() }
+        first.loseAck = false
+        try await c.resumeReplacement(undo: true)
+        precondition(c.active?.deviceID == original.deviceID && c.active?.wake == nil && keys.items == oldKeys)
+        precondition(first.installedID == original.deviceID && second.installedID == original.deviceID)
+        second.loseAck = true
+        await rejects { try await c.replace(next, from: original.deviceID) }
+        let issue = wire.claims.count
+        let switchedKeys = keys.items
+        second.loseAck = false
+        try await c.resumeReplacement(undo: false)
+        let switched = c.active!
+        precondition(switched.origin == next.origin && switched.deviceID != original.deviceID)
+        precondition(switched.deviceSecret != original.deviceSecret && switched.replacement == nil && !switched.wakeEnabled)
+        precondition(wire.claims.count == issue && keys.items == switchedKeys && first.restores == 0 && second.restores == 0)
+        for id in ["first", "second"] {
+            precondition(keys.items[id]?.deviceID == switched.deviceID && keys.items[id]?.key != oldKeys[id]?.key)
+        }
+        precondition(keys.items["first"]?.key != keys.items["second"]?.key)
+        try await c.restore()
+        precondition(keys.items == ["first": backup] && !CloudSignalingPreference.isEnabled())
+        PairedAndroidDeviceStore.current = []
+        push.apis = []
+        try await c.install(qr, beforePairing: true)
+        try await c.setWake(true)
+        wire.failWake = true
+        wire.failRevoke = true
+        await rejects { try await c.replace(next, from: c.active!.deviceID) }
+        try await c.resumeReplacement(undo: true)
+        precondition(c.active?.origin == qr.origin && c.active?.wake?.retiring == true)
+        wire.failWake = false
+        wire.failRevoke = false
+        try await c.replace(next, from: c.active!.deviceID)
+        precondition(c.active?.origin == next.origin && c.active?.agents == [])
+        try await c.restore()
+        print("Private Relay replacement passed: blocked, stale, old client, multi-phone ACK loss, undo, fresh keys, restore, unpaired")
+    }
+
+    @MainActor static func checkGateway(_ c: PrivateRelayController) async throws {
+        let client = PrivateRelayClient(), wire = RelayEgressGate.shared
+        let host = "https://self.example", build = c.officialGateway
+        let proofCount = DCDevice.current.generated
+        func run(_ expected: PrivateRelayClient.GatewayCheck, _ pin: String?, _ calls: [String]) async throws {
+            let before = wire.requests.count
+            let result = try await client.checkGateway(pinned: pin, origin: host, bundle: Bundle.main.bundleIdentifier)
+            precondition(result == expected && Array(wire.requests.dropFirst(before)) == calls)
+        }
+        try await run(.missing, nil, [])
+        try await run(.missing, "http://insecure.example", [])
+        try await run(.mismatch, host, [])
+        wire.advertised = ""
+        try await run(.notAdvertised, build, ["/healthz"])
+        wire.advertised = "https://untrusted.example"
+        try await run(.mismatch, build, ["/healthz"])
+        wire.advertised = "https://wake.example"
+        wire.gatewayCode = 503
+        try await run(.unavailable, build, ["/healthz","wake/healthz"])
+        wire.gatewayCode = 200
+        try await run(.reachable, build, ["/healthz","wake/healthz"])
+        precondition(proofCount == DCDevice.current.generated && !c.isSelected)
+        print("Private Relay gateway diagnostics passed: pinned addresses, anonymous GET only, mismatch, service unavailable")
+    }
+
+    @MainActor static func checkIndependentServices(_ c: PrivateRelayController) async throws {
+        let wire = RelayEgressGate.shared, push = VoIPPushController.shared
+        let original = push.privateWakeTokens, proofs = DCDevice.current.generated
+        let host = "https://self.example", gateway = "https://wake.example"
+        let start = wire.requests.count
+        wire.isBlocked = true
+        let blocked = try await c.checkWakeService()
+        precondition(blocked.service == .blocked && wire.requests.count == start)
+        wire.isBlocked = false
+        push.privateWakeTokens = nil
+        DCDevice.current.isSupported = false
+        wire.failRelayHealth = true
+        await rejects { _ = try await PrivateRelayClient().health(host) }
+        let independent = try await c.checkWakeService()
+        precondition(independent.service == .reachable && independent.device.contains("未齐"))
+        precondition(independent.device.contains("不支持") && wire.gatewayCalls.last?.absoluteString == gateway + "/v1/wake/healthz")
+        precondition(Array(wire.requests.dropFirst(start)) == ["/healthz", "wake/healthz"])
+        wire.failRelayHealth = false
+        wire.gatewayService = "airsim-push-relay"
+        let wrong = try await c.checkWakeService()
+        precondition(wrong.service == .wrongService)
+        wire.gatewayService = "airsim-wake"
+        wire.gatewayCode = 503
+        let down = try await c.checkWakeService()
+        precondition(down.service == .unavailable)
+        let calls = wire.gatewayCalls.count
+        wire.advertised = "https://untrusted.example"
+        let relay = try await PrivateRelayClient().health(host)
+        precondition(relay.version == "0.2.1" && relay.wakeAgreement(pinned: gateway).contains("不匹配"))
+        precondition(!relay.wakeAgreement(pinned: gateway).contains("untrusted"))
+        precondition(relay.wakeAddressMismatch(pinned: gateway))
+        wire.advertised = "https://wake.example:18444"
+        let sameHost = try await PrivateRelayClient().health(host)
+        let disagreement = sameHost.wakeAgreement(pinned: "https://wake.example")
+        precondition(disagreement.contains("不匹配") && disagreement.contains("443") && disagreement.contains("18444"))
+        precondition(!sameHost.wakeAddressMismatch(pinned: "https://wake.example:18444"))
+        precondition(!sameHost.wakeAddressMismatch(pinned: nil))
+        wire.advertised = "https://wake.example:18444/path?secret"
+        let invalidHost = try await PrivateRelayClient().health(host)
+        let notice = invalidHost.wakeAgreement(pinned: "https://wake.example")
+        precondition(!notice.contains("secret") && !notice.contains("18444"))
+        wire.advertised = ""
+        let off = try await PrivateRelayClient().health(host)
+        precondition(off.wakeAgreement(pinned: gateway).contains("未配置"))
+        wire.advertised = gateway
+        let matching = try await PrivateRelayClient().health(host)
+        precondition(matching.wakeAgreement(pinned: gateway).contains("一致"))
+        precondition(wire.gatewayCalls.count == calls && DCDevice.current.generated == proofs)
+        wire.gatewayCode = 200
+        DCDevice.current.isSupported = true
+        push.privateWakeTokens = original
+        print("Independent cloud diagnostics passed: separate hosts, either offline, wrong service, no tokens, local-only, no enrollment")
+    }
+
+    @MainActor static func checkCustomGateway(_ qr: PrivateRelayInvite) async throws {
+        let wire = RelayEgressGate.shared, push = VoIPPushController.shared
+        let original = "https://wake.example", custom = "https://custom.example:9443"
+        let initialRequests = wire.requests.count
+        let proofs = DCDevice.current.generated
+        let gatewayRequests = wire.gatewayCalls.count
+        UIApplication.shared.applicationState = .background
+        Bundle.builtInGateway = nil
+        let first = PrivateRelayController.relaunchedForTest()
+        precondition(first.gatewayLoaded && first.wakeGateway == nil && !first.hasWakeGateway)
+        for invalid in ["http://wake.example", "https://standard.example:0/", "wake.example/path"] {
+            await rejects { try await first.changeWakeGateway(invalid, for: nil) }
+        }
+        wire.isBlocked = true
+        await rejects { try await first.changeWakeGateway(custom, for: nil) }
+        wire.isBlocked = false
+        push.busy = true
+        await rejects { try await first.changeWakeGateway(custom, for: nil) }
+        push.busy = false
+        PrivateRelayVault.rejectGatewaySave = true
+        await rejects { try await first.changeWakeGateway(custom, for: nil) }
+        PrivateRelayVault.rejectGatewaySave = false
+        precondition(first.wakeGateway == nil && PrivateRelayVault.savedGateway == nil)
+        try await first.changeWakeGateway(" HTTPS://Custom.Example:9443/ ", for: nil)
+        precondition(first.wakeGateway == custom && PrivateRelayVault.savedGateway == custom)
+        precondition(PrivateRelayController.relaunchedForTest().wakeGateway == custom)
+        try await first.changeWakeGateway(nil, for: nil)
+        precondition(first.wakeGateway == nil && PrivateRelayVault.savedGateway == nil)
+        try await first.changeWakeGateway(custom, for: nil)
+        Bundle.builtInGateway = original
+        PrivateRelayVault.locked = true
+        let app = PrivateRelayController.relaunchedForTest()
+        precondition(!app.gatewayLoaded && app.wakeGateway == nil)
+        await rejects { try await app.changeWakeGateway(nil, for: nil) }
+        PrivateRelayVault.locked = false
+        app.foregroundChanged()
+        precondition(app.gatewayLoaded && app.wakeGateway == custom && app.officialGateway == original)
+        precondition(app.isGateway(original) && app.isGateway(custom) && !app.isGateway(qr.origin))
+        precondition(wire.requests.count == initialRequests && DCDevice.current.generated == proofs)
+
+        try await app.install(qr, beforePairing: true)
+        let id = app.active!.deviceID
+        precondition(app.active?.wake == nil && app.wakeGateway == custom)
+        await rejects { try await app.changeWakeGateway(qr.origin, for: id) }
+        // The operator can host both services at the ordinary Relay's HTTPS origin.
+        // This never changes or enrolls at the user's own QR Relay.
+        try await app.changeWakeGateway("https://standard.example:443/", for: id)
+        precondition(app.wakeGateway == push.standardRelayURL() && app.active?.origin == qr.origin)
+        Bundle.builtInGateway = push.standardRelayURL()
+        try await app.changeWakeGateway(nil, for: id)
+        precondition(app.wakeGateway == push.standardRelayURL() && app.customGateway == nil)
+        precondition(!app.conflictsWithPrivateRelay(push.standardRelayURL()))
+        precondition(app.active?.wake == nil && wire.gatewayCalls.count == gatewayRequests)
+        Bundle.builtInGateway = original
+        try await app.changeWakeGateway(custom, for: id)
+        await rejects { try await app.changeWakeGateway(nil, for: "stale-device") }
+        wire.advertised = original
+        do {
+            try await app.setWake(true)
+            preconditionFailure("Server advertisement must not replace the user's pin")
+        } catch PrivateRelayError.gatewayMismatch {}
+        precondition(wire.gatewayCalls.count == gatewayRequests && DCDevice.current.generated == proofs)
+        wire.advertised = custom
+        let status = try await PrivateRelayClient().checkGateway(pinned: app.wakeGateway, origin: qr.origin,
+                                                                 bundle: Bundle.main.bundleIdentifier)
+        precondition(status == .reachable && DCDevice.current.generated == proofs)
+        precondition(wire.gatewayCalls.last?.absoluteString == custom + "/v1/wake/healthz")
+        try await app.setWake(true)
+        let grant = app.active!.wake!
+        precondition(grant.gateway == custom && app.active?.wakeEnabled == true)
+        precondition(wire.gatewayCalls.last?.absoluteString == custom + "/v1/wake/enroll")
+        let beforeEdit = wire.requests.count
+        try await app.changeWakeGateway("CUSTOM.example:9443/", for: id)
+        precondition(app.active?.wake == grant && wire.requests.count == beforeEdit)
+
+        // If neither side acknowledges the stop, don't commit the new address.
+        wire.failWake = true
+        wire.failRevoke = true
+        await rejects { try await app.changeWakeGateway(nil, for: id) }
+        precondition(app.active?.wake?.retiring == true && app.wakeGateway == custom)
+        precondition(PrivateRelayVault.savedGateway == custom && !app.hasDeferredRevocations)
+        wire.failWake = false
+        try await app.changeWakeGateway(nil, for: id)
+        precondition(app.wakeGateway == original && app.customGateway == nil && app.active?.wake == nil)
+        precondition(app.hasDeferredRevocations && PrivateRelayVault.queue.map(\.gateway) == [custom])
+        precondition(wire.gatewayCalls.last?.absoluteString == custom + "/v1/wake/revoke")
+        wire.advertised = original
+        try await app.setWake(true)
+        let replacement = app.active!.wake!
+        precondition(replacement.gateway == original && replacement.route != grant.route &&
+                     replacement.ticket != grant.ticket && replacement.owner != grant.owner)
+        wire.failRevoke = false
+        try await app.retryRevocations()
+        precondition(wire.gatewayCalls.last?.absoluteString == custom + "/v1/wake/revoke")
+        precondition(app.active?.wake == replacement && !app.hasDeferredRevocations)
+        try await app.changeWakeGateway(custom, for: id)
+        precondition(wire.gatewayCalls.last?.absoluteString == original + "/v1/wake/revoke")
+        precondition(app.wakeGateway == custom && app.active?.wake == nil && !app.hasDeferredRevocations)
+        try await app.changeWakeGateway(nil, for: id)
+        try await app.setWake(true)
+        let oldGrant = app.active!.wake!
+        let enrolled = wire.gatewayCalls.count
+        // An upgrade that replaces the built-in test default must not transfer
+        // existing grants or silently send enrollment credentials elsewhere.
+        Bundle.builtInGateway = push.standardRelayURL()
+        let upgraded = PrivateRelayController.relaunchedForTest()
+        precondition(upgraded.wakeStatus == .unavailable && upgraded.active?.wake == oldGrant)
+        precondition(upgraded.wakeGateway == push.standardRelayURL() && wire.gatewayCalls.count == enrolled)
+        await rejects { try await upgraded.setWake(true) }
+        try await upgraded.setWake(false)
+        precondition(wire.gatewayCalls.last?.absoluteString == original + "/v1/wake/revoke")
+        wire.advertised = push.standardRelayURL()
+        try await upgraded.setWake(true)
+        precondition(upgraded.active?.wake?.gateway == push.standardRelayURL())
+        precondition(upgraded.active?.wake?.route != oldGrant.route)
+        precondition(wire.gatewayCalls.suffix(2).map(\.absoluteString) ==
+                     ["/v1/wake/healthz", "/v1/wake/enroll"].map { push.standardRelayURL() + $0 })
+        try await upgraded.restore()
+        precondition(wire.gatewayCalls.last?.absoluteString == push.standardRelayURL() + "/v1/wake/revoke")
+        precondition(PrivateRelayVault.savedGateway == nil && !upgraded.isSelected)
+        Bundle.builtInGateway = original
+        wire.advertised = original
+        print("Built-in wake migration passed: old grant stays pinned until revoked, shared HTTPS requires a fresh opt-in")
+        print("Custom wake gateway passed: pre-scan, restart, locked storage, mismatch, opt-in, rotation, deferred revoke and reset")
     }
 
     @MainActor static func main() async throws {
@@ -332,5 +685,9 @@ struct PrivateRelayLifecycleChecks {
         try await c.retryRevocations()
         precondition(!c.hasDeferredRevocations && PrivateRelayVault.queue.isEmpty && wire.requests.last == "/v1/wake/revoke")
         print("PrivateRelayLifecycleChecks passed: blocked states, lost ACK, retry, two agents, wake rollback, restore and setup before pairing")
+        try await checkGateway(c)
+        try await checkIndependentServices(c)
+        try await checkReplacement(c, qr)
+        try await checkCustomGateway(qr)
     }
 }

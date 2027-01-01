@@ -46,7 +46,8 @@ https://t.me/+TRDazm-qnXlhNGRl
 
 | 想做什么 | 操作方法 |
 | --- | --- |
-| 自建 Relay 并扫码配置 | 在 iPhone 的「云端 Relay」复制 AI 部署提示词或按[部署指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md)手动启动。用 iPhone 扫服务器二维码，再通过同一 Wi-Fi 同步到安卓。 |
+| 查看 iPhone 新功能 | 点开条目查看用法。可在「设置 → 支持 → 关于 AirSIM → 当前版本更新内容」重看，或在「支持 → 赞助 AirSIM」查看自愿赞助方式。[新功能页与赞助](docs/app-updates.md#iphone-新功能页与赞助) |
+| 自建 Relay 并扫码配置 | 在 iPhone「设置 → 设备 → 云端 Relay」点「复制提示词」，粘贴给能操作服务器的 AI。部署后在「服务器配置」扫码，同网同步安卓。[纯文本提示词](push-relay-worker/self-hosted/DEPLOY-PROMPT.txt) · [操作指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md) |
 | 查看安卓通话进度 | 在「状态」点「通话诊断」，或进「调试」对照当前通话与上一通，查看 N1–N9 节点并导出日志。[检测说明](docs/android-agent-audio-detection.md) |
 | 快速配对 | 两端使用更新后的源码构建，连接同一 Wi-Fi 或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。选择相同的临时编号，核对两端的六位数字后分别确认。[靠近配对步骤](docs/nearby-pairing.md) |
 | 排查发现失败 | 允许 iPhone 访问本地网络，检查热点或路由器是否开启客户端隔离。蓝牙只辅助发现，VoWLAN 仍需要可达的局域网。也可使用[手动地址配对](docs/manual-ip-pairing.md)。 |
@@ -187,7 +188,11 @@ open iOS/AirSIM.xcodeproj
 
 ### 5. 可选的云端连接
 
-**扫码版**　准备好同一份 `tether` 源码、Docker 和一个解析到服务器的域名。下例适用于公网 TCP 80、443 空闲的服务器。请替换域名，并将 `ALLOWED_BUNDLE_ID` 改成 iPhone 主 App 的实际标识。
+**用 AI 部署扫码版**　在 iPhone「设置 → 设备 → 云端 Relay → AI 一键部署自建 Relay」点「复制提示词」。把全文粘贴给已有服务器操作权限的 AI，等它检查并部署，再在自己的终端查看二维码。可选填域名或固定公网 IPv4，留空时由 AI 确认地址。默认不启用官方唤醒。
+
+[直接复制默认提示词](push-relay-worker/self-hosted/DEPLOY-PROMPT.txt)适用于主 App 标识 `com.eric3u.airsim`。自签用户优先从 App 复制，自动带入实际标识。不要向 AI 发送登录密码、私钥或二维码。
+
+**手动部署扫码版**　准备好同一份 `tether` 源码、Docker 和一个解析到服务器的域名。下例适用于公网 TCP 80、443 空闲的服务器。请替换域名，并将 `ALLOWED_BUNDLE_ID` 改成 iPhone 主 App 的实际标识。
 
 ```sh
 cd push-relay-worker/self-hosted
@@ -195,7 +200,9 @@ ALLOWED_BUNDLE_ID=org.example.airsim ./start.sh relay.example.com
 ./start.sh status
 ```
 
-在可信终端查看启动时生成的二维码，或执行 `./start.sh pair` 取得新码。5 分钟内在 iPhone「设置 → 设备 → 云端 Relay」扫码，确认地址。在同一 Wi-Fi 同步已配对的安卓，或选择稍后添加设备。先测试前台收信和通话，再按需开启官方唤醒。
+在可信终端查看启动时生成的二维码，或执行 `./start.sh pair` 取得新码。5 分钟内在 iPhone「设置 → 设备 → 云端 Relay → 服务器配置」扫码，确认地址。在同一 Wi-Fi 同步已配对的安卓，或选择稍后添加设备。先测试前台收信和通话，再按需开启唤醒。
+
+**两项自检**　在「云端连接自检」分别查看自建 Relay 和官方唤醒网关的主机、端口与检查结果。用户只需部署自己的中继。官方唤醒由开发者维护，可与官方普通 Relay 共用 443。手机默认使用内置的生产地址，也可在「服务器配置 → 编辑唤醒网关」手动指定兼容网关。确认它与自建 Relay 的 `WAKE_GATEWAY_URL` 相同后再开启唤醒。Apple 私钥只放在网关侧。详见[唤醒与验收](push-relay-worker/self-hosted/PRIVATE-RELAY.md#3-选择是否需要官方唤醒)。
 
 已有反向代理、只有公网 IPv4、需要切换或恢复原服务器时，见[自建 Relay 操作指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md)。不要将一次性配置链接发给 AI 助手。
 

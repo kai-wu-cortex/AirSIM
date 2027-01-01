@@ -89,7 +89,7 @@ private struct DeviceInfoPreview: ViewModifier {
 
 /// A read-only view of the same device-scoped telemetry as the dialer.
 /// Opening the card must never reconnect, change the binding or choose a SIM.
-private struct DeviceInfoCard: View {
+struct DeviceInfoCard: View {
     let deviceID: String
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss

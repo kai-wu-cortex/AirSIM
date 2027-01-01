@@ -1145,6 +1145,62 @@ final class SMSNavigationUITests: XCTestCase {
 
 final class SettingsJourneyUITests: XCTestCase {
     #if targetEnvironment(simulator)
+    @MainActor func testWhatsNewLaunchAndOptionalSheets() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_WHATS_NEW"] = "1"
+        app.launch()
+        defer { app.terminate() }
+
+        func tap(_ id: String) {
+            let button = app.buttons[id].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 10), id)
+            for _ in 0..<4 where !button.isHittable { app.swipeUp() }
+            XCTAssertTrue(button.isHittable, id)
+            button.tap()
+        }
+        tap("onboarding.relay")
+        XCTAssertTrue(app.staticTexts["onboarding.relay.detail"].waitForExistence(timeout: 3))
+        tap("onboarding.checks")
+        XCTAssertTrue(app.staticTexts["onboarding.checks.detail"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["onboarding.relay.detail"].waitForNonExistence(timeout: 3))
+        tap("onboarding.sms")
+        XCTAssertTrue(app.staticTexts["onboarding.sms.detail"].waitForExistence(timeout: 3))
+        tap("onboarding.island")
+        XCTAssertTrue(app.staticTexts["onboarding.island.detail"].waitForExistence(timeout: 3))
+        tap("onboarding.island")
+        XCTAssertTrue(app.staticTexts["onboarding.island.detail"].waitForNonExistence(timeout: 3))
+        tap("onboarding.androidDownload")
+        XCTAssertTrue(app.navigationBars["安卓下载与更新"].waitForExistence(timeout: 4))
+        tap("onboarding.sheet.done")
+        tap("onboarding.sponsor")
+        assertSponsorVisible(in: app)
+        tap("onboarding.sheet.done")
+        tap("onboarding.continue")
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 8))
+        app.buttons["设置"].tap()
+        open("about", in: app)
+        tap("settings.whatsNew")
+        tap("onboarding.close")
+        XCTAssertTrue(app.buttons["settings.whatsNew"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testSponsorAccessibleFromSupportWithoutPhotosPermission() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        open("sponsor", in: app)
+        assertSponsorVisible(in: app)
+    }
+
+    @MainActor private func assertSponsorVisible(in app: XCUIApplication) {
+        XCTAssertTrue(app.images["sponsor.code"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sponsor.save"].exists)
+        XCTAssertTrue(app.buttons["sponsor.share"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
     // A clipboard-writing test must never replace a tester's clipboard on a live phone.
     @MainActor func testRelayPromptCopiesFromPreviewAndExpandsWithoutStartingSetup() {
         let app = launchSettings()
@@ -1177,6 +1233,51 @@ final class SettingsJourneyUITests: XCTestCase {
             abs(text.frame.height - height) <= 1
         }, object: text)
         XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 10), .completed)
+    }
+
+    @MainActor func testRelayPromptOptionalHostDoesNotApplyConfiguration() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        open("relay", in: app)
+        let copy = app.buttons["relay.private.prompt.copy"]
+        for _ in 0..<6 where !copy.isHittable { app.swipeUp() }
+        XCTAssertTrue(copy.isHittable)
+        let options = app.buttons["指定部署参数（可选）"]
+        XCTAssertTrue(options.isHittable)
+        options.tap()
+        let field = app.textFields["relay.private.prompt.address"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.tap()
+        field.typeText("relay.example")
+        XCTAssertTrue(copy.exists)
+        field.typeText("/path")
+        XCTAssertTrue(app.staticTexts["relay.private.prompt.invalid"].waitForExistence(timeout: 2))
+        XCTAssertFalse(copy.exists)
+        XCTAssertFalse(app.buttons["relay.private.apply"].exists)
+    }
+
+    @MainActor func testCustomGatewayEditorValidatesAndCancelsWithoutChangingSettings() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        open("relay", in: app)
+        let edit = app.buttons["relay.private.gateway.edit"]
+        for _ in 0..<10 where !edit.isHittable { app.swipeUp() }
+        XCTAssertTrue(edit.isHittable)
+        edit.tap()
+        let control = app.segmentedControls["relay.gateway.source"]
+        XCTAssertTrue(control.waitForExistence(timeout: 4))
+        control.buttons["自定义"].tap()
+        let field = app.textFields["relay.gateway.address"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.tap()
+        field.typeText("https://wake.example:9443")
+        let save = app.buttons["relay.gateway.save"]
+        XCTAssertTrue(save.isEnabled)
+        field.typeText("/healthz")
+        XCTAssertFalse(save.isEnabled)
+        app.buttons["relay.gateway.cancel"].tap()
+        XCTAssertTrue(edit.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts["https://wake.example:9443"].exists)
     }
     #endif
 
@@ -1245,7 +1346,7 @@ final class SettingsJourneyUITests: XCTestCase {
         let row = app.buttons["settings.link.\(id)"]
         if UIDevice.current.userInterfaceIdiom == .phone,
            let section = ["connections": "设备", "calls": "通信", "widgets": "外观",
-                          "preferences": "外观", "help": "支持", "about": "支持"][id],
+                          "preferences": "外观", "help": "支持", "about": "支持", "sponsor": "支持"][id],
            !app.buttons[section].isSelected {
             app.buttons[section].tap()
         }
@@ -1383,6 +1484,8 @@ final class SettingsJourneyUITests: XCTestCase {
         let run = app.buttons["运行云端模式自检"]
         XCTAssertTrue(run.waitForExistence(timeout: 3))
         XCTAssertTrue(run.isEnabled)
+        XCTAssertTrue(app.buttons["cloudCheck.wake.run"].exists)
+        XCTAssertTrue(app.buttons["cloudCheck.relay.run"].exists)
         // No live Relay request, call, SMS or feedback upload in this test.
     }
 }

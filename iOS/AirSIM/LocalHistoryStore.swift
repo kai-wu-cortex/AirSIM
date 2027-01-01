@@ -101,6 +101,7 @@ final class LocalHistoryStore {
             var chosen = preferOld ? old : record
             let evidence = preferOld ? record : old
             chosen.connectedAt = chosen.connectedAt ?? evidence.connectedAt
+            if chosen.isTerminal, evidence.endedWithBearerFailure { chosen.carrierResourceUnavailable = true }
             if chosen.physicalSIMSlotIndex == nil { chosen.slotIndex = evidence.physicalSIMSlotIndex }
             chosen.slotID = chosen.slotID ?? evidence.slotID
             if chosen.direction == "incoming", chosen.connectedAt != nil { chosen.missed = false }

@@ -417,6 +417,8 @@ extension CloudSelfTestStepState {
 struct CloudSelfTestReport: Equatable, Sendable {
     var steps: [CloudSelfTestStep]
     var completedAt: Date?
+    var wakeAgreement: String?
+    var wakeAddressMismatch = false
 
     static let initial = CloudSelfTestReport(
         steps: [
@@ -1248,6 +1250,10 @@ final class VoIPPushController: NSObject {
 
     func configuredRelayURL() -> String {
         if PrivateRelayController.shared.isSelected { return PrivateRelayController.shared.active?.origin ?? "" }
+        return standardRelayURL()
+    }
+
+    func standardRelayURL() -> String {
         return RelayConfiguration.effectiveURL(
             stored: UserDefaults.standard.string(forKey: Keys.relayURL),
             buildSetting: Bundle.main.object(forInfoDictionaryKey: "AirSIMPushRelayURL") as? String,
@@ -1420,13 +1426,14 @@ final class VoIPPushController: NSObject {
             return report
         }
 
-        report.update(.configuration, state: .running, detail: "设备身份 · PushKit/通知 Token · Relay URL")
+        report.update(.configuration, state: .running, detail: PrivateRelayController.shared.isSelected
+                      ? "设备身份 · 自建 Relay 地址" : "设备身份 · PushKit/通知 Token · Relay URL")
         onUpdate(report)
         let readiness = registrationReadiness()
         var missing: [String] = []
         if !readiness.relayURLReady { missing.append("Relay HTTPS 地址无效") }
         if !readiness.deviceIdentityReady { missing.append("设备身份未生成") }
-        if !PrivateRelayController.shared.isSelected || PrivateRelayController.shared.active?.wakeEnabled == true {
+        if !PrivateRelayController.shared.isSelected {
             if !readiness.voIPTokenReady { missing.append("PushKit token 未就绪") }
             if !readiness.alertTokenReady { missing.append("通知 token 未就绪") }
         }
@@ -1443,10 +1450,10 @@ final class VoIPPushController: NSObject {
             "通知Token=\(readiness.alertTokenReady ? "就绪" : "缺失")",
         ].joined(separator: "\n")
         if registration.privateRelay {
-            configDetail = "自建 Relay · " + (PrivateRelayController.shared.active?.wakeEnabled == true ? "官方唤醒已开启" : "前台收取")
+            configDetail = "自建 Relay · 设备身份已就绪"
         }
-        if let host = URL(string: registration.relayURL)?.host {
-            configDetail += "\nRelay=\(host)"
+        if let address = PrivateRelayFormat.diagnosticAddress(registration.relayURL) {
+            configDetail += "\nRelay=\(address)"
         }
         report.update(.configuration, state: .passed, detail: configDetail)
         onUpdate(report)
@@ -1454,8 +1461,10 @@ final class VoIPPushController: NSObject {
         report.update(.relayIdentity, state: .running, detail: "验证 AirSIM Relay 服务身份")
         onUpdate(report)
         do {
-            let version = try await fetchRelayHealthVersion(registration: registration)
-            report.update(.relayIdentity, state: .passed, detail: "airsim-push-relay · v\(version)")
+            let health = try await fetchRelayHealth(registration: registration)
+            report.wakeAgreement = health.wakeAgreement
+            report.wakeAddressMismatch = health.wakeAddressMismatch
+            report.update(.relayIdentity, state: .passed, detail: "airsim-push-relay · v\(health.version)")
             onUpdate(report)
         } catch {
             report.fail(.relayIdentity, detail: "Relay 不可达或服务身份不匹配：\(error.localizedDescription)")
@@ -1796,11 +1805,12 @@ final class VoIPPushController: NSObject {
     /// 验证当前 iPhone 到 Relay 的 HTTPS 控制面，不携带设备密钥。
     func relayHealthReachable() async -> Bool {
         guard let registration = currentRegistration(),
-              (try? await fetchRelayHealthVersion(registration: registration)) != nil else { return false }
+              (try? await fetchRelayHealth(registration: registration)) != nil else { return false }
         return true
     }
 
-    private func fetchRelayHealthVersion(registration: AgentPushRegistration) async throws -> String {
+    private func fetchRelayHealth(registration: AgentPushRegistration) async throws
+        -> (version: String, wakeAgreement: String?, wakeAddressMismatch: Bool) {
         guard let url = RelayEndpoint.url(base: registration.relayURL, path: "healthz") else {
             throw CloudAgentStatusError.invalidRelayURL
         }
@@ -1810,10 +1820,17 @@ final class VoIPPushController: NSObject {
         var lastError: Error?
         for attempt in 1...3 {
             do {
-                return try await fetchRelayHealthVersionOnce(url: url)
+                try Task.checkCancellation()
+                if registration.privateRelay {
+                    let health = try await PrivateRelayClient().health(registration.relayURL, bundle: registration.bundleID)
+                    guard let version = health.version, !version.isEmpty else { throw CloudAgentStatusError.invalidResponse }
+                    let pinned = PrivateRelayController.shared.wakeGateway
+                    return (version, health.wakeAgreement(pinned: pinned), health.wakeAddressMismatch(pinned: pinned))
+                }
+                return (try await fetchRelayHealthVersionOnce(url: url), nil, false)
             } catch {
                 lastError = error
-                if attempt < 3 { try? await Task.sleep(for: .milliseconds(300 * attempt)) }
+                if attempt < 3 { try await Task.sleep(for: .milliseconds(300 * attempt)) }
             }
         }
         throw lastError ?? CloudAgentStatusError.invalidResponse

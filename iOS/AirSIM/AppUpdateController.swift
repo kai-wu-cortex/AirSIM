@@ -47,7 +47,7 @@ final class AppUpdateController: ObservableObject {
         self.permitsExternalUpdates = permitsExternalUpdates
         self.fetchAndroid = fetchAndroid
         androidRemindersEnabled = defaults.object(forKey: "airsim.android-update.reminders") as? Bool ?? true
-        needsNotes = AppReleasePolicy.needsNotes(installed: "\(installed)#\(build)",
+        needsNotes = AppReleasePolicy.needsNotes(installed: Self.notesID(installed, build),
             seen: defaults.string(forKey: "airsim.app-update.notes-seen"))
         if let data = defaults.data(forKey: "airsim.android-update.cached-release"),
            let release = try? JSONDecoder().decode(AppRelease.self, from: data),
@@ -111,8 +111,14 @@ final class AppUpdateController: ObservableObject {
         }
     }
 
+    // This overview replaces the old carousel, including on development
+    // installs that still share the previous marketing and build versions.
+    private static func notesID(_ version: String, _ build: Int) -> String {
+        "\(version)#\(build)#overview"
+    }
+
     func acknowledgeNotes() {
-        defaults.set("\(installed)#\(build)", forKey: "airsim.app-update.notes-seen")
+        defaults.set(Self.notesID(installed, build), forKey: "airsim.app-update.notes-seen")
         needsNotes = false
     }
     func acknowledgeUpdate(_ candidate: AppUpdateCandidate) {

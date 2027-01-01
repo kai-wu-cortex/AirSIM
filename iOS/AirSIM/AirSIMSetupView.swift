@@ -524,7 +524,7 @@ enum AirSIMSettingsPage: Hashable, Identifiable {
     case status, network, prefixes, bluetooth, bluetoothPair, bluetoothStatus, relay, tls, tlsGuide
     case calls, background, forwarding, widgets, order, widgetGuide, islandGuide
     case preferences, accessibility, help, diagnostics, localCheck, cloudCheck, permissions
-    case logs, feedback, feedbackPreview, guide, networkGuide, about, androidDownload
+    case logs, feedback, feedbackPreview, guide, networkGuide, about, androidDownload, sponsor
 
     var id: String {
         switch self {
@@ -575,6 +575,7 @@ enum AirSIMSettingsPage: Hashable, Identifiable {
         case .networkGuide: return "连接准备与排障"
         case .about: return "关于 AirSIM"
         case .androidDownload: return "安卓下载与更新"
+        case .sponsor: return "赞助 AirSIM"
         }
     }
 }
@@ -834,6 +835,7 @@ private struct AirSIMSettingsHomeContent: View, Equatable {
                     AirSIMSettingsLink(page: .androidDownload, icon: "arrow.down",
                                        detail: L10n.t("Standalone · GitHub 正式版本"), tile: .teal)
                     if section == nil { AirSIMSettingsLink(page: .help, icon: "stethoscope", tile: .blue) }
+                    AirSIMSettingsLink(page: .sponsor, icon: "heart.fill", tile: .pink)
                     AirSIMSettingsLink(page: .about, icon: "info", detail: snapshot.version, tile: .gray)
                 }
             }
@@ -902,6 +904,7 @@ struct AirSIMSettingsView: View {
     @AppStorage(CloudAudioBufferPolicy.millisecondsKey) private var cloudAudioBufferMilliseconds = 720
     @AppStorage(BackgroundStandbyPreference.key) private var backgroundStandbyEnabled = false
     @AppStorage(LiveActivityVisibilityPreference.key) private var liveActivityEnabled = true
+    @AppStorage(LiveActivityVisibilityPreference.lastShortcutRenewalKey) private var lastIslandRenewal = 0.0
     @AppStorage(LiveActivitySIMNumberPreference.key, store: LiveActivitySIMNumberPreference.defaults)
     private var liveActivitySIMNumbersEnabled = false
     @AppStorage(LiveActivityNumberPrivacyPreference.key, store: LiveActivitySIMNumberPreference.defaults)
@@ -923,6 +926,8 @@ struct AirSIMSettingsView: View {
     @State private var selfTestPhase: SelfTestPhase = .idle
     @State private var selfTestReport: CloudSelfTestReport?
     @State private var selfTestTask: Task<Void, Never>?
+    @State private var wakeSelfTest: PrivateRelayController.WakeReport?
+    @State private var wakeSelfTestTask: Task<Void, Never>?
     @State private var deletingEndpoint: (agentID: String, endpoint: VoWLANPairingRecord.Endpoint)?
     @State private var endpointDeletionError: String?
     @State private var deletingDevice: AndroidAgentPresentation?
@@ -1026,10 +1031,13 @@ struct AirSIMSettingsView: View {
         } message: { _ in
             Text("清除本机配对和缓存，不删除手机系统短信与通话记录。重新使用需要配对；离线设备上的远端凭据不会自动撤销。")
         }
+        .onChange(of: privateRelay.wakeGateway) { _ in resetCloudChecks() }
         .onDisappear {
             updateViewVisible = false
             selfTestTask?.cancel()
             selfTestTask = nil
+            wakeSelfTestTask?.cancel()
+            wakeSelfTestTask = nil
             if selfTestPhase == .running { selfTestPhase = .idle }
         }
     }
@@ -1046,6 +1054,7 @@ struct AirSIMSettingsView: View {
         case .forwarding: NotificationForwardingView()
         case .logs: AgentVerboseTraceView(api: model.verboseDiagnosticsAPI)
         case .androidDownload: AndroidStandaloneDownloadView(updates: appUpdates)
+        case .sponsor: SponsorView()
         default: settingsForm(page)
         }
     }
@@ -1284,7 +1293,8 @@ struct AirSIMSettingsView: View {
             guideSection("添加小组件", steps: ["长按主屏幕空白处，选择编辑 → 添加小组件。", "搜索 AirSIM，选取尺寸并添加。", "大尺寸的最近通话和短信每栏最多显示 5 条；中尺寸按空间显示摘要。", "设备与模式按钮可在小组件内切换；记录入口打开对应内容。"])
             Section { Text("小组件展示最近同步的信息，更新频率由系统调度。配对数据与未读角标需要打开 App 同步。"); link(.order, "arrow.up.arrow.down") }
         case .islandGuide:
-            guideSection("灵动岛与锁屏", steps: ["开启“显示灵动岛”后展示设备状态。", "系统会限制实时活动持续时间，到期不代表设备离线。", "回到 AirSIM 前台会恢复展示；来电 PushKit／CallKit 链路独立于实时活动。"])
+            guideSection("灵动岛与锁屏", steps: ["开启“显示灵动岛”后展示设备状态。", "每次实时活动最长显示 8 小时。到期后打开 AirSIM 或运行“开启灵动岛”即可恢复。", "来电和短信推送独立于实时活动。"])
+            guideSection("用快捷指令定时续期", steps: ["在“快捷指令”中添加每天定时的个人自动化，选择 AirSIM 的“开启灵动岛”。", "建议每天 0 点、6 点、12 点、18 点各运行一次，选择“立即运行”。无需先关闭灵动岛。", "在“灵动岛与小组件”查看上次成功续期的时间。若要长期关闭，请同时停用定时自动化。"])
             Section { Text("不要把后台保活或实时活动当作强制退出 App 后必定收到来电的保证。") }
         case .accessibility:
             Section {
@@ -1415,8 +1425,7 @@ struct AirSIMSettingsView: View {
                 model.setCloudSignalingEnabled(true)
             }, didChange: {
                 relayURL = VoIPPushController.shared.configuredRelayURL()
-                selfTestTask?.cancel(); selfTestReport = nil; selfTestPhase = .idle
-                diagnosticCloudOnline = nil
+                resetCloudChecks()
                 message = nil
                 Task { await model.refreshCloudStatusForDiagnostics() }
             })
@@ -1429,6 +1438,8 @@ struct AirSIMSettingsView: View {
                 Button(relaySaving ? "正在保存…" : "保存 Relay 地址") { saveRelay() }
                     .disabled(pureLocalEnabled || updateCallBusy || relaySaving)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            } header: {
+                Text("普通 Relay")
             } footer: {
                 Text(pureLocalEnabled ? "纯本地模式已阻止 Relay，请先关闭纯本地模式。" : "保存地址与设备注册是不同步骤。当前未使用云端通话，也可手动自检。")
             }
@@ -1517,16 +1528,24 @@ struct AirSIMSettingsView: View {
             if let origin = URLComponents(string: value), origin.scheme?.lowercased() == "https",
                let host = origin.host?.lowercased() {
                 let base = "https://" + host + (origin.port.flatMap { $0 == 443 ? nil : ":\($0)" } ?? "")
-                if (try? await PrivateRelayClient().health(base)) != nil {
+                switch await PrivateRelayClient().relayService(base) {
+                case .privateRelay:
                     message = "这台自建 Relay 需要一次性配置码，请在上方扫码或粘贴配置链接。"
                     return
+                case .wakeOnly:
+                    message = "这是专用唤醒网关。请填写普通 Relay 地址，或在上方扫码配置自建 Relay。"
+                    return
+                case .unverified where privateRelay.isGateway(base):
+                    message = "暂时无法确认此网关同时提供普通 Relay，请检查连接后重试。"
+                    return
+                case .standard, .unverified:
+                    break
                 }
             }
             guard !pureLocalEnabled, !updateCallBusy, !privateRelay.isSelected else { return }
             VoIPPushController.shared.updateRelayURL(value)
             relayURL = VoIPPushController.shared.configuredRelayURL()
-            selfTestTask?.cancel(); selfTestReport = nil; selfTestPhase = .idle
-            diagnosticCloudOnline = nil
+            resetCloudChecks()
             message = "地址已保存，设备注册状态请运行自检确认。"
             if let (api, _) = await model.readyVoWLANRoute() {
                 await VoIPPushController.shared.syncRegistration(with: api)
@@ -1685,6 +1704,9 @@ struct AirSIMSettingsView: View {
         } header: {
             Text("灵动岛与实时活动")
         } footer: {
+            if liveActivityEnabled && lastIslandRenewal > 0 {
+                Text("上次快捷指令续期 \(Date(timeIntervalSince1970: lastIslandRenewal).formatted(date: .abbreviated, time: .standard))")
+            }
             Text("手机号默认隐藏。开启显示后，隐私模式默认只显示后四位；关闭隐私模式显示完整号码。此设置用于灵动岛和锁屏实时活动。信号独立控制，运营商标签来自设备上报。")
         }
     }
@@ -1738,20 +1760,118 @@ struct AirSIMSettingsView: View {
         }
     }
 
-    private var cloudSelfTestSection: some View {
+    private var relayCheckTitle: String { privateRelay.isSelected ? "自建 Relay" : "普通 Relay" }
+    private var wakeCheckAddress: String {
+        privateRelay.wakeGateway.flatMap(PrivateRelayFormat.diagnosticAddress) ?? "未配置"
+    }
+    private var wakeEnvironmentTitle: String {
+        APNsEnvironment.current == "production" ? "生产" : "沙盒"
+    }
+    private var wakeCheckState: String {
+        if pureLocalEnabled || !cloudSignalingEnabled { return "已暂停" }
+        if !privateRelay.isSelected { return "普通 Relay 自带推送，未使用此网关" }
+        if let grant = privateRelay.active?.wake, grant.retiring != true,
+           let gateway = privateRelay.wakeGateway, grant.gateway != gateway {
+            return "已有授权与当前网关不一致"
+        }
+        return privateRelay.wakeStatus.label
+    }
+
+    @ViewBuilder private var cloudSelfTestSection: some View {
         Section {
             Button {
                 startCloudSelfTest()
+                startWakeSelfTest()
             } label: {
                 HStack {
                     Label("运行云端模式自检", systemImage: "stethoscope")
                     Spacer()
-                    if selfTestPhase == .running {
+                    if selfTestPhase == .running || wakeSelfTestTask != nil {
                         ProgressView()
                     }
                 }
             }
+            .disabled(pureLocalEnabled || selfTestPhase == .running || wakeSelfTestTask != nil)
+            if (selfTestPhase == .completed || wakeSelfTest != nil) && selfTestPhase != .running && wakeSelfTestTask == nil {
+                Button {
+                    UIPasteboard.general.string = cloudDiagnosticsText
+                    selfTestCopied = true
+                } label: {
+                    Label(selfTestCopied ? "已复制自检结果" : "复制自检结果", systemImage: "doc.on.doc")
+                }
+            }
+        } footer: {
+            Text(pureLocalEnabled ? "纯本地模式已开启，禁止访问 Relay 和唤醒网关。"
+                 : "可一起运行，也可分别检查。唤醒和中继互不影响。自检不会拨号或发送短信。")
+        }
+        wakeSelfTestSection
+        relaySelfTestSection
+    }
+
+    private var wakeSelfTestSection: some View {
+        Section {
+            LabeledContent("网关地址") {
+                Text(verbatim: wakeCheckAddress).font(.callout.monospaced()).textSelection(.enabled)
+                    .accessibilityIdentifier("cloudCheck.wake.address")
+            }
+            LabeledContent("本机推送环境", value: wakeEnvironmentTitle)
+            LabeledContent("唤醒授权", value: wakeCheckState)
+            LabeledContent("系统通知", value: notificationPermission)
+                .task { await readNotificationPermission() }
+            Button {
+                startWakeSelfTest()
+            } label: {
+                HStack {
+                    Label("单独检查\(privateRelay.wakeTitle)", systemImage: "bell.badge")
+                    Spacer()
+                    if wakeSelfTestTask != nil { ProgressView() }
+                }
+            }
+            .disabled(pureLocalEnabled || wakeSelfTestTask != nil || privateRelay.wakeGateway == nil)
+            .accessibilityIdentifier("cloudCheck.wake.run")
+            if let result = wakeSelfTest {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(result.service.detail, systemImage: result.service == .reachable
+                          ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(result.service == .reachable ? Color.green : .orange)
+                    Text(result.device).foregroundStyle(.secondary)
+                    Text(result.checkedAt, style: .time).foregroundStyle(.secondary)
+                }
+                .font(.footnote).textSelection(.enabled)
+            }
+            if let report = selfTestReport, let agreement = report.wakeAgreement {
+                if report.wakeAddressMismatch {
+                    Label(agreement, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(.orange)
+                } else {
+                    Text(agreement).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text(privateRelay.wakeTitle)
+        } footer: {
+            Text("只检查本机选定的网关和推送准备状态，不提交令牌。锁屏送达仍需用来电或短信验证。")
+        }
+    }
+
+    private var relaySelfTestSection: some View {
+        Section {
+            LabeledContent("中继地址") {
+                Text(verbatim: PrivateRelayFormat.diagnosticAddress(VoIPPushController.shared.configuredRelayURL()) ?? "未配置")
+                    .font(.callout.monospaced()).textSelection(.enabled)
+                    .accessibilityIdentifier("cloudCheck.relay.address")
+            }
+            Button {
+                startCloudSelfTest()
+            } label: {
+                HStack {
+                    Label("单独检查\(relayCheckTitle)", systemImage: "server.rack")
+                    Spacer()
+                    if selfTestPhase == .running { ProgressView() }
+                }
+            }
             .disabled(pureLocalEnabled || selfTestPhase == .running)
+            .accessibilityIdentifier("cloudCheck.relay.run")
 
             if let report = selfTestReport {
                 ForEach(report.steps) { step in
@@ -1770,7 +1890,7 @@ struct AirSIMSettingsView: View {
                     }
                 }
                 if selfTestPhase == .completed {
-                    Text(report.allPassed ? "云端模式自检通过" : "自检未通过，请按失败步骤修复后重试")
+                    Text(report.allPassed ? "\(relayCheckTitle) 自检通过" : "\(relayCheckTitle) 自检未通过，请按失败步骤修复后重试")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(report.allPassed ? .green : .orange)
                     if report.steps.contains(where: { $0.id == .simRoster && $0.state == .failed }),
@@ -1795,22 +1915,27 @@ struct AirSIMSettingsView: View {
                             .disabled(updateCallBusy || pureLocalEnabled)
                         }
                     }
-                    Button {
-                        UIPasteboard.general.string = report.copyText
-                        selfTestCopied = true
-                    } label: {
-                        Label(selfTestCopied ? "已复制自检结果" : "复制自检结果", systemImage: "doc.on.doc")
-                    }
-                    .font(.footnote)
                 }
             }
         } header: {
-            Text("云端连接自检")
+            Text(relayCheckTitle)
         } footer: {
-            Text(pureLocalEnabled
-                ? "纯本地模式已开启，禁止访问 Relay；关闭后可手动自检。"
-                : "依次验证本机 Push 凭据、Relay 身份、设备注册、Agent 记录、150 秒心跳和命令路由；失败步骤会给出具体卡点，不会拨号或发送短信。")
+            Text("检查中继身份、设备注册、安卓心跳、命令路由和 SIM。自建模式还会核对服务器公布的唤醒地址。")
         }
+    }
+
+    private var cloudDiagnosticsText: String {
+        var lines = [String]()
+        if let result = wakeSelfTest {
+            lines += ["[\(privateRelay.wakeTitle)] \(wakeCheckAddress)", result.service.detail, result.device,
+                      "推送环境=\(wakeEnvironmentTitle)", "授权状态=\(wakeCheckState)", "系统通知=\(notificationPermission)",
+                      "checked_at=\(ISO8601DateFormatter().string(from: result.checkedAt))"]
+        }
+        if let report = selfTestReport, selfTestPhase == .completed {
+            lines += ["[\(relayCheckTitle)]", report.copyText]
+            if let agreement = report.wakeAgreement { lines.append(agreement) }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private var smsSection: some View {
@@ -1827,7 +1952,8 @@ struct AirSIMSettingsView: View {
             LabeledContent("项目", value: "AirSIM")
             LabeledContent("版本", value: AppInformation.version)
                 .textSelection(.enabled)
-            Button("当前版本更新内容") { appUpdatePresentation = .notes }
+            Button(L10n.t("当前版本更新内容")) { appUpdatePresentation = .notes }
+                .accessibilityIdentifier("settings.whatsNew")
             Button(appUpdates.checking ? "正在检查应用更新…" : "检查应用更新") {
                 Task {
                     if let result = await appUpdates.check(manual: true) {
@@ -1902,10 +2028,7 @@ struct AirSIMSettingsView: View {
     @MainActor
     private func setPureLocalMode(_ enabled: Bool) async {
         guard !pureLocalBusy else { return }
-        selfTestTask?.cancel()
-        selfTestPhase = .idle
-        selfTestReport = nil
-        diagnosticCloudOnline = nil
+        resetCloudChecks()
         guard !updateCallBusy else { pureLocalError = "通话中不能切换纯本地模式"; return }
         pureLocalBusy = true; pureLocalError = nil
         defer { pureLocalBusy = false }
@@ -1948,6 +2071,32 @@ struct AirSIMSettingsView: View {
         if let result = appUpdateInbox.takeIfIdle(isActive: updateViewVisible && updateScenePhase == .active,
             callBusy: updateCallBusy, hasModal: appUpdatePresentation != nil || model.errorMessage != nil) {
             appUpdatePresentation = .result(result)
+        }
+    }
+
+    private func resetCloudChecks() {
+        selfTestTask?.cancel()
+        selfTestTask = nil
+        selfTestPhase = .idle
+        selfTestReport = nil
+        wakeSelfTestTask?.cancel()
+        wakeSelfTestTask = nil
+        wakeSelfTest = nil
+        selfTestCopied = false
+        diagnosticCloudOnline = nil
+    }
+
+    private func startWakeSelfTest() {
+        guard !pureLocalEnabled, !RelayEgressGate.shared.isBlocked, wakeSelfTestTask == nil else { return }
+        selfTestCopied = false
+        wakeSelfTest = nil
+        wakeSelfTestTask = Task { @MainActor in
+            await readNotificationPermission()
+            guard !Task.isCancelled else { return }
+            let result = try? await privateRelay.checkWakeService()
+            guard !Task.isCancelled else { return }
+            wakeSelfTest = result
+            wakeSelfTestTask = nil
         }
     }
 

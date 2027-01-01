@@ -31,6 +31,8 @@ final class PrivateRelayController: ObservableObject {
     @Published private(set) var relayWakeConfirmed: Bool?
     @Published private(set) var wakeRefreshFailed = false
     @Published private(set) var profile: PrivateRelayProfile?
+    @Published private(set) var customGateway: String?
+    @Published private(set) var gatewayLoaded = false
     var active: PrivateRelayProfile? { isSelected && profile?.ready == true ? profile : nil }
     var canConfigureBeforePairing: Bool {
         PairedAndroidDeviceStore.records().isEmpty &&
@@ -38,6 +40,7 @@ final class PrivateRelayController: ObservableObject {
     }
 
     private init() {
+        loadGateway()
         if isSelected { profile = try? PrivateRelayVault.read() }
     }
 
@@ -69,7 +72,8 @@ final class PrivateRelayController: ObservableObject {
     }
 
     func install(_ invite: PrivateRelayInvite?, beforePairing: Bool = false) async throws {
-        guard !operating, !refreshing, active == nil, profile?.restoring != true else { throw PrivateRelayError.busy }
+        guard !operating, !refreshing, active == nil, profile?.restoring != true, profile?.replacement == nil
+        else { throw PrivateRelayError.busy }
         operating = true
         defer { operating = false }
         try await VoIPPushController.shared.withPrivateRelayChange {
@@ -80,14 +84,8 @@ final class PrivateRelayController: ObservableObject {
             let candidate: PrivateRelayProfile
             if let invite {
                 guard !self.isSelected else { throw PrivateRelayError.pending }
-                _ = try await self.client.health(invite.origin, bundle: Bundle.main.bundleIdentifier)
-                try self.validateChange(requireSignaling: false)
-                var new = try PrivateRelayProfile(origin: invite.origin, deviceID: PrivateRelayFormat.random(16),
-                                                  deviceSecret: PrivateRelayFormat.random(32))
+                var new = try await self.claim(invite)
                 new.previousSignaling = CloudSignalingPreference.isEnabled()
-                try await self.client.register(new, bundle: new.registration.bundleID,
-                                               environment: new.registration.environment, invite: invite.invite)
-                try self.validateChange(requireSignaling: false)
                 new.pending = !beforePairing
                 try self.save(new)
                 candidate = new
@@ -113,6 +111,120 @@ final class PrivateRelayController: ObservableObject {
         foregroundChanged()
     }
 
+    private func claim(_ invite: PrivateRelayInvite, replacing: String? = nil) async throws -> PrivateRelayProfile {
+        try invite.validateDestination(replacing: replacing)
+        guard gatewayLoaded else { throw PrivateRelayError.locked }
+        guard !isGateway(invite.origin) else { throw PrivateRelayError.gatewayConflict }
+        _ = try await client.health(invite.origin, bundle: Bundle.main.bundleIdentifier)
+        try validateChange(requireSignaling: replacing != nil)
+        try invite.validateDestination(replacing: replacing)
+        let new = try PrivateRelayProfile(origin: invite.origin, deviceID: PrivateRelayFormat.random(16),
+                                          deviceSecret: PrivateRelayFormat.random(32))
+        try await client.register(new, bundle: new.registration.bundleID,
+                                  environment: new.registration.environment, invite: invite.invite)
+        try validateChange(requireSignaling: replacing != nil)
+        return new
+    }
+
+    /// During a replacement, the original standard backup is never activated. Keep
+    /// the old private identity until all associated phones acknowledge one side.
+    func replace(_ invite: PrivateRelayInvite, from deviceID: String) async throws {
+        guard !operating, !refreshing, let current = active, current.deviceID == deviceID else { throw PrivateRelayError.busy }
+        try invite.validateDestination(replacing: current.origin)
+        operating = true
+        defer { operating = false }
+        try await VoIPPushController.shared.withPrivateRelayChange {
+            try self.validateChange()
+            guard self.keys.canStore() else { throw PrivateRelayError.locked }
+            let routes = try await self.associatedRoutes(current)
+            var oldKeys = [String: Data]()
+            var newKeys = [String: Data]()
+            for (api, id) in routes {
+                try self.validateChange()
+                guard let old = try self.keys.record(agentID: id), old.deviceID == current.deviceID,
+                      old.key.count == 32 else { throw PrivateRelayError.locked }
+                do { _ = try await api.privateRelayCommand("check_replace", agentID: id, profile: current, smsKey: old.key) }
+                catch { throw PrivateRelayError.replacementUnavailable }
+                oldKeys[id] = old.key
+                newKeys[id] = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            }
+            try self.validateChange()
+            guard self.active == current else { throw PrivateRelayError.wrongAgent }
+            let new = try await self.claim(invite, replacing: current.origin)
+            guard self.active == current else { throw PrivateRelayError.wrongAgent }
+            // The invitation has now been consumed. Persist its result before the next network hop.
+            var pending = current
+            pending.pending = true
+            pending.replacement = .init(origin: new.origin, deviceID: new.deviceID, deviceSecret: new.deviceSecret,
+                                        oldKeys: oldKeys, newKeys: newKeys)
+            try self.save(pending)
+            self.stop()
+            try await self.finishReplacement(pending, routes: routes, undo: false)
+        }
+        foregroundChanged()
+    }
+
+    func resumeReplacement(undo: Bool) async throws {
+        guard !operating, !refreshing, let pending = profile, pending.replacement != nil else { throw PrivateRelayError.busy }
+        operating = true
+        defer { operating = false }
+        try await VoIPPushController.shared.withPrivateRelayChange {
+            try self.validateChange()
+            // An outstanding old grant means no phone has been touched yet.
+            let routes = undo && pending.wake != nil ? [] : try await self.associatedRoutes(pending)
+            try await self.finishReplacement(pending, routes: routes, undo: undo)
+        }
+        foregroundChanged()
+    }
+
+    private func associatedRoutes(_ current: PrivateRelayProfile) async throws -> [(AirSIMAPI, String)] {
+        let needed = current.agents.filter { PairedAndroidDeviceStore.permits($0) }
+        let routes = needed.isEmpty ? [] : try await pairedCandidates().filter { needed.contains($0.1) }
+        guard routes.count == needed.count else { throw PrivateRelayError.missingAgent }
+        return routes
+    }
+
+    private func finishReplacement(_ saved: PrivateRelayProfile, routes: [(AirSIMAPI, String)], undo: Bool) async throws {
+        try validateChange()
+        guard profile == saved, let change = saved.replacement else { throw PrivateRelayError.busy }
+        var pending = saved
+        if pending.wake != nil {
+            if undo {
+                pending.replacement = nil
+                pending.pending = false
+                try save(pending)
+                return
+            }
+            do { try await revokeWake(restoring: true) }
+            catch { throw PrivateRelayError.replacementWakePending }
+            guard let latest = profile, latest.wake == nil, latest.deviceID == saved.deviceID,
+                  latest.replacement == change, latest.agents == saved.agents else { throw PrivateRelayError.wrongAgent }
+            pending = latest
+        }
+        let previousID = undo ? change.deviceID : pending.deviceID
+        var target = undo ? pending : PrivateRelayProfile(origin: change.origin, deviceID: change.deviceID,
+                                                          deviceSecret: change.deviceSecret)
+        target.previousSignaling = pending.previousSignaling
+        target.previousKeys = pending.previousKeys
+        target.agents = pending.agents
+        target.replacement = nil
+        target.pending = false
+        do {
+            for (api, id) in routes {
+                try validateChange()
+                guard profile == pending, PairedAndroidDeviceStore.permits(id),
+                      VoIPPushController.shared.registrationAPIs?().contains(where: { $0.route == api.route }) == true,
+                      let key = (undo ? change.oldKeys : change.newKeys)[id] else { throw PrivateRelayError.wrongAgent }
+                try keys.save(E2EKeyRecord(key: key, deviceID: target.deviceID), agentID: id)
+                _ = try await api.privateRelayCommand("replace", agentID: id, profile: target,
+                    registration: target.registration, smsKey: key, previousDeviceID: previousID)
+            }
+            try validateChange()
+            guard profile == pending else { throw PrivateRelayError.wrongAgent }
+            try save(target)
+        } catch { throw PrivateRelayError.replacementPending }
+    }
+
     func notePairing(_ id: String, registration: AgentPushRegistration) throws {
         guard registration.privateRelay, var current = active, current.deviceID == registration.deviceID,
               !current.agents.contains(id) else { return }
@@ -127,6 +239,8 @@ final class PrivateRelayController: ObservableObject {
         guard var current = profile else { return }
         current.agents.removeAll { $0 == id }
         current.previousKeys.removeValue(forKey: id)
+        current.replacement?.oldKeys.removeValue(forKey: id)
+        current.replacement?.newKeys.removeValue(forKey: id)
         try? save(current)
     }
 
@@ -153,20 +267,20 @@ final class PrivateRelayController: ObservableObject {
     }
 
     func sync(_ api: AirSIMAPI) async throws {
-        guard active != nil, !operating, !refreshing else { throw PrivateRelayError.busy }
+        guard let source = active, !operating, !refreshing else { throw PrivateRelayError.busy }
         let id = try await api.privateRelayCommand("probe")
+        guard active?.deviceID == source.deviceID, !operating, !refreshing else { throw PrivateRelayError.busy }
         try await apply(api, agentID: id)
     }
 
     func restore() async throws {
-        guard !operating, !refreshing, let current = profile else { throw PrivateRelayError.busy }
+        guard !operating, !refreshing, let current = profile, current.replacement == nil else { throw PrivateRelayError.busy }
         operating = true
         defer { operating = false }
         try await VoIPPushController.shared.withPrivateRelayChange {
             try self.validateChange(requireSignaling: false)
             let needed = current.agents.filter { PairedAndroidDeviceStore.permits($0) }
-            let routes = needed.isEmpty ? [] : try await self.pairedCandidates()
-            guard needed.allSatisfy({ id in routes.contains { $0.1 == id } }) else { throw PrivateRelayError.missingAgent }
+            let routes = try await self.associatedRoutes(current)
             if current.wake != nil { try await self.revokeWake(restoring: true) }
             // A successful restore can lose its response. Freeze automatic sync
             // before the first write and retry every idempotent restore on demand.
@@ -174,7 +288,7 @@ final class PrivateRelayController: ObservableObject {
             restoring.restoring = true
             try self.save(restoring)
             self.stop()
-            for (api, id) in routes where needed.contains(id) {
+            for (api, id) in routes {
                 _ = try await api.privateRelayCommand("restore", agentID: id, profile: current)
             }
             for id in needed where try self.keys.record(agentID: id)?.deviceID == current.deviceID {
@@ -196,6 +310,7 @@ final class PrivateRelayController: ObservableObject {
     }
 
     func foregroundChanged() {
+        if !gatewayLoaded { loadGateway() }
         if hasDeferredRevocations, UIApplication.shared.applicationState == .active,
            CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked {
             Task { try? await retryRevocations() }
@@ -271,12 +386,84 @@ final class PrivateRelayController: ObservableObject {
         }
     }
 
-    private var buildGateway: String? {
-        Bundle.main.object(forInfoDictionaryKey: "AirSIMWakeGatewayURL") as? String
+    var officialGateway: String? {
+        (Bundle.main.object(forInfoDictionaryKey: "AirSIMWakeGatewayURL") as? String)
+            .flatMap(PrivateRelayFormat.origin)
     }
-    var hasOfficialGateway: Bool {
-        guard let gateway = buildGateway else { return false }
-        return PrivateRelayFormat.origin(gateway) == gateway && gateway != active?.origin
+    var wakeGateway: String? { gatewayLoaded ? (customGateway ?? officialGateway) : nil }
+    var hasWakeGateway: Bool { wakeGateway.map { $0 != active?.origin } ?? false }
+    var wakeTitle: String { customGateway == nil ? "官方唤醒" : "自定义唤醒" }
+    var wakeStatus: RelayPathState.Wake {
+        let p = active
+        if let grant = p?.wake, grant.retiring != true, grant.gateway != wakeGateway { return .unavailable }
+        return RelayPathState.wakeStatus(enabled: p?.wakeEnabled == true, hasGrant: p?.wake != nil,
+            configured: hasWakeGateway, confirmed: relayWakeConfirmed, renewalFailed: wakeRefreshFailed,
+            age: p?.wake?.refreshedAt.map { Date().timeIntervalSince($0) })
+    }
+
+    struct WakeReport: Equatable {
+        let service: PrivateRelayClient.WakeHealth
+        let device: String
+        let checkedAt: Date
+    }
+
+    /// This test never registers, renews, revokes or sends an Apple proof.
+    /// It must work even when the user's own Relay is unreachable.
+    func checkWakeService() async throws -> WakeReport {
+        let pinned = wakeGateway, deviceID = active?.deviceID
+        let health = try await client.wakeHealth(pinned: pinned)
+        try Task.checkCancellation()
+        guard pinned == wakeGateway, deviceID == active?.deviceID else { throw CancellationError() }
+        let readiness = VoIPPushController.shared.privateWakeTokens == nil ? "推送令牌未齐" : "推送令牌就绪"
+        let proof = DCDevice.current.isSupported ? "支持 DeviceCheck" : "不支持 DeviceCheck"
+        return WakeReport(service: health, device: readiness + " · " + proof, checkedAt: Date())
+    }
+
+    func isGateway(_ origin: String) -> Bool {
+        origin == officialGateway || origin == customGateway || origin == profile?.wake?.gateway
+    }
+
+    func conflictsWithPrivateRelay(_ gateway: String) -> Bool {
+        // The developer's ordinary Relay and wake service can share HTTPS.
+        // Never enroll a phone at a user's active or pending QR Relay.
+        gateway == profile?.origin || gateway == profile?.replacement?.origin
+    }
+
+    private func loadGateway() {
+        do {
+            customGateway = try PrivateRelayVault.gatewayOverride()
+            gatewayLoaded = true
+        } catch {
+            // A locked keychain must not silently switch a custom pin to the default.
+            gatewayLoaded = false
+        }
+    }
+
+    /// A local edit never opts into push. It can precede the very first QR scan.
+    /// Revoke a prior opt-in at its original address before committing a new pin.
+    func changeWakeGateway(_ input: String?, for deviceID: String?) async throws {
+        guard gatewayLoaded else { throw PrivateRelayError.locked }
+        guard !operating, !refreshing, !isSelected || active != nil, active?.deviceID == deviceID
+        else { throw PrivateRelayError.busy }
+        try validateChange(requireSignaling: false)
+        let next: String?
+        if let input {
+            guard let value = PrivateRelayFormat.enteredGateway(input) else { throw PrivateRelayError.invalidGateway }
+            next = value == officialGateway ? nil : value
+        } else { next = nil }
+        guard next != customGateway else { return }
+        if let resolved = next ?? officialGateway, conflictsWithPrivateRelay(resolved) { throw PrivateRelayError.gatewayConflict }
+        operating = true
+        defer { operating = false }
+        if active?.wake != nil {
+            do { try await revokeWake(restoring: true) }
+            catch { throw PrivateRelayError.gatewayRevocationPending }
+            guard active?.deviceID == deviceID, active?.wake == nil else { throw PrivateRelayError.busy }
+        }
+        try PrivateRelayVault.saveGatewayOverride(next)
+        customGateway = next
+        relayWakeConfirmed = nil
+        wakeRefreshFailed = false
     }
 
     func setWake(_ enabled: Bool) async throws {
@@ -286,10 +473,11 @@ final class PrivateRelayController: ObservableObject {
         defer { operating = false }
         if !enabled { try await revokeWake(); return }
         wakeRefreshFailed = false
-        guard p.wake == nil, hasOfficialGateway else { throw PrivateRelayError.wakeUnavailable }
+        guard p.wake == nil, hasWakeGateway else { throw PrivateRelayError.wakeUnavailable }
         do { try await refreshWake(force: true) }
         catch {
             if active?.wake?.retiring == true { try? await revokeWake() }
+            if case PrivateRelayError.gatewayMismatch = error { throw PrivateRelayError.gatewayMismatch }
             throw PrivateRelayError.wakeUnavailable
         }
     }
@@ -311,7 +499,8 @@ final class PrivateRelayController: ObservableObject {
             completed = true
             return
         }
-        guard hasOfficialGateway, DCDevice.current.isSupported,
+        guard let pinned = wakeGateway, pinned != p.origin, p.wake == nil || p.wake?.gateway == pinned,
+              DCDevice.current.isSupported,
               let tokens = VoIPPushController.shared.privateWakeTokens else { throw PrivateRelayError.wakeUnavailable }
         let fingerprint = Data(SHA256.hash(data: Data((tokens.voip + "|" + tokens.alert).utf8))).base64EncodedString()
         if !force, p.wake?.tokenFingerprint == fingerprint, let refreshed = p.wake?.refreshedAt,
@@ -320,8 +509,8 @@ final class PrivateRelayController: ObservableObject {
             completed = true
             return
         }
-        let health = try await client.health(p.origin)
-        let gateway = try await client.readyGateway(build: buildGateway, advertised: health.wake_gateway, origin: p.origin)
+        let health = try await client.health(p.origin, bundle: p.registration.bundleID)
+        let gateway = try await client.readyGateway(pinned: pinned, advertised: health.wake_gateway, origin: p.origin)
         guard !Task.isCancelled, !RelayEgressGate.shared.isBlocked, CloudSignalingPreference.isEnabled(),
               active?.deviceID == p.deviceID else { throw PrivateRelayError.wakeUnavailable }
         var grant = try p.wake ?? .init(gateway: gateway, route: PrivateRelayFormat.random(16),
@@ -337,7 +526,7 @@ final class PrivateRelayController: ObservableObject {
             current.wake = grant
             try save(current)
         }
-        try await client.enroll(grant, build: buildGateway, profile: p, proof: proof, voip: tokens.voip,
+        try await client.enroll(grant, pinned: pinned, profile: p, proof: proof, voip: tokens.voip,
                                 alert: tokens.alert, environment: p.registration.environment, bundle: p.registration.bundleID)
         guard active?.deviceID == p.deviceID, CloudSignalingPreference.isEnabled() else { throw PrivateRelayError.wakeUnavailable }
         try await client.setWake(p, grant: grant)
@@ -353,14 +542,16 @@ final class PrivateRelayController: ObservableObject {
     }
 
     private func revokeWake(restoring: Bool = false) async throws {
-        guard var p = active, var grant = p.wake else { return }
+        guard isSelected, var p = profile, p.ready || (restoring && p.replacement != nil),
+              var grant = p.wake else { return }
+        guard grant.gateway != p.origin else { throw PrivateRelayError.gatewayConflict }
         grant.retiring = true
         p.wake = grant
         try save(p)
         // Block local acceptance immediately and attempt both sides even when one is down.
         let stopped: Void? = try? await client.setWake(p, grant: nil)
-        let revoked: Void? = try? await client.revoke(grant, build: buildGateway, profile: p)
-        // If the self-hosted server was lost, an acknowledged official revocation
+        let revoked: Void? = try? await client.revoke(PrivateRelayRevocation(grant))
+        // If the self-hosted server was lost, an acknowledged gateway revocation
         // still prevents all future deliveries. Never strand a user on a dead Relay.
         if restoring, stopped != nil, revoked == nil {
             // A down optional gateway must not block the user from leaving a
@@ -371,7 +562,7 @@ final class PrivateRelayController: ObservableObject {
         } else if revoked == nil || (stopped == nil && !restoring) {
             throw PrivateRelayError.unavailable
         }
-        guard var latest = active, latest.deviceID == p.deviceID else { throw PrivateRelayError.wrongAgent }
+        guard var latest = profile, latest.deviceID == p.deviceID, latest.wake == grant else { throw PrivateRelayError.wrongAgent }
         latest.wake = nil
         try save(latest)
         relayWakeConfirmed = nil
@@ -389,14 +580,17 @@ final class PrivateRelayController: ObservableObject {
         retryingRevocation = true
         defer { retryingRevocation = false }
         let saved = try PrivateRelayVault.revocations()
+        var failed = false
         for entry in saved {
             if entry.discardAfter > Date() {
-                guard entry.gateway == buildGateway, !RelayEgressGate.shared.isBlocked else { continue }
-                try await client.revoke(entry, build: buildGateway)
+                guard !RelayEgressGate.shared.isBlocked, !Task.isCancelled else { return }
+                do { try await client.revoke(entry) }
+                catch { failed = true; continue }
             }
             // A different route may have been queued while the HTTP request ran.
             try saveRevocations(PrivateRelayVault.revocations().filter { $0 != entry })
         }
         if saved.isEmpty { try saveRevocations([]) }
+        if failed { throw PrivateRelayError.unavailable }
     }
 }

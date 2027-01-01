@@ -47,3 +47,56 @@ private struct AirSIMDeviceWidgetEntryView: View {
         AirSIMDeviceWidgetView(snapshot: entry.snapshot, date: entry.date, family: family)
     }
 }
+
+// Keep SMS previews, call records and control intents out of this timeline.
+private struct DeviceStatusEntry: TimelineEntry {
+    let date: Date
+    let device: AirSIMWidgetSnapshot.Device?
+}
+
+private struct DeviceStatusProvider: TimelineProvider {
+    func placeholder(in context: Context) -> DeviceStatusEntry {
+        let now = Date()
+        return .init(date: now, device: AirSIMWidgetSnapshot.statusPreview(at: now))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (DeviceStatusEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context)
+                   : .init(date: Date(), device: AirSIMWidgetStore().load().statusDevice()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DeviceStatusEntry>) -> Void) {
+        let now = Date(), device = AirSIMWidgetStore().load().statusDevice()
+        let dates = device?.statusTimelineDates(from: now) ?? [now]
+        let entries = dates.map { DeviceStatusEntry(date: $0, device: device) }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(900))))
+    }
+}
+
+struct AirSIMDeviceStatusWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: AirSIMWidgetSnapshot.statusKind, provider: DeviceStatusProvider()) { entry in
+            DeviceStatusEntryView(entry: entry)
+        }
+        .configurationDisplayName("设备状态")
+        .description("查看当前设备的电量、三种连接和 SIM 卡信号。轻点查看设备详情。")
+        .supportedFamilies([.systemMedium, .systemLarge])
+        .contentMarginsDisabled()
+    }
+}
+
+private struct DeviceStatusEntryView: View {
+    let entry: DeviceStatusEntry
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let card = AirSIMDeviceStatusWidgetView(device: entry.device, date: entry.date, family: family)
+        let surface = Color(uiColor: colorScheme == .dark ? .secondarySystemBackground : .systemBackground)
+        if #available(iOS 17.0, *) {
+            card.containerBackground(for: .widget) { surface }
+        } else {
+            card.background(surface)
+        }
+    }
+}

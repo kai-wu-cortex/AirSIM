@@ -1149,6 +1149,87 @@ final class LocalDeviceDirectoryTests: XCTestCase {
         XCTAssertEqual(events, 0)
     }
 
+    func testBearerReleaseRedialsOnceOnOriginalDeviceAndRefusesSIMReplacement() async throws {
+        let id = "redial-" + UUID().uuidString
+        let mode = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
+        let keys = ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1",
+                    "airsim.vowlan.pairing-records.v1", "airsim.vowlan.excluded-endpoints.v1",
+                    "airsim.sms-pairing-revision.v1", "airsim.sim-account." + id]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            for (key, value) in zip(keys, saved) { UserDefaults.standard.set(value, forKey: key) }
+            ConnectionModePreference.set(mode)
+            AndroidAgentBindingPreference.set(binding)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        ConnectionModePreference.set(.vowlan)
+        PairedAndroidDeviceStore.allowPairing(id)
+        PairedAndroidDeviceStore.remember(.init(id: id, deviceName: "Fixture", agentKind: "android"))
+        let peer = try AuthenticatedHealthPeer(agentID: id, secret: aSecret)
+        defer { peer.stop() }
+        peer.setCallState(nil)
+        peer.setSIMSlots([["id": "sim1", "label": "A", "slot_index": 0],
+                          ["id": "sim2", "label": "B", "slot_index": 1, "sub_id": 10]])
+        let endpoint = try await peer.start()
+        let directory = LocalDeviceDirectory(credentials: MemoryWLANCredentials(),
+            apiFactory: { AirSIMAPI(route: $0, transport: PeerHTTPTransport()) },
+            healthTransport: AuthenticatedHealthPeer.transport)
+        try await directory.verifyPairing(agentID: id, endpoint: endpoint, credential: VoWLANCredential(secret: aSecret))
+        let roster = try XCTUnwrap(directory.metadata(for: id)?.simSlots)
+        let backend = RedialProbeBackend()
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let history = LocalHistoryStore(directoryURL: folder)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            deviceBackend: { agent, transport in agent == id && transport == .vowlan ? backend : nil },
+            localDirectory: directory, callKitController: controller, historyStore: history)
+        defer { model.stop() }
+        controller.setEnabled(false)
+        let route = try await model.deviceCallRouter.dial(agentID: id, number: "10000", mode: .vowlan,
+                                                         simAccount: "sim2", simSlots: roster)
+        func interrupt(_ index: Int) {
+            _ = model.receiveOwnedCallEvent(.init(agentID: id, callID: "native-\(index)", state: .active,
+                transport: .vowlan, transportEpoch: 1, number: "10000", direction: "outgoing",
+                backendCallID: "backend-\(index)", slotIndex: 1))
+            let stale = DeviceCallEvent(agentID: id, callID: "native-\(index)", state: .ended, transport: .vowlan,
+                transportEpoch: 1, number: nil, direction: "outgoing", backendCallID: "stale",
+                slotIndex: 1, bearerFailure: true)
+            _ = model.receiveOwnedCallEvent(stale)
+            XCTAssertNil(model.carrierInterruption)
+            XCTAssertEqual(model.callLifecycleSnapshot.state, .active)
+            let now = Date()
+            let end = CallRecord(id: "backend-\(index)", index: 0, direction: "outgoing",
+                state: "ended", number: nil, startedAt: now.addingTimeInterval(-28), updatedAt: now,
+                endedAt: now, missed: false, connectedAt: now.addingTimeInterval(-21),
+                androidID: "native-\(index)", slotIndex: 1, carrierResourceUnavailable: true)
+            _ = model.applyAgentCallRecord(end, agentID: id)
+            _ = model.applyAgentCallRecord(end, agentID: id)
+        }
+        interrupt(1)
+        XCTAssertEqual(backend.dials.count, 1, "receiving a release must never dial")
+        XCTAssertEqual(model.carrierInterruption?.id, route.systemUUID)
+        XCTAssertEqual(history.loadCallHistory().first?.endedWithBearerFailure, true)
+        model.numberInput = "10086"
+        model.selectSIMSlot("sim1", for: id)
+        AndroidAgentBindingPreference.set("another-device")
+        await model.retryCarrierCall(route.systemUUID)
+        await model.retryCarrierCall(route.systemUUID)
+        XCTAssertEqual(backend.dials.map(\.account), ["sim2", "sim2"])
+        XCTAssertEqual(backend.dials.map(\.number), ["10000", "10000"])
+        XCTAssertEqual(Set(backend.dials.map(\.operation)).count, 2)
+        XCTAssertEqual(model.numberInput, "10086")
+        XCTAssertNil(model.carrierInterruption)
+
+        interrupt(2)
+        let next = try XCTUnwrap(model.carrierInterruption)
+        peer.setSIMSlots([["id": "replacement", "label": "C", "slot_index": 1]])
+        await model.retryCarrierCall(next.id)
+        XCTAssertEqual(backend.dials.count, 2)
+        XCTAssertNil(model.pendingOutgoingCall)
+        XCTAssertNil(model.carrierInterruption)
+        XCTAssertNotNil(model.errorMessage)
+    }
+
     func testOwnedWLANKeepsSameCallAcrossControlLossAndRetiresItWhenPeerReportsEnd() async throws {
         let a = try AuthenticatedHealthPeer(agentID: "A", secret: aSecret, callID: "telecom-A", backendCallID: "backend-A")
         let b = try AuthenticatedHealthPeer(agentID: "B", secret: bSecret)
@@ -1921,6 +2002,22 @@ private struct PeerHTTPTransport: AirSIMHTTPTransport {
         XCTAssertNil(uploadFileURL)
         return try await AuthenticatedHealthPeer.transport(request)
     }
+}
+
+@MainActor
+private final class RedialProbeBackend: DeviceCallBackend {
+    let epoch: UInt64 = 1
+    var dials: [(number: String, account: String?, operation: String)] = []
+    func dial(number: String, operationID: String, systemUUID: UUID) async throws -> DeviceBackendCall {
+        try await dial(number: number, operationID: operationID, systemUUID: systemUUID, simAccount: nil)
+    }
+    func dial(number: String, operationID: String, systemUUID: UUID, simAccount: String?) async throws -> DeviceBackendCall {
+        dials.append((number, simAccount, operationID))
+        return .init(callID: "native-\(dials.count)", backendID: "backend-\(dials.count)", generation: nil)
+    }
+    func answer(callID: String, generation: UInt64?) async throws { XCTFail("Unexpected answer") }
+    func end(callID: String, generation: UInt64?, reject: Bool) async throws { XCTFail("Unexpected hangup") }
+    func dtmf(_ digits: String, callID: String, generation: UInt64?) async throws { XCTFail("Unexpected DTMF") }
 }
 
 private final class MemoryWLANCredentials: LocalDeviceCredentialStoring, @unchecked Sendable {
