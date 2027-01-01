@@ -63,9 +63,15 @@ final class PrivateRelayWire {
         if (!command.getString("request_id").matches("[a-f0-9]{32}")) throw new GeneralSecurityException();
         String op = command.getString("op");
         if ("probe".equals(op)) return op;
-        if (!agentID.equals(command.getString("agent_id")) || !("apply".equals(op) || "restore".equals(op)))
+        if (!agentID.equals(command.getString("agent_id")) ||
+                !("apply".equals(op) || "restore".equals(op) || "check_replace".equals(op) || "replace".equals(op)))
             throw new GeneralSecurityException("wrong target");
         if (!command.getString("device_id").matches("[a-f0-9]{32}")) throw new GeneralSecurityException();
+        if ("replace".equals(op)) {
+            String expected = command.getString("previous_device_id");
+            if (!expected.matches("[a-f0-9]{32}") || expected.equals(command.getString("device_id")))
+                throw new GeneralSecurityException("invalid previous identity");
+        } else if (command.has("previous_device_id")) throw new GeneralSecurityException("unexpected replacement");
         return op;
     }
 }

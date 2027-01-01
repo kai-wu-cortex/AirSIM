@@ -18,6 +18,13 @@ final class CallDiagnostics {
     private static boolean restored;
     private static final String FILE="call-diagnostic-flow.txt";
 
+    static void bearerReleased(Context context, String id) {
+        Context app = context.getApplicationContext();
+        worker.execute(() -> {
+            if (flow.bearerReleased(id)) save(app, true);
+        });
+    }
+
     static void changed(Context context,String id,String direction,String state) {
         Context app=context.getApplicationContext();
         worker.execute(() -> {

@@ -86,6 +86,16 @@ final class CallDiagnosticFlow {
     }
     CallDiagnosticFlow(Consumer<String> log) { this.log = log; }
 
+    synchronized boolean bearerReleased(String call) {
+        Session s = sessions.get(call);
+        if (s == null || !s.ended || s.activeAt < 0 || !"呼出".equals(s.direction)
+                || s.nodes[8].state != State.OK) return false;
+        node(s, 8, State.WARNING, "运营商语音资源不足，通话中断。已接通 "
+                + (s.endedAt - s.activeAt) / 1000 + " 秒，可稍后重拨", s.endedAt);
+        log.accept("call_flow session=" + s.sequence + " release=insufficient_bearer_resource");
+        return true;
+    }
+
     synchronized void state(String call, String direction, String carrier, long now) {
         if (call == null || call.isEmpty()) return;
         Session s = sessions.get(call);

@@ -75,7 +75,11 @@ public final class AgentClient {
     }
 
     public void sendEvent(String json) throws Exception {
-        if (standalone != null) { standalone.sendCallEvent(json); return; }
+        sendEvent(json, false);
+    }
+
+    void sendEvent(String json, boolean resourceUnavailable) throws Exception {
+        if (standalone != null) { standalone.sendCallEvent(json, resourceUnavailable); return; }
         request("POST", "/api/android/calls/event", json, 8_000);
     }
 

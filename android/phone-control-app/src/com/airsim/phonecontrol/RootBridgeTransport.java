@@ -128,6 +128,11 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
         request("renew_isolation", new JSONObject());
     }
 
+    boolean bearerRelease(int slot, long endedAt) throws Exception {
+        return "true".equals(request("bearer_release",
+                new JSONObject().put("slot", slot).put("ended_at", endedAt)));
+    }
+
     String handsfreePermit(int port) throws Exception {
         return request("handsfree_permit", new JSONObject().put("port", port));
     }

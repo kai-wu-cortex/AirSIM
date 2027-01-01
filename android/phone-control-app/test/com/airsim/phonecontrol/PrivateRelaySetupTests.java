@@ -11,6 +11,8 @@ public final class PrivateRelaySetupTests {
     private static final String DID = "4".repeat(32);
     private static final String ORIGIN = "https://relay.example:8443";
     private static final byte[] KEY = "e".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    private static final String NEW_ID = "8".repeat(32);
+    private static final byte[] NEW_KEY = "f".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     private static final byte[] SECRET = "p".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     private static String encode(byte[] bytes) { return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes); }
 
@@ -25,7 +27,16 @@ public final class PrivateRelaySetupTests {
         JSONObject result = new JSONObject().put("op",op).put("request_id","a".repeat(32));
         if (!op.equals("probe")) result.put("agent_id",PHONE).put("device_id",DID);
         if (op.equals("apply")) result.put("registration",registration()).put("e2e_key",encode(KEY));
+        if (op.equals("check_replace")) result.put("e2e_key",encode(KEY));
         return result;
+    }
+
+    private static JSONObject replacement(boolean undo) throws Exception {
+        JSONObject target = registration();
+        if (!undo) target.put("relay_url","https://next.example").put("device_id",NEW_ID).put("device_secret","2".repeat(64));
+        return command("replace").put("previous_device_id",undo ? NEW_ID : DID)
+                .put("device_id",target.getString("device_id")).put("registration",target)
+                .put("e2e_key",encode(undo ? KEY : NEW_KEY));
     }
 
     static class Fake implements PrivateRelaySetup.Endpoint {
@@ -37,7 +48,7 @@ public final class PrivateRelaySetupTests {
         public boolean confirm(JSONObject registration, JSONObject request, RelayEgressGate.Generation generation)
                 throws Exception {
             preflights++;
-            assert request.getString("device_id").equals(DID);
+            assert request.getString("device_id").equals(registration.getString("device_id"));
             assert request.getString("relay_mode").equals("private_v1");
             assert !request.has("e2e_key") && !request.has("relay_url") && !request.has("private_pairing");
             assert !request.has("android_agent_id") && !request.has("alert_token") && !request.has("voip_token");
@@ -49,7 +60,8 @@ public final class PrivateRelaySetupTests {
             return !fail;
         }
         public void apply(JSONObject value) throws Exception {
-            assert Arrays.equals(E2EKeyStore.forRegistration(context,value), KEY) : "key must precede registration";
+            assert Arrays.equals(E2EKeyStore.forRegistration(context,value),
+                    NEW_ID.equals(value.getString("device_id")) ? NEW_KEY : KEY) : "key must precede registration";
             writes++;
             store.saveRegistration(value.toString());
         }
@@ -73,6 +85,52 @@ public final class PrivateRelaySetupTests {
         throw new AssertionError("unexpected configuration success");
     }
 
+    private static void checkReplacement(Fake f, byte[] otherPairing) throws Exception {
+        int preflights = f.preflights;
+        int writes = f.writes;
+        assert f.run("check_replace").getString("relay_url").equals(ORIGIN);
+        rejected(()->f.invoke(command("check_replace").put("e2e_key",encode(NEW_KEY)),SECRET));
+        JSONObject noKey = command("check_replace");
+        noKey.remove("e2e_key");
+        rejected(()->f.invoke(noKey,SECRET));
+        E2EKeyStore.remove(f.context,DID,ORIGIN);
+        rejected(()->f.run("check_replace"));
+        E2EKeyStore.save(f.context,DID,ORIGIN,KEY);
+        rejected(()->f.invoke(command("check_replace"),otherPairing));
+        rejected(()->f.invoke(replacement(false),otherPairing));
+        rejected(()->f.invoke(replacement(false).put("previous_device_id","0".repeat(32)),SECRET));
+        rejected(()->f.invoke(replacement(false).put("previous_device_id",NEW_ID),SECRET));
+        rejected(()->f.invoke(replacement(false).put("op","apply"),SECRET));
+        rejected(()->f.invoke(replacement(false).put("e2e_key",encode(KEY)),SECRET));
+        JSONObject sameSecret = replacement(false);
+        sameSecret.getJSONObject("registration").put("device_secret","7".repeat(64));
+        rejected(()->f.invoke(sameSecret,SECRET));
+        JSONObject sameURL = replacement(false);
+        sameURL.getJSONObject("registration").put("relay_url",ORIGIN);
+        rejected(()->f.invoke(sameURL,SECRET));
+        f.busy=true; rejected(()->f.run("check_replace")); rejected(()->f.invoke(replacement(false),SECRET)); f.busy=false;
+        assert f.preflights == preflights && f.writes == writes;
+        f.fail=true; rejected(()->f.invoke(replacement(false),SECRET)); f.fail=false;
+        assert f.store.registration().getString("device_id").equals(DID);
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,f.store.registration()), KEY);
+        assert f.invoke(replacement(false),SECRET).getString("relay_url").equals("https://next.example");
+        assert f.store.lastHeartbeat() == 0;
+        assert E2EKeyStore.forRegistration(f.context,registration()) == null;
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,f.store.registration()), NEW_KEY);
+        assert f.writes == writes+1 && f.preflights == preflights+2;
+        f.fail=true;
+        assert f.invoke(replacement(false),SECRET).getBoolean("configured") : "lost ACK must not re-register";
+        f.fail=false;
+        assert f.writes == writes+1 && f.preflights == preflights+2;
+        rejected(()->f.run("apply"));
+        rejected(()->f.run("restore"));
+        rejected(()->f.invoke(replacement(false).put("e2e_key",encode(KEY)),SECRET));
+        assert f.invoke(replacement(true),SECRET).getString("relay_url").equals(ORIGIN);
+        assert f.invoke(replacement(true),SECRET).getBoolean("configured");
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,f.store.registration()), KEY);
+        assert f.writes == writes+2;
+    }
+
     public static void main(String[] args) throws Exception {
         Fake f = new Fake();
         JSONObject original = registration().put("relay_mode",(Object)null).put("device_id","before")
@@ -83,6 +141,8 @@ public final class PrivateRelaySetupTests {
         rejected(()->f.run("apply")); // Persisted pure-local restriction.
         RelayEgressGate.shared.enableAfterRestore();
         assert !f.run("probe").has("device_id");
+        rejected(()->f.run("check_replace"));
+        rejected(()->f.invoke(replacement(false),SECRET));
         rejected(()->f.invoke(command("apply").put("agent_id","wrong"),SECRET));
         rejected(()->f.invoke(command("apply").put("e2e_key",""),SECRET));
         rejected(()->f.invoke(command("apply"),new byte[32]));
@@ -113,6 +173,7 @@ public final class PrivateRelaySetupTests {
         VoWLANPairingStore.saveEncoded(f.context,encode(second));
         rejected(()->f.invoke(command("restore"),second));
         rejected(()->f.invoke(command("apply"),second));
+        checkReplacement(f,second);
         assert f.run("restore").getBoolean("configured");
         assert f.store.lastHeartbeat()==0 : "restoring requires a fresh heartbeat";
         assert f.run("restore").getBoolean("configured") : "lost restore acknowledgment";

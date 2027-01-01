@@ -4,7 +4,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class PrivilegedBridgeProtocol {
-    static final int SERVICE_REVISION = 18;
+    static final int SERVICE_REVISION = 19;
     // A local/debug rebuild often deliberately retains the public Android version code.
     // The supervisor must also refresh when its private PCM greeting or mute policy changes.
     static int daemonVersion(int apkBuild) {
@@ -26,6 +26,7 @@ final class PrivilegedBridgeProtocol {
     static final int TRANSACTION_RENEW_ISOLATION_LEASE = 12;
     static final int TRANSACTION_RESOLVE_SIM_METADATA = 13;
     static final int TRANSACTION_HANDSFREE_PERMIT = 14;
+    static final int TRANSACTION_BEARER_RELEASE = 15;
     static final int STREAM_VOICE_CALL = 0;
     /** Transport tag appended to TRANSACTION_SET_LOCAL_OUTPUT_MUTED. */
     static final String TRANSPORT_VOWLAN = "vowlan";

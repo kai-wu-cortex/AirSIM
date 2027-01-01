@@ -175,6 +175,18 @@ final class ShizukuBridgeManager {
         DefaultCallAccount.setMetadataResolver(this::resolveSIMMetadata);
     }
 
+    // Never request a privilege, start a bridge, or switch channels for diagnostics.
+    static boolean recentBearerRelease(int slot, long endedAt) {
+        ShizukuBridgeManager current = instance;
+        if (current == null) return false;
+        RootBridgeTransport root = current.rootTransport;
+        PrivilegedBridgeClient client = current.privilegedClient;
+        try {
+            return root != null ? root.bearerRelease(slot, endedAt)
+                    : client != null && client.bearerRelease(slot, endedAt);
+        } catch (Exception unavailable) { return false; }
+    }
+
     String probeHandsfree() {
         RootBridgeTransport root = rootTransport;
         PrivilegedBridgeClient client = privilegedClient;

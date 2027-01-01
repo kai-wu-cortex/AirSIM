@@ -44,7 +44,31 @@ public final class RemoteCallMuteLifecycleTests {
         differentDecodedCallCannotLowerVolume();
         vobleKeepsDownlinkCaptureAlive();
         transportSwitchRestoresPreviousPolicySnapshot();
+        observedCarrierRelease();
         System.out.println("RemoteCallMuteLifecycleTests passed: " + passed + " scenarios");
+    }
+
+    private static void observedCarrierRelease() throws Exception {
+        RuntimeMode.standalone = true;
+        Object owner = new Object();
+        String id;
+        try (Fixture f = new Fixture(new Call(Call.STATE_DIALING, Call.Details.DIRECTION_OUTGOING, "10000"))) {
+            id = f.id;
+            RemoteAudioSessionRegistry.setVoWLAN(true);
+            RemoteAudioSessionRegistry.ownCall(owner, id);
+            f.call.setStateForTest(Call.STATE_ACTIVE);
+            RemoteAudioSessionRegistry.setVoWLAN(false);
+            RemoteAudioSessionRegistry.releaseCall(owner);
+            f.call.getDetails().setDisconnectForTest(new android.telecom.DisconnectCause(
+                    android.telecom.DisconnectCause.REMOTE, "Insufficient Bearer Resource"));
+            f.call.setStateForTest(Call.STATE_DISCONNECTED);
+        } finally {
+            RuntimeMode.standalone = false;
+        }
+        String event = AgentClient.interruptions.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+        check(event != null && event.contains(id) && event.contains("ended") && !event.contains("Insufficient"),
+                "VoWLAN release survives PCM teardown and service unbind without forwarding raw evidence");
+        check(AgentClient.interruptions.isEmpty(), "no second release on removal");
     }
 
     private static void isolationLifecycle(String transport, String policy) {
@@ -492,9 +516,12 @@ public final class RemoteCallMuteLifecycleTests {
         final String id;
         boolean destroyed;
         Fixture(int state) {
+            this(new Call(state));
+        }
+        Fixture(Call value) {
             RemoteAudioSessionRegistry.resetForTests();
             audio.muted = false; audio.volume = 6;
-            call = new Call(state);
+            call = value;
             service.onCallAdded(call);
             id = CallRepository.id(call);
         }

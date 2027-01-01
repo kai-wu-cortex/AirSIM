@@ -48,12 +48,24 @@ final class PrivateRelaySetup {
 
         if (endpoint.busy()) throw new IllegalStateException();
         String deviceID = command.getString("device_id");
-        if (StandaloneAgentStore.isPrivate(previous) &&
-                (!deviceID.equals(previous.getString("device_id")) ||
-                !pairing.equals(previous.optString("private_pairing", "")))) {
-            throw new GeneralSecurityException("different private profile");
+        boolean replacing = "replace".equals(op);
+        boolean wasPrivate = StandaloneAgentStore.isPrivate(previous);
+        if ((replacing || "check_replace".equals(op)) && !wasPrivate)
+            throw new GeneralSecurityException("no private profile");
+        boolean sameDevice = wasPrivate && deviceID.equals(previous.getString("device_id"));
+        if (wasPrivate) {
+            boolean fromPrevious = replacing && previous.getString("device_id").equals(command.getString("previous_device_id"));
+            if (!pairing.equals(previous.optString("private_pairing", "")) || !(sameDevice || fromPrevious))
+                throw new GeneralSecurityException("different private profile");
         }
-        if ("restore".equals(op)) {
+        if ("check_replace".equals(op)) {
+            // Both sides must be able to return to the same SMS key before claiming an invite.
+            byte[] offered = E2EPairingKey.take(command, true);
+            if (offered == null) throw new GeneralSecurityException("missing key");
+            try { checkCurrentKey(context, previous, offered, true); }
+            finally { Arrays.fill(offered, (byte) 0); }
+            reply.put("relay_url", previous.getString("relay_url"));
+        } else if ("restore".equals(op)) {
             store.restoreBeforePrivate(deviceID);
             if (StandaloneAgentStore.isPrivate(previous)) {
                 E2EKeyStore.remove(context, deviceID, previous.getString("relay_url"));
@@ -68,10 +80,17 @@ final class PrivateRelaySetup {
                 if (!StandaloneAgentStore.isPrivate(registration) || !deviceID.equals(registration.getString("device_id"))
                         || !registration.optBoolean("cloud_enabled", false)) throw new GeneralSecurityException();
                 String url = registration.getString("relay_url");
-                if (StandaloneAgentStore.isPrivate(previous) &&
-                        (!url.equals(previous.getString("relay_url")) ||
-                         !registration.getString("device_secret").equals(previous.getString("device_secret")))) {
-                    throw new GeneralSecurityException("identity cannot move between origins");
+                if (wasPrivate) {
+                    boolean sameOrigin = url.equals(previous.getString("relay_url"));
+                    boolean sameSecret = registration.getString("device_secret").equals(previous.getString("device_secret"));
+                    if (sameOrigin != sameDevice || sameSecret != sameDevice)
+                        throw new GeneralSecurityException("identity cannot move between origins");
+                }
+                if (replacing) {
+                    checkCurrentKey(context, previous, key, sameDevice);
+                    // A lost reply or a rollback to an unchanged phone is a read-only success.
+                    if (sameDevice) return PrivateRelayWire.seal(secret, true,
+                            reply.put("relay_url", url).put("device_id", deviceID).put("configured", true));
                 }
                 // Confirm the authenticated endpoint from this phone's own network before switching.
                 var generation = RelayEgressGate.shared.generation();
@@ -85,9 +104,20 @@ final class PrivateRelaySetup {
                 E2EKeyStore.save(context, deviceID, url, key);
                 registration.put("android_agent_id", agentID).put("private_pairing", pairing);
                 endpoint.apply(registration);
+                // Private-to-private writes keep BEFORE_PRIVATE intact. Never activate the
+                // pre-private endpoint in between, even for a single heartbeat.
+                if (replacing) E2EKeyStore.remove(context, previous.getString("device_id"), previous.getString("relay_url"));
                 reply.put("relay_url", url);
             } finally { Arrays.fill(key, (byte) 0); }
         }
         return PrivateRelayWire.seal(secret, true, reply.put("device_id", deviceID).put("configured", true));
+    }
+
+    private static void checkCurrentKey(Context context, JSONObject previous, byte[] candidate, boolean shouldMatch) throws Exception {
+        byte[] existing = E2EKeyStore.forRegistration(context, previous);
+        try {
+            if (existing == null || java.security.MessageDigest.isEqual(existing, candidate) != shouldMatch)
+                throw new GeneralSecurityException("unexpected replacement key");
+        } finally { if (existing != null) Arrays.fill(existing, (byte) 0); }
     }
 }

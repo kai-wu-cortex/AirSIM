@@ -753,23 +753,29 @@ public final class CloudCallManagerTests {
         var ctor = StandaloneAgentGateway.class.getDeclaredConstructor(android.content.Context.class);
         ctor.setAccessible(true);
         var gateway = ctor.newInstance(new android.content.Context());
-        var apply = StandaloneAgentGateway.class.getDeclaredMethod("applyCallEvent", JSONObject.class);
+        var apply = StandaloneAgentGateway.class.getDeclaredMethod("applyCallEvent", JSONObject.class, boolean.class);
         apply.setAccessible(true);
         var history = StandaloneAgentGateway.class.getDeclaredField("callHistory"); history.setAccessible(true);
-        for (int index = 0; index < 3; index++) {
-            String direction = index == 2 ? "outgoing" : "incoming";
+        for (int index = 0; index < 5; index++) {
+            String direction = index >= 2 ? "outgoing" : "incoming";
             var event = new JSONObject().put("call_id", "history-" + index).put("direction", direction)
-                    .put("state", index == 2 ? "dialing" : "incoming").put("slot_index", index % 2);
-            apply.invoke(gateway, event);
-            if (index == 1) apply.invoke(gateway, new JSONObject(event.toString()).put("state", "active"));
-            apply.invoke(gateway, new JSONObject(event.toString()).put("state", "ended"));
+                    .put("state", index >= 2 ? "dialing" : "incoming").put("slot_index", index % 2);
+            apply.invoke(gateway, event, false);
+            if (index == 1 || index >= 3) apply.invoke(gateway, new JSONObject(event.toString()).put("state", "active"), false);
+            JSONObject terminal = new JSONObject(event.toString()).put("state", "ended");
+            apply.invoke(gateway, terminal, index != 4);
+            check(!terminal.has("carrier_resource_unavailable"), "local hint leaked into relay event");
         }
         var replacement = new JSONObject().put("call_id", "replacement").put("direction", "incoming").put("state", "incoming");
-        apply.invoke(gateway, replacement);
-        apply.invoke(gateway, new JSONObject().put("call_id", "history-0").put("state", "ended"));
+        apply.invoke(gateway, replacement, false);
+        apply.invoke(gateway, new JSONObject().put("call_id", "history-0").put("state", "ended"), true);
         check(field(gateway, "activeCall") != null, "late terminal cleared replacement call");
         var records = (org.json.JSONArray) history.get(gateway);
-        check(records.length() == 3, "late terminal wrote false history");
+        check(records.length() == 5, "late terminal wrote false history");
+        for (int i = 0; i < records.length(); ++i) {
+            check(records.getJSONObject(i).optBoolean("carrier_resource_unavailable") == (i == 3),
+                    "only the connected, interrupted outbound call should carry evidence");
+        }
         check(records.getJSONObject(0).optBoolean("missed"), "unanswered incoming missing from history");
         check(!records.getJSONObject(1).optBoolean("missed") && records.getJSONObject(1).has("connected_at"), "answered call marked missed");
         check(!records.getJSONObject(2).optBoolean("missed"), "outgoing call marked missed");

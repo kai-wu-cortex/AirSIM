@@ -2,6 +2,7 @@ package com.airsim.phonecontrol;
 
 /** Replace only the external privileged Binder/AudioManager boundary. */
 final class ShizukuBridgeManager {
+    static boolean recentBearerRelease(int slot, long end) { return false; }
     static final ShizukuBridgeManager INSTANCE = new ShizukuBridgeManager();
     static ShizukuBridgeManager get(android.content.Context context) { return INSTANCE; }
     final Platform platform = new Platform();

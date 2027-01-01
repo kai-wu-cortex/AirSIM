@@ -95,6 +95,8 @@ public final class ShizukuBridgeUserService extends Binder {
                 case PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE ->
                         data.dataAvail() > 0 ? startWithServer(data.readStrongBinder()) : ensureBridgeStarted();
                 case PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT -> handsfreePermit(data.readInt());
+                case PrivilegedBridgeProtocol.TRANSACTION_BEARER_RELEASE ->
+                        Boolean.toString(CarrierReleaseEvidence.recentModemRelease(data.readInt(), data.readLong()));
                 case PrivilegedBridgeProtocol.TRANSACTION_STATUS -> status();
                 case PrivilegedBridgeProtocol.TRANSACTION_SET_LOCAL_OUTPUT_MUTED -> {
                     boolean target = data.readInt() != 0;

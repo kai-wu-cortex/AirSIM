@@ -63,6 +63,10 @@ public final class RemoteAudioSessionRegistry {
         return RemoteCallAudioScope.SHARED.ownsCall(callID);
     }
 
+    static synchronized boolean ownsVoWLAN(String callID) {
+        return vowlan && !voble && cloud.isEmpty() && RemoteCallAudioScope.SHARED.ownsCall(callID);
+    }
+
     static synchronized boolean ownsCall(java.util.List<String> calls) { return active() && RemoteCallAudioScope.SHARED.owns(calls); }
 
     static synchronized void resetForTests() { vowlan = false; voble = false; cloud.clear(); }

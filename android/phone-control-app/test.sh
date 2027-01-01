@@ -97,11 +97,14 @@ mkdir -p "$OUT"
   "$ROOT"/src/com/airsim/phonecontrol/AudioRouteMemory.java \
   "$ROOT"/src/com/airsim/phonecontrol/PCMRelayTelemetry.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallDiagnosticFlow.java \
+  "$ROOT"/src/com/airsim/phonecontrol/CarrierReleaseEvidence.java \
+  "$ROOT"/test/com/airsim/phonecontrol/CarrierReleaseEvidenceTests.java \
   "$ROOT"/src/com/airsim/phonecontrol/CallFlowPresentation.java \
   "$ROOT"/src/com/airsim/phonecontrol/HostStatusPresentation.java \
   "$ROOT"/test/com/airsim/phonecontrol/PhoneOverviewTests.java \
   "$ROOT"/test/com/airsim/phonecontrol/CallDiagnosticFlowTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.CallDiagnosticFlowTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.CarrierReleaseEvidenceTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PhoneOverviewTests
 "$JAVAC" --release 17 -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/FeedbackUploadPolicy.java \

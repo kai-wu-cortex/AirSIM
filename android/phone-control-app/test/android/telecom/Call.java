@@ -32,7 +32,8 @@ public class Call {
         private final int direction;
         private final android.net.Uri handle;
         private final PhoneAccountHandle accountHandle = null;
-        private final DisconnectCause disconnectCause = new DisconnectCause(0);
+        private DisconnectCause disconnectCause = new DisconnectCause(0);
+        public void setDisconnectForTest(DisconnectCause cause) { disconnectCause = cause; }
         Details(int direction, String number) { this.direction = direction; handle = android.net.Uri.parse(number.matches("(?i)^(sip|sips|tel):.*") ? number : "tel:" + number); }
         public int getCallDirection() { return direction; }
         public android.net.Uri getHandle() { return handle; }

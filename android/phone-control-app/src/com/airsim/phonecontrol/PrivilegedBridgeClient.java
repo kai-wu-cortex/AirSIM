@@ -79,6 +79,18 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         } finally { reply.recycle(); data.recycle(); }
     }
 
+    boolean bearerRelease(int slot, long endedAt) throws RemoteException {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedBridgeProtocol.DESCRIPTOR);
+            data.writeInt(slot);
+            data.writeLong(endedAt);
+            if (!binder.transact(PrivilegedBridgeProtocol.TRANSACTION_BEARER_RELEASE, data, reply, 0)) return false;
+            reply.readException();
+            return "true".equals(reply.readString());
+        } finally { reply.recycle(); data.recycle(); }
+    }
+
     String ensureDialerRole() throws RemoteException {
         return transact(PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE, false, false);
     }
