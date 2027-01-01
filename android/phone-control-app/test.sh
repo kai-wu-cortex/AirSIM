@@ -117,6 +117,8 @@ mkdir -p "$OUT"
 sh "$ROOT/test-sms-notification.sh"
 assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   '!FeedbackUploadPolicy.allows(trigger)' 'feedback upload must gate collection and network access'
+assert_contains "$ROOT/src/com/airsim/phonecontrol/SMSCommandExecutor.java" \
+  'sms_capability_fallback' 'SMS capability fallback must remain diagnosable'
 "$JAVAC" --release 17 -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/AppUpdatePolicy.java \
   "$ROOT"/src/com/airsim/phonecontrol/AppUpdateSession.java \

@@ -156,7 +156,7 @@ AirSIM 会识别小米、Redmi、OPPO、OnePlus、realme、vivo、iQOO 和荣耀
 
 ## 短信发送
 
-Standalone 与 AVF Bridge 发信前共用同一项设备能力检查。Android 13 起，系统声明 `android.hardware.telephony.messaging` 时直接通过。对于漏报该特性的固件和 Android 10–12，只有设备声明 `android.hardware.telephony` 且 `TelephonyManager` 确认支持短信时才通过，避免把仅支持蜂窝数据的设备当作短信设备。发送权限和短信 SIM 仍单独检查。
+Standalone 与 AVF Bridge 发信前共用同一项设备能力检查。Android 13 起，系统声明 `android.hardware.telephony.messaging` 时直接通过。对于漏报该特性的固件和 Android 10–12，只有设备声明 `android.hardware.telephony` 且 `TelephonyManager` 确认支持短信时才通过，避免把仅支持蜂窝数据的设备当作短信设备。仅声明 GSM／CDMA 无线特性不能代替这项系统确认。能力检查走 `TelephonyManager` 回退时，本地 Debug 日志会留一条 `sms_capability_fallback` 事件（`evidence=telephony_plus_sms_capable`），只记录缺失特性名与 SDK 版本，不含号码、短信内容或订阅标识。发送权限和短信 SIM 仍单独检查。
 
 iPhone 经 VoWLAN 或云端 Relay 提交发信请求后，AVF Agent 把 `send_sms` 命令交给 Android Bridge。Android Bridge 收到指定卡的命令后，先确认该账户唯一对应有效的短信订阅。指定卡不可用或映射冲突时会返回错误。只有未指定卡时才使用系统默认短信卡。经系统短信服务分段发送时，每一段都收到系统「已发送」回执后，才向 Agent 回报成功。这个回执表示手机已把短信交给运营商网络，不代表收件人已收到。超时或失败时，请先在手机短信记录中核对，避免重复发送。短信命令与 Telecom 通话 ID 控制相互独立。
 

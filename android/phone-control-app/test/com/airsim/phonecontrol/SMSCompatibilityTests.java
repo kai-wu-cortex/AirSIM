@@ -7,7 +7,7 @@ import android.telephony.TelephonyManager;
 
 public final class SMSCompatibilityTests {
     public static void main(String[] args) throws Exception {
-        for (int sdk = 29; sdk <= 36; sdk++) {
+        for (int sdk = 29; sdk <= 37; sdk++) {
             Build.VERSION.SDK_INT = sdk;
             Context context = new Context();
             context.setSystemService(SmsManager.class, SmsManager.getDefault());
@@ -84,6 +84,12 @@ public final class SMSCompatibilityTests {
         var command = new AgentCommand("fixture", "send_sms", "", "10086", "synthetic", "");
         if (SMSCommandExecutor.execute(sendContext, command).success() || privilegedCalls[0] != 0)
             throw new AssertionError("data-only device reached SMS sender");
+        // GSM/CDMA radio features alone must never imply SMS capability: the
+        // TelephonyManager probe stays authoritative.
+        sendContext.getPackageManager().features.add("android.hardware.telephony.gsm");
+        sendContext.getPackageManager().features.add("android.hardware.telephony.cdma");
+        if (SMSCommandExecutor.supportsSystemSMS(sendContext))
+            throw new AssertionError("radio features must not imply SMS capability");
         phone.smsCapable = true;
         int[] history={0};
         SMSCommandExecutor.setSuccessObserver((sentCommand,sub,started)->{history[0]++;if(sub<0||started<=0)throw new AssertionError("lost actual SIM/history time");});
@@ -107,7 +113,7 @@ public final class SMSCompatibilityTests {
             Build.VERSION.SDK_INT = sdk;
             explicitAccountNeverFallsBack(sendContext);
         }
-        System.out.println("SMSCompatibilityTests passed (API 29–36, explicit SIM 2, shared executor and VoBLE fallback, no SMS sent)");
+        System.out.println("SMSCompatibilityTests passed (API 29–37, explicit SIM 2, shared executor and VoBLE fallback, no SMS sent)");
     }
 
     private static void explicitAccountNeverFallsBack(Context context) {
