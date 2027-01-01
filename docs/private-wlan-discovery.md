@@ -1,7 +1,6 @@
 # Private Wi-Fi and hotspot discovery
 
-The Android source build 0.9.12 (161) includes these changes. The published
-v0.9.12 APK is build 160. For Bluetooth-assisted setup on the same network,
+Android 0.9.13 (162) includes these changes. For Bluetooth-assisted setup on the same network,
 see [VoWLAN 靠近配对](nearby-pairing.md).
 
 Android keeps listener ownership in VoWLANGatewaySet

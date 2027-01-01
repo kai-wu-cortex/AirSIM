@@ -27,7 +27,7 @@
 
 ### 开始前
 
-- **配套版本**　选用 `tether` 分支从 [`e11a97a`](https://github.com/kai-wu-cortex/AirSIM/commit/e11a97aac5e018e5c4fb1d761893a538044fa926) 起包含扫码功能的同一提交，构建服务端、iPhone 和 Android Standalone。v0.9.12 发布包、AVF Bridge 和 Debian Agent 没有这套扫码接口。
+- **配套版本**　使用 [v0.9.13 发布包](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.13) 中的 Android Standalone（162）及对应的 iPhone（221），并按下方命令取得同一版本的服务端。v0.9.12 发布包、AVF Bridge 和 Debian Agent 不支持这套扫码流程。
 - **服务器**　准备 Docker Engine、支持 [`up --wait --wait-timeout`](https://docs.docker.com/reference/cli/docker/compose/up/) 的 Compose 插件、Git 和持久化磁盘。先确认 `docker info`、`docker compose version` 能正常执行。使用单独目录和项目。请勿在现有生产部署目录运行。
 - **客户端标识**　先查 iPhone 主 App 的实际 Bundle ID。脚本默认 `com.eric3u.airsim`，仓库 Xcode 工程的 `com.example.airsim` 是占位符。自行签名后以实际安装包为准。下方 `org.example.airsim` 仅为示例，不能填扩展或 Watch 的标识。
 
@@ -36,8 +36,8 @@
 在新目录执行以下命令。已有对应源码时只需从仓库根目录进入 `push-relay-worker/self-hosted`。下文的 `./start.sh` 都在这个目录运行。
 
 ```sh
-git clone --branch tether --single-branch https://github.com/kai-wu-cortex/AirSIM.git AirSIM-tether
-cd AirSIM-tether/push-relay-worker/self-hosted
+git clone --branch v0.9.13 --single-branch https://github.com/kai-wu-cortex/AirSIM.git AirSIM-0.9.13
+cd AirSIM-0.9.13/push-relay-worker/self-hosted
 git rev-parse --short HEAD
 ```
 

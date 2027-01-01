@@ -1,16 +1,16 @@
 # AirSIM — Android 与 iPhone / Apple Watch 跨设备通话、短信和 VoWLAN
 
-[Apps v0.9.12 · Android 160 / iOS 220](docs/releases/0.9.12.md) 新增 iPhone 本机通话录音与导出，改进云端上行恢复、局域网重连和旧短信补收。AVF Linux Agent 保持 v0.4.7。
+[Apps v0.9.13 · Android 162 / iOS 221](docs/releases/0.9.13.md) 支持扫码连接自建 Relay、分别检查中继与官方唤醒，并改进双卡短信、通话音频与设备状态小组件。AVF Linux Agent 保持 v0.4.7。
 
-**`tether` 分支 · 开发版**　[自建 Relay 快速开始](push-relay-worker/self-hosted/PRIVATE-RELAY.md) · [iPhone 扫码与唤醒](iOS/README.md#自建-relay-与官方唤醒) · [安卓连接诊断](android-standalone/README.md#自建-relay-与熄屏检查)
+**扫码配置**　[自建 Relay 快速开始](push-relay-worker/self-hosted/PRIVATE-RELAY.md) · [iPhone 扫码与唤醒](iOS/README.md#自建-relay-与官方唤醒) · [安卓连接诊断](android-standalone/README.md#自建-relay-与熄屏检查)
 
-从提交 [`e11a97a`](https://github.com/kai-wu-cortex/AirSIM/commit/e11a97aac5e018e5c4fb1d761893a538044fa926) 起，`tether` 同时包含扫码版服务端、iPhone 和 Android Standalone。请用同一提交构建三端。[v0.9.12 发布包](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12) 仍是旧版安装入口，未包含这套扫码流程。
+自建 Relay 请使用 [v0.9.13 源码](https://github.com/kai-wu-cortex/AirSIM/tree/v0.9.13/push-relay-worker/self-hosted)，配合本版 iPhone 和 Android Standalone。官方唤醒可选，由签名方维护。只使用局域网时无需部署服务器。
 
 [![Android Standalone](https://img.shields.io/badge/Android-Standalone%20APK-3DDC84?logo=android&logoColor=white)](android-standalone/README.md)
 [![iOS](https://img.shields.io/badge/iOS-16.3%2B-000000?logo=apple&logoColor=white)](iOS/README.md)
 [![watchOS](https://img.shields.io/badge/watchOS-10%2B-000000?logo=apple&logoColor=white)](iOS/README.md)
 [![Android AVF](https://img.shields.io/badge/Android%20AVF-Linux%20arm64-FCC624?logo=linux&logoColor=black)](module/packaging/README.md)
-[![Apps release](https://img.shields.io/badge/Apps-v0.9.12-2563EB)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12)
+[![Apps release](https://img.shields.io/badge/Apps-v0.9.13-2563EB)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.13)
 [![AVF Agent release](https://img.shields.io/badge/AVF%20Agent-v0.4.7-0F766E)](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)
 [![Cloudflare Relay](https://img.shields.io/badge/Relay-airsim--push.remotepilot.site-F38020?logo=cloudflare&logoColor=white)](https://airsim-push.remotepilot.site/healthz)
 [![Project status](https://img.shields.io/badge/status-active%20development-1f6feb)](#项目状态)
@@ -42,14 +42,14 @@ AirSIM is a source-available, noncommercial project for calls and messages acros
 <img width="362" height="358" alt="image" src="https://github.com/user-attachments/assets/402158bb-2263-408c-a85f-00b34a16b1bd" />
 https://t.me/+TRDazm-qnXlhNGRl
 
-## 尚未发布的源码更新
+## 0.9.13 使用指南
 
 | 想做什么 | 操作方法 |
 | --- | --- |
 | 查看 iPhone 新功能 | 点开条目查看用法。可在「设置 → 支持 → 关于 AirSIM → 当前版本更新内容」重看，或在「支持 → 赞助 AirSIM」查看自愿赞助方式。[新功能页与赞助](docs/app-updates.md#iphone-新功能页与赞助) |
 | 自建 Relay 并扫码配置 | 在 iPhone「设置 → 设备 → 云端 Relay」点「复制提示词」，粘贴给能操作服务器的 AI。部署后在「服务器配置」扫码，同网同步安卓。[纯文本提示词](push-relay-worker/self-hosted/DEPLOY-PROMPT.txt) · [操作指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md) |
 | 查看安卓通话进度 | 在「状态」点「通话诊断」，或进「调试」对照当前通话与上一通，查看 N1–N9 节点并导出日志。[检测说明](docs/android-agent-audio-detection.md) |
-| 快速配对 | 两端使用更新后的源码构建，连接同一 Wi-Fi 或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。选择相同的临时编号，核对两端的六位数字后分别确认。[靠近配对步骤](docs/nearby-pairing.md) |
+| 快速配对 | 两端升级到 0.9.13，连接同一 Wi-Fi 或让 iPhone 加入安卓热点。安卓打开「一次性配对」，iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。选择相同的临时编号，核对两端的六位数字后分别确认。[靠近配对步骤](docs/nearby-pairing.md) |
 | 排查发现失败 | 允许 iPhone 访问本地网络，检查热点或路由器是否开启客户端隔离。蓝牙只辅助发现，VoWLAN 仍需要可达的局域网。也可使用[手动地址配对](docs/manual-ip-pairing.md)。 |
 | 分清哪台手机、哪张卡收到短信 | 同一发件人的短信按设备和线路区分。优先匹配本机号码，缺失时再使用订阅标识或卡槽。回复时无法唯一确认原卡，可点「选择回复线路」手动指定。[iPhone 操作说明](iOS/README.md#当前源码中的-iphone-功能) |
 | 区分同型号设备 | 在「设置 → 连接与设备」中为每台手机设置本地名称。设置、拨号和灵动岛共用厂商图标，切换设备后，灵动岛跟随当前选择。[图标与状态](docs/live-activity-status-reconciliation.md) |
@@ -119,20 +119,20 @@ VoBLE 是与 VoWLAN、云端 Relay 并列的模式选项，不是现有 Wi-Fi �
 
 | 组件 | 当前版本或地址 |
 | --- | --- |
-| Android Standalone / AVF Bridge | [`v0.9.12 (160)`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12)，推荐安装 Standalone |
-| iPhone / Apple Watch App | `0.9.12 (220)`，随 [v0.9.12](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.12) 提供 full／sideload unsigned IPA；TestFlight 通过 Apple 单独分发 |
+| Android Standalone / AVF Bridge | [`v0.9.13 (162)`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.13)，推荐安装 Standalone |
+| iPhone / Apple Watch App | `0.9.13 (221)`，随 [v0.9.13](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.9.13) 提供 full／sideload unsigned IPA；TestFlight 通过 Apple 单独分发 |
 | Android AVF Linux Agent | [`v0.4.7`](https://github.com/kai-wu-cortex/AirSIM/releases/tag/v0.4.7)（Debian 包版本 `0.4.7-1`） |
 | AirSIM Relay | `0.2.1` · [`https://airsim-push.remotepilot.site`](https://airsim-push.remotepilot.site/healthz) |
 | DJOneHub Relay | `https://push.remotepilot.site`（独立服务，AirSIM 不得使用） |
 
 ### 应用发布包
 
-[Apps v0.9.12（Android 160 / iOS 220）](docs/releases/0.9.12.md) 建议两端一起更新。自行运维完整版 Relay 的用户请同步更新服务端，以便查看双向通话统计和使用旧短信静默补收。扫码版需使用[配套开发版](push-relay-worker/self-hosted/PRIVATE-RELAY.md#开始前)。纯本地跨端功能仍属实验阶段。
+[Apps v0.9.13（Android 162 / iOS 221）](docs/releases/0.9.13.md) 建议两端一起更新。首次部署扫码版请阅读[自建 Relay 指南](push-relay-worker/self-hosted/PRIVATE-RELAY.md#开始前)。已有实例请先核对地址与持久卷，保留配置和待收短信。
 
-- `AirSIM-Android-Standalone-0.9.12.apk`：推荐新安装，内置 Agent，不依赖 AVF Linux。
-- `AirSIM-Android-AVF-0.9.12.apk`：旧 AVF 部署的 Android Bridge；不包含新的 Linux Agent。
-- `AirSIM-iOS-0.9.12-build220-unsigned.ipa`／`-sideload-unsigned.ipa`：公开未签名包，必须用部署者自己的 Team、Bundle ID 与 profiles 重签，不能直接安装或上传 TestFlight。
-- TestFlight：本版使用 production APNs 的 build 220，可用状态以 TestFlight 中的测试群组和 Apple 审核结果为准。
+- `AirSIM-Android-Standalone-0.9.13.apk`：推荐新安装，内置 Agent，不依赖 AVF Linux。
+- `AirSIM-Android-AVF-0.9.13.apk`：旧 AVF 部署的 Android Bridge；不包含新的 Linux Agent。
+- `AirSIM-iOS-0.9.13-build221-unsigned.ipa`／`-sideload-unsigned.ipa`：公开未签名包，必须用部署者自己的 Team、Bundle ID 与 profiles 重签，不能直接安装或上传 TestFlight。
+- TestFlight：本版使用 production APNs 的 build 221，可用状态以 TestFlight 中的测试群组和 Apple 审核结果为准。
 
 正式 APK 使用既有 AirSIM Release 证书，可覆盖同包名、同签名安装；不要先卸载或清除配对数据。历史版本与旧 Android 10–13 修复包仍保留在 [Releases](https://github.com/kai-wu-cortex/AirSIM/releases)。Debug 包与正式包签名不同，不能直接覆盖。
 
@@ -192,7 +192,7 @@ open iOS/AirSIM.xcodeproj
 
 [直接复制默认提示词](push-relay-worker/self-hosted/DEPLOY-PROMPT.txt)适用于主 App 标识 `com.eric3u.airsim`。自签用户优先从 App 复制，自动带入实际标识。不要向 AI 发送登录密码、私钥或二维码。
 
-**手动部署扫码版**　准备好同一份 `tether` 源码、Docker 和一个解析到服务器的域名。下例适用于公网 TCP 80、443 空闲的服务器。请替换域名，并将 `ALLOWED_BUNDLE_ID` 改成 iPhone 主 App 的实际标识。
+**手动部署扫码版**　准备好`v0.9.13` 的源码、Docker 和一个解析到服务器的域名。下例适用于公网 TCP 80、443 空闲的服务器。请替换域名，并将 `ALLOWED_BUNDLE_ID` 改成 iPhone 主 App 的实际标识。
 
 ```sh
 cd push-relay-worker/self-hosted

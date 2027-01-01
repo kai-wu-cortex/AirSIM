@@ -4,7 +4,7 @@
 
 ## 当前源码中的 iPhone 功能
 
-以下说明适用于当前源码。已发布安装包的功能范围请查看[对应版本说明](https://github.com/kai-wu-cortex/AirSIM/releases)。
+[0.9.13（221）发布说明](../docs/releases/0.9.13.md) · [历史版本](https://github.com/kai-wu-cortex/AirSIM/releases)。iPhone、Watch 和扩展使用同一构建号。
 
 - **新功能页**　首次启动时可以展开查看扫码自建 Relay、云端分项自检、双卡短信和灵动岛续期的用法。点「下载安卓端」查看下载二维码，点「开始使用」或右上角关闭即可继续。通过「设置 → 支持 → 关于 AirSIM → 当前版本更新内容」可随时[重看说明](../docs/app-updates.md#iphone-新功能页与赞助)。
 - **自愿赞助**　点新功能页底部的「赞助 AirSIM」，或前往「设置 → 支持 → 赞助 AirSIM」。可以直接用另一台设备在微信中扫码，也可点「保存到相册」，再用微信「扫一扫 → 相册」选取图片。仅保存时申请添加照片权限。赞助不影响任何功能。
@@ -17,7 +17,7 @@
 
 ## 自建 Relay 与官方唤醒
 
-使用 `tether` 同一提交的 iPhone、[Android Standalone](../android-standalone/README.md#自建-relay-与熄屏检查) 和[扫码版服务器](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)。从「设置 → 设备 → 云端 Relay」进入，部分布局显示为「连接与设备」。以下操作请在通话结束、允许云端连接时进行。
+使用 `v0.9.13` 配套的 iPhone、[Android Standalone](../android-standalone/README.md#自建-relay-与熄屏检查) 和[扫码版服务器](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)。从「设置 → 设备 → 云端 Relay」进入，部分布局显示为「连接与设备」。以下操作请在通话结束、允许云端连接时进行。
 
 1. **复制提示词**　在「AI 一键部署自建 Relay」点「复制提示词」，无需展开。粘贴给有目标服务器权限的 AI，它会检查环境、执行 Docker 部署并返回验收结果。App 自动带入当前主 App 标识。需要指定域名或固定公网 IPv4 时，展开「指定部署参数（可选）」。打开「提示词中包含唤醒网关」才会带上本机选定的公开网关地址。复制不会向服务器发送请求。已有健康实例时直接在自己的终端执行 `./start.sh pair`。
 2. **扫描并核对**　在「服务器配置」点「扫描自建 Relay 二维码」，检查「将连接到」中的 HTTPS 主机与端口。相机不可用时，用 `./start.sh pair --uri` 生成配置链接，选择「粘贴配置链接 → 检查配置」。邀请有效期 5 分钟，只可领取一次。不要把链接发到聊天里。

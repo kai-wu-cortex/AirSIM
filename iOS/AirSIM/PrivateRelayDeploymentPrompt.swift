@@ -40,8 +40,8 @@ enum PrivateRelayDeploymentPrompt {
 
         1. \(target)检查 DNS、端口、磁盘、Git、Docker Engine 和 Compose v2，按授权补齐。保留生产服务和持久卷，隔离目录、AIRSIM_PRIVATE_PROJECT 和端口。已有实例核对 .private-relay.env 和 ./start.sh status，匹配且健康就复用。未经允许不覆盖配置、不改防火墙。
         2. 缺少源码时在新目录执行
-        git clone --depth 1 --branch tether https://github.com/kai-wu-cortex/AirSIM.git AirSIM-tether
-        cd AirSIM-tether/push-relay-worker/self-hosted
+        git clone --depth 1 --branch v0.9.13 https://github.com/kai-wu-cortex/AirSIM.git AirSIM-0.9.13
+        cd AirSIM-0.9.13/push-relay-worker/self-hosted
         3. 核对 PRIVATE-RELAY.md 和 start.sh。\(mode)反代仅转发 /healthz、/v1/*、/v2/* 到 127.0.0.1:8787，支持 WebSocket 和长轮询。\(wake)首次部署用非交互命令
         ALLOWED_BUNDLE_ID=\(bundleID) ./start.sh \(external ? "--external " : "")\(destination)\(suffix) >/dev/null
         4. 用 ./start.sh status 检查容器，外网验证 HTTPS、WSS 和 /healthz。核对 ok、service、origin、private_bundle_id、wake_gateway 及 private_relay、e2e_sms、agent_command_routing 三项能力。按授权修复并复测，未实测项标明待验证。

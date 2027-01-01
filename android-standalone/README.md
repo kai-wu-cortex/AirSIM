@@ -2,9 +2,9 @@
 
 [首次配置](#安装与首次配置) · [自建 Relay 与熄屏检查](#自建-relay-与熄屏检查) · [构建与测试](#构建与测试) · [通话诊断](../docs/android-agent-audio-detection.md)
 
-这是 `tether` 开发分支的 Standalone 说明。需要自建 Relay 扫码时，请从同一提交构建安卓、iPhone 和服务器。已发布 APK 的功能以[发布说明](https://github.com/kai-wu-cortex/AirSIM/releases)为准。
+[0.9.13（162）发布说明](../docs/releases/0.9.13.md) · [下载 Standalone APK](https://github.com/kai-wu-cortex/AirSIM/releases/download/v0.9.13/AirSIM-Android-Standalone-0.9.13.apk)。使用扫码版自建 Relay 时，请同时更新 iPhone 和服务器。
 
-## 当前源码中的改动
+## 0.9.13 的改动
 
 - **Android 17 通话**　修复部分手机在虚拟免提不可用、回到普通 PCM 时卡在 N4 媒体握手的问题。Android 14 起，播放端会核对音轨所属的进程和软件包。较早的系统沿用原来的播放方式。
 - **防回声（默认关闭）**　在「设置 → 音频与权限 → 音频兼容性」手动选择「防回声 · 最低音量并静音本机麦克风」。iPhone 接管已接通的电话后，安卓将通话音量降至最低非零档，并检查本机麦克风是否已静音。最低档仍可能有听筒声。若对方听不到你说话，请切回「自动适配」。挂断、远端连接中断或切换策略后恢复原来的麦克风和音量状态。
@@ -26,7 +26,7 @@ AirSIM 是统一的安卓应用，不区分三星版、Redmi 版或其他厂商�
 
 未发布试验性适配：Redmi 9（lancelot / mt6768）显式选择通话下行端口、匹配上行原生 PCM 格式，并诊断系统采集静音。用户已在 Debug 129 + Shizuku 13.5.4 上确认双向可听；Debug 130 新增的运营商早期媒体仍待真机验收。[适配与测试说明](../docs/android-redmi9-pcm-adaptation.md)。
 
-### Standalone 界面（开发版）
+### Standalone 界面（0.9.13）
 
 | 页面 | 常用操作 |
 | --- | --- |

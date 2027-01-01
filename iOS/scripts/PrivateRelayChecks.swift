@@ -57,7 +57,7 @@ struct PrivateRelayChecks {
         // The clipboard template must work before pairing and contain only public examples.
         let bundle = "org.example.airsim"
         let prompt = PrivateRelayDeploymentPrompt.make(bundleID: bundle)!
-        for fragment in ["直接部署", "--branch tether https://github.com/kai-wu-cortex/AirSIM",
+        for fragment in ["直接部署", "--branch v0.9.13 https://github.com/kai-wu-cortex/AirSIM",
                          "push-relay-worker/self-hosted", "PRIVATE-RELAY.md", "Docker Engine", "Compose v2",
                          "ALLOWED_BUNDLE_ID=org.example.airsim ./start.sh \"$HOST\" >/dev/null",
                          "./start.sh --external", "./start.sh status", "/healthz", "WSS", "private_bundle_id",

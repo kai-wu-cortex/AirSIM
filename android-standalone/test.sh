@@ -114,7 +114,7 @@ for manifest in (standalone, bridge):
                for p in manifest.findall("uses-permission")):
         raise SystemExit("FAIL: Wi-Fi and hotspot discovery require multicast permission")
 VERSION_CHECK
-assert_contains "$MANIFEST" 'android:versionName="0.9.12"' \
+assert_contains "$MANIFEST" 'android:versionName="0.9.13"' \
   'standalone version name does not match the current Android candidate'
 assert_contains "$MANIFEST" 'com.airsim.phonecontrol.STANDALONE_AGENT' \
   'standalone runtime flag is missing'
