@@ -26,9 +26,11 @@ test("a staged listener without its Apple provider is never ready or accepting r
   server.listen(0,"127.0.0.1"); await once(server,"listening");
   t.after(()=>{server.closeAllConnections();server.close();});
   const url="http://127.0.0.1:"+server.address().port;
-  const health=await fetch(url+"/healthz");
-  assert.equal(health.status,503);
-  assert.deepEqual(await health.json(),{ok:false,service:"airsim-wake"});
+  for (const path of ["/v1/wake/healthz","/healthz"]) {
+    const health=await fetch(url+path);
+    assert.equal(health.status,503);
+    assert.deepEqual(await health.json(),{ok:false,service:"airsim-wake"});
+  }
   for (const path of [enroll, deliver, revoke]) {
     const response=await fetch(url+path,{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
     assert.equal(response.status,503);
@@ -146,11 +148,19 @@ test("delivery retry is limited to an explicit transient rejection; ambiguous ou
   assert.equal((await gateway.handle(deliver,body)).body.duplicate,true);
 });
 
-test("loopback gateway JSON limits and Apple provider wiring use only fixed Apple URLs, no real push", async t=>{
+for (const [mode, checkOrigin, pushOrigin] of [
+  ["sandbox", "https://api.development.devicecheck.apple.com", "https://api.sandbox.push.apple.com"],
+  ["production", "https://api.devicecheck.apple.com", "https://api.push.apple.com"],
+]) {
+  test(`loopback gateway enforces ${mode} Apple routing, JSON limits and revocation without real pushes`,
+    t=>checkAppleRouting(t,mode,checkOrigin,pushOrigin));
+}
+
+async function checkAppleRouting(t,mode,checkOrigin,pushOrigin) {
   const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
   const key=privateKey.export({format:"pem",type:"pkcs8"});
   const verified=[], pushes=[];
-  const apple=appleProvider({team:"example",apnsKeyID:"apns",apnsKey:key,checkKeyID:"dc",checkKey:key,environment},{
+  const apple=appleProvider({team:"example",apnsKeyID:"apns",apnsKey:key,checkKeyID:"dc",checkKey:key,environment:mode},{
     post:async (url,options)=>{verified.push({url,options});return new Response("");},
     open:host=>({on(){},destroy(){},request(headers){
       const req=new PassThrough();
@@ -160,22 +170,42 @@ test("loopback gateway JSON limits and Apple provider wiring use only fixed Appl
       return req;
     }})
   });
-  const gateway=service(apple);
+  const gateway=service({...apple,environment:mode});
   const server=wakeServer(gateway);
   server.listen(0,"127.0.0.1"); await once(server,"listening");
   t.after(()=>{server.closeAllConnections();server.close();gateway.close();apple.close();});
   const send=async (path,value)=>fetch("http://127.0.0.1:"+server.address().port+path,
     {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(value)});
-  const g=newGrant();
+  const g={...newGrant(),environment:mode};
+  for (const path of ["/v1/wake/healthz","/healthz"]) {
+    const health=await fetch("http://127.0.0.1:"+server.address().port+path);
+    assert.equal(health.status,200);
+    assert.equal(health.headers.get("cache-control"),"no-store");
+    assert.deepEqual(await health.json(),{ok:true,service:"airsim-wake"});
+    assert.equal((await send(path,{})).status,404);
+  }
+  assert.equal(verified.length,0);
+  assert.equal(pushes.length,0);
   assert.equal((await send("/v1/events/call",g)).status,404);
   assert.equal((await send(enroll,{...g,device_token:"a".repeat(20000)})).status,413);
+  assert.equal((await send(enroll,{...g,environment:mode==="production"?"sandbox":"production"})).status,400);
+  assert.equal(verified.length,0);
   assert.equal((await send(enroll,g)).status,200);
-  assert.equal(verified[0].url,"https://api.development.devicecheck.apple.com/v1/validate_device_token");
+  assert.equal(verified[0].url,checkOrigin+"/v1/validate_device_token");
   assert.equal(JSON.parse(verified[0].options.body).device_token,g.device_token);
   assert.equal(verified[0].options.redirect,"error");
   assert.equal((await send(deliver,{route:g.route,ticket:g.ticket,envelope:call()})).status,202);
-  assert.equal(pushes[0].host,"https://api.sandbox.push.apple.com");
+  assert.equal(pushes[0].host,pushOrigin);
   assert.equal(pushes[0].headers["apns-push-type"],"voip");
   assert.equal(pushes[0].headers["apns-topic"],bundle+".voip");
   assert.equal(pushes[0].headers[":path"],"/3/device/"+g.voip_token);
-});
+  const deliverSMS=()=>send(deliver,{route:g.route,ticket:g.ticket,envelope:sms()});
+  assert.equal((await deliverSMS()).status,202);
+  assert.equal(pushes[1].host,pushOrigin);
+  assert.equal(pushes[1].headers["apns-push-type"],"alert");
+  assert.equal(pushes[1].headers["apns-topic"],bundle);
+  assert.equal(pushes[1].headers[":path"],"/3/device/"+g.alert_token);
+  assert.equal((await send(revoke,{route:g.route,owner:g.owner})).status,200);
+  assert.equal((await deliverSMS()).status,403);
+  assert.equal(pushes.length,2);
+}

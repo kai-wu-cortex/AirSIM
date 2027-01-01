@@ -9,7 +9,7 @@ PRIVATE_SERVER=Run start.sh from push-relay-worker/self-hosted with Docker Compo
 PRIVATE_DEFAULT=Foreground inbox and SMS catch-up. No Cloudflare account, APNS_P8 or DASHBOARD_TOKEN
 PRIVATE_HEALTH=Check /healthz for capabilities.private_relay=1, origin, private_bundle_id and wake_gateway, then verify WSS
 PRIVATE_QR=Noninteractive startup. The owner runs ./start.sh pair in a trusted terminal and scans within five minutes. Never return QR codes or configuration links in logs or chat
-PRIVATE_WAKE=Optional signer-operated gateway. See push-relay-worker/wake-gateway/README.md. Match AIRSIM_WAKE_GATEWAY_URL and WAKE_GATEWAY_URL, then enable explicitly on iPhone
+PRIVATE_WAKE=Optional signer-operated gateway. See push-relay-worker/wake-gateway/README.md. Match WAKE_GATEWAY_URL to the iPhone selection (AIRSIM_WAKE_GATEWAY_URL by default or an explicitly confirmed compatible gateway). Verify /v1/wake/healthz identifies airsim-wake (legacy /healthz only after 404 or 405). Ordinary Relay and wake may share HTTPS 443. Deploy only the user’s QR Relay. Enable wake manually on iPhone
 PRIVATE_QA=Separate foreground SMS, two-way calls, Android screen-off heartbeats, iPhone locked alerts and rollback
 FULL_ECS_RUNBOOK=push-relay-worker/self-hosted/README.md
 REMAINING_SECTIONS=Full Cloudflare deployment only

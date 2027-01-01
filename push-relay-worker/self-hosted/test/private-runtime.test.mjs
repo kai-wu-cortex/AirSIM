@@ -27,6 +27,9 @@ test('real workerd: private invitations, no Apple, E2E inbox, both PCM direction
   const config = {PRIVATE_ORIGIN:'https://private.example:8443', DASHBOARD_TOKEN: 'test-only-'.repeat(8), ALLOWED_BUNDLE_ID: 'com.example.airsim'};
   assert.throws(()=>generateConfig({config:{...config,APNS_P8:'not allowed'},dataDir}));
   assert.throws(()=>generateConfig({config:{...config,WAKE_GATEWAY_URL:config.PRIVATE_ORIGIN},dataDir}));
+  // A test server can expose two independent HTTPS services on the same host.
+  assert.doesNotThrow(()=>generateConfig({config:{...config,
+    PRIVATE_ORIGIN:"https://192.0.2.11:18443",WAKE_GATEWAY_URL:"https://192.0.2.11:18444"},dataDir}));
   const configPath = join(dir, 'config.capnp');
   await writeFile(configPath, generateConfig({ config, dataDir, httpPort, maintenancePort, apnsPort }));
   let child, logs = '', sockets = [];
@@ -215,6 +218,9 @@ test('real workerd: private invitations, no Apple, E2E inbox, both PCM direction
   await writeFile(configPath,cfg);
   await start();
   const wake={...auth,enabled:true,gateway:config.WAKE_GATEWAY_URL,route:grant.route,ticket:grant.ticket};
+  const publicHealth=await (await fetch(origin+"/healthz")).json();
+  assert.equal(publicHealth.origin,config.PRIVATE_ORIGIN);
+  assert.equal(publicHealth.wake_gateway,config.WAKE_GATEWAY_URL);
   assert.equal((await post("/v1/private/wake",{...wake,gateway:"https://else.example"})).status,400);
   assert.equal((await post("/v1/private/wake",wake)).status,200);
   const ring={...incoming,call_uuid:randomUUID(),call_id:"second",expires_at:new Date(Date.now()+30000).toISOString()};
@@ -258,6 +264,9 @@ test('real workerd: private invitations, no Apple, E2E inbox, both PCM direction
   // A deployment change may not redirect the user's existing ticket.
   await writeFile(configPath,cfg.replaceAll("https://wake.example","https://moved.example"));
   await start();
+  const migrated=await (await fetch(origin+"/healthz")).json();
+  assert.equal(migrated.origin,config.PRIVATE_ORIGIN);
+  assert.equal(migrated.wake_gateway,"https://moved.example");
   assert.equal((await (await post("/v1/private/events",auth)).json()).wake_enabled,false);
   await post("/v1/events/sms",{...sms,delivery_id:"changed-gateway"});
   await delay(450);

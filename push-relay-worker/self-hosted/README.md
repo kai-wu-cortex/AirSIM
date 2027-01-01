@@ -1,6 +1,6 @@
 # AirSIM ECS / VPS 完整版 Relay
 
-**想要 Docker 一键启动并用 iPhone 扫码，请看 [自建 Relay 快速开始](PRIVATE-RELAY.md)。** 本页介绍需要自行配置 Apple 服务端凭据的完整部署。两种模式使用不同的注册方式和数据目录。
+**需要 AI 部署和 iPhone 扫码时，从 App 复制提示词，或使用[默认提示词](DEPLOY-PROMPT.txt)和[自建 Relay 快速开始](PRIVATE-RELAY.md)。** 本页介绍需要自行配置 Apple 服务端凭据的完整部署。两种模式使用不同的注册方式和数据目录。
 
 同一个目录包含两套入口。请先按需求选定一条，测试前检查目标目录、端口和数据卷。
 
@@ -58,6 +58,8 @@ tar -tzf source.tar.gz | grep 'self-hosted/systemd/airsim-relay.service'
 使用你控制的固定公网 IPv4 或独立域名，并配置客户端信任的 HTTPS 证书。以下步骤针对完整 ECS 的公网 IPv4 入口。扫码版请使用[内置 HTTPS 或外部代理](PRIVATE-RELAY.md#选择一种-https-入口)，无需执行此段 Certbot 操作。
 
 入口由独立的 `airsim-relay-https.service` 管理，使用 Nginx 1.24.0（系统供应商维护版本）。`configure-ip.mjs IPv4 OUTPUT [--tls]` 生成配置：先生成 HTTP 验证入口，签发证书后加 `--tls` 生成正式入口。TCP 80 仅响应 ACME 验证路径，其他路径返回 404；TCP 443 提供 API、Dashboard 和 WSS。安全组与系统防火墙只为本次服务增加 80/443，内部三个端口仍绑定回环。默认访问日志关闭，避免媒体 URL 凭据落盘。
+
+配置官方生产入口的维护者可按[同一 IP 分流](../wake-gateway/README.md#官方普通-relay-与唤醒共用-https-入口)说明，给 `configure-ip.mjs` 增加 `--tls --wake`。默认配置不转发唤醒请求。部署用户自己的扫码版无需执行此步骤。
 
 IP 入口安装时需要 Nginx、Python 3.11，以及 `/opt/airsim-relay/certbot` 中的 Certbot 5.9.0 独立环境；将 `configure-ip.mjs`、`reload-https.sh` 放在 `/opt/airsim-relay/ip-entry/`，后者设为可执行。准备 `/var/lib/airsim-acme-webroot` 和 Nginx 可写的 `/var/cache/airsim-relay-https`，安装对应 systemd 单元。已有有效证书时不要重复签发。
 

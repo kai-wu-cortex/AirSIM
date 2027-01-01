@@ -17,7 +17,8 @@ export function wakeServer(gateway) {
     // A staging operator can bring up TLS before provisioning the Apple provider.
     // Never treat a listening TCP socket alone as a functioning push gateway.
     const ready = typeof gateway?.handle === "function";
-    if (req.url === "/healthz" && req.method === "GET")
+    // The developer's HTTPS listener may also serve the ordinary Relay at /healthz.
+    if (req.method === "GET" && (req.url === "/v1/wake/healthz" || req.url === "/healthz"))
       return finish(ready ? 200 : 503,{ok:ready,service:"airsim-wake"});
     if (req.method !== "POST" || !["/v1/wake/enroll","/v1/wake/revoke","/v1/wake/deliver"].includes(req.url))
       return finish(404);

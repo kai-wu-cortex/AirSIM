@@ -1,0 +1,41 @@
+[Unit]
+Description=AirSIM official wake gateway (Apple production)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=airsim-wake
+Group=airsim-wake
+WorkingDirectory=/opt/airsim-wake/current
+EnvironmentFile=/etc/airsim-wake/production.env
+Environment=APPLE_ENVIRONMENT=production
+Environment=APNS_P8_PATH=/etc/airsim-wake/push.p8
+Environment=DEVICECHECK_P8_PATH=/etc/airsim-wake/check.p8
+Environment=WAKE_DATA_DIR=/var/lib/airsim-wake
+Environment=WAKE_PORT=8792
+ExecStart=/opt/airsim-wake/bin/node --max-old-space-size=64 /opt/airsim-wake/current/server.mjs
+Restart=on-failure
+RestartSec=6
+TimeoutStopSec=30s
+UMask=0077
+StateDirectory=airsim-wake
+StateDirectoryMode=0700
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=true
+LimitCORE=0
+LimitNOFILE=2048
+TasksMax=48
+MemoryMax=160M
+
+[Install]
+WantedBy=multi-user.target

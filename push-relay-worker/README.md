@@ -4,12 +4,12 @@
 
 | 方案 | 用户入口 | Apple 推送与存储 |
 | --- | --- | --- |
-| [Docker 扫码版](self-hosted/PRIVATE-RELAY.md) | iPhone「扫描自建 Relay 二维码」 | 服务器端无需 Apple 凭据，使用独立 `private_state` 卷。默认前台收取，可选官方唤醒 |
+| [Docker 扫码版](self-hosted/PRIVATE-RELAY.md) | iPhone「AI 一键部署自建 Relay」或[默认提示词](self-hosted/DEPLOY-PROMPT.txt)，再到「服务器配置」扫码 | 服务器端无需 Apple 凭据，使用独立 `private_state` 卷。默认前台收取，可选官方唤醒 |
 | [ECS / VPS 完整版](self-hosted/README.md) | iPhone「保存 Relay 地址」 | 自己管理 APNs、Dashboard 和本地 workerd 数据 |
 | 本文的 Cloudflare 完整版 | iPhone「保存 Relay 地址」 | 自己管理 APNs、Worker、KV、Durable Objects 与域名 |
-| [官方唤醒网关](wake-gateway/README.md) | 在扫码版上手动开启「官方唤醒」 | 由签名方单独部署，向 Apple 投递通知。通话音频和指令仍通过自建 Relay |
+| [官方唤醒网关](wake-gateway/README.md) | 在「服务器配置」核对默认或自定义网关地址，再手动开启唤醒 | 由签名方单独部署，向 Apple 投递通知。通话音频和指令仍通过自建 Relay |
 
-先从外部网络访问实际域名的 `/healthz`。扫码版会返回 `capabilities.private_relay: 1`、`origin`、`private_bundle_id` 和 `wake_gateway`。传统部署没有扫码能力。仅看 `version`、`e2e_sms` 或 HTTP 200 不能选定配置方式。切换部署前，按[恢复步骤](self-hosted/PRIVATE-RELAY.md#5-日常操作与撤销)先同步恢复原配置，不要在通话中切换或混用两套注册信息。
+iPhone 的「云端连接自检」可单独检查唤醒网关和自建 Relay。用户的扫码版 Relay 检查 `/healthz`。开发者维护的唤醒网关检查 `/v1/wake/healthz`，应返回 `ok=true` 和 `airsim-wake`。官方普通 Relay 与唤醒网关可[共用 HTTPS 入口](wake-gateway/README.md#官方普通-relay-与唤醒共用-https-入口)。扫码版会返回 `capabilities.private_relay: 1`、`origin`、`private_bundle_id` 和 `wake_gateway`。传统部署没有扫码能力。仅看 `version`、`e2e_sms` 或 HTTP 200 不能选定配置方式。两个扫码版之间可在新版客户端选择[更换自建 Relay](self-hosted/PRIVATE-RELAY.md#更换自建服务器)。返回完整版前，先[恢复原配置](self-hosted/PRIVATE-RELAY.md#恢复首次自建之前的配置)。请在通话结束后操作。
 
 以下章节只适用于完整 Cloudflare 部署。多安卓命令的设备归属和升级顺序见[定向路由](../docs/relay-agent-routing.md)。[反馈](../docs/manual-feedback-policy.md)只允许用户手动提交。示例中的域名、Cloudflare 资源、Apple Team ID 和密钥均需替换。测试资源与生产环境、DJOneHub 及其他 AirSIM 实例分别隔离，不能复用设备密钥、授权令牌或数据存储。旧部署记录仅用来追溯版本。
 
