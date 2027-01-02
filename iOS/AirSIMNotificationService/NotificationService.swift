@@ -3,22 +3,29 @@ import UserNotifications
 /// Replaces the Relay's placeholder ("AirSIM／新短信") for end-to-end encrypted SMS (issue #24) with
 /// the decrypted sender and text, using the key the app keeps in the shared keychain group. Other
 /// pushes pass through unchanged, except scoped missed-call alerts which replace
-/// stale ringing/local notifications. Decryption remains synchronous.
+/// stale ringing/local notifications. SMS decryption uses only the local Keychain.
 final class NotificationService: UNNotificationServiceExtension {
     private let completionLock = NSLock()
     private var handler: ((UNNotificationContent) -> Void)?
-    private var bestContent: UNMutableNotificationContent?
+    private var bestContent: UNNotificationContent?
 
-    private func finish(_ content: UNNotificationContent) {
+    private func finish(_ content: UNNotificationContent? = nil, replacing stale: [String] = []) {
         completionLock.lock()
         let completion = handler
+        let result = content ?? bestContent
         handler = nil
+        bestContent = nil
         completionLock.unlock()
-        completion?(content)
+        // A late lookup must not withdraw an alert after iOS took the fallback.
+        guard let completion, let result else { return }
+        if !stale.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
+        }
+        completion(result)
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if let bestContent { finish(bestContent) }
+        finish()
     }
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
@@ -26,8 +33,10 @@ final class NotificationService: UNNotificationServiceExtension {
             contentHandler(request.content)
             return
         }
+        completionLock.lock()
         handler = contentHandler
-        bestContent = content
+        bestContent = request.content
+        completionLock.unlock()
         if content.userInfo["airsim_private"] != nil {
             guard let inner = PrivateRelayVault.unpack(content.userInfo) else {
                 // An oversized event stays in the authenticated inbox. Never render untrusted text.
@@ -53,34 +62,87 @@ final class NotificationService: UNNotificationServiceExtension {
                     if let a = info["call_uuid"] as? String, let b = old["call_uuid"] as? String, a != b { return false }
                     return true
                 }.map { $0.request.identifier }
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
-                self.finish(content)
+                self.finish(content, replacing: stale)
             }
             return
-        }
-        let outcome = E2ESMSPush.open(content.userInfo, store: KeychainE2EKeyStore.shared)
-        if let notification = E2ESMSPush.notification(for: outcome) {
-            content.title = notification.title
-            if let subtitle = notification.subtitle { content.subtitle = subtitle }
-            content.body = notification.body
-            if let thread = notification.threadIdentifier { content.threadIdentifier = thread }
         }
         guard content.userInfo["event"] as? String == "incoming_sms" else {
             finish(content)
             return
         }
+        if content.userInfo["e2e"] != nil {
+            applyPreview(.undecryptable, to: content)
+            rememberPreview(content)
+        }
+        E2ESMSPush.openForNotification(content.userInfo, store: KeychainE2EKeyStore.shared) { outcome in
+            self.presentSMS(content, outcome: outcome)
+        }
+    }
+
+    private func rememberPreview(_ content: UNMutableNotificationContent) {
+        completionLock.lock()
+        defer { completionLock.unlock() }
+        if handler != nil { bestContent = content.mutableCopy() as? UNNotificationContent ?? bestContent }
+    }
+
+    private func applyPreview(_ outcome: E2ESMSPush.Outcome, to content: UNMutableNotificationContent) {
+        content.userInfo.removeValue(forKey: E2ESMSPush.deferredPreviewKey)
+        if !outcome.readable, content.userInfo["e2e"] != nil {
+            content.userInfo[E2ESMSPush.deferredPreviewKey] = true
+        }
+        if let notification = E2ESMSPush.notification(for: outcome) {
+            content.title = notification.title
+            content.subtitle = notification.subtitle ?? ""
+            content.body = notification.body
+            if let thread = notification.threadIdentifier { content.threadIdentifier = thread }
+        }
+    }
+
+    private func presentSMS(_ content: UNMutableNotificationContent, outcome: E2ESMSPush.Outcome) {
+        applyPreview(outcome, to: content)
         // An alert accepted earlier can reach an offline iPhone long after receipt.
         // Preserve its payload for history, without ringing for a backlog.
         if !SMSAlertFreshness.shouldAlert(userInfo: content.userInfo) {
             content.sound = nil
             content.interruptionLevel = .passive
         }
+        rememberPreview(content)
         let carrier = SMSCarrierDelivery(info: content.userInfo, outcome: outcome)
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
-            var stale = delivered.filter {
-                SMSNotificationIdentity.matches(content.userInfo, other: $0.request.content.userInfo,
-                    identifier: $0.request.identifier)
-            }.map { $0.request.identifier }
+            var stale: [String] = []
+            for prior in delivered.map(\.request) {
+                let old = prior.content.userInfo
+                guard SMSNotificationIdentity.matches(content.userInfo, other: old, identifier: prior.identifier)
+                else { continue }
+                if !outcome.readable {
+                    // A failed APNs retry must never evict a readable alert. Only
+                    // reuse an exact, already displayed local copy or a payload
+                    // that independently passes authenticated decryption.
+                    content.sound = nil
+                    content.interruptionLevel = .passive
+                    guard content.userInfo["e2e"] != nil, SMSNotificationIdentity.sameDelivery(content.userInfo, old)
+                    else { continue }
+                    if prior.trigger is UNPushNotificationTrigger {
+                        let previous = E2ESMSPush.open(old, store: KeychainE2EKeyStore.shared)
+                        guard case .decrypted = previous, let verified = E2ESMSPush.notification(for: previous)
+                        else { continue }
+                        content.title = verified.title
+                        content.subtitle = verified.subtitle ?? ""
+                        content.body = verified.body
+                        content.threadIdentifier = verified.threadIdentifier ?? ""
+                        content.userInfo = old
+                    } else {
+                        // Never promote a local history reference to a trusted
+                        // remote push. Tapping must still verify the envelope.
+                        content.title = prior.content.title
+                        content.subtitle = prior.content.subtitle
+                        content.body = prior.content.body
+                        content.threadIdentifier = prior.content.threadIdentifier
+                    }
+                    content.userInfo.removeValue(forKey: E2ESMSPush.deferredPreviewKey)
+                }
+                stale.append(prior.identifier)
+            }
             if let carrier, let prior = Self.carrierCopy(of: carrier, in: delivered) {
                 stale.append(prior.identifier)
                 if carrier.isPreview {
@@ -101,9 +163,8 @@ final class NotificationService: UNNotificationServiceExtension {
                 // without a second sound/banner, even while the host is suspended.
                 content.sound = nil
                 content.interruptionLevel = .passive
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: stale)
             }
-            self.finish(content)
+            self.finish(content, replacing: stale)
         }
     }
 

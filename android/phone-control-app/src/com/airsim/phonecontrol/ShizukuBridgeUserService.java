@@ -1,6 +1,8 @@
 package com.airsim.phonecontrol;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.provider.BaseColumns;
@@ -35,6 +37,8 @@ public final class ShizukuBridgeUserService extends Binder {
 
     private final Object lock = new Object();
     private final Object audioLock = new Object();
+    private final java.util.concurrent.atomic.AtomicBoolean notificationSmsBusy =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private final BoundedAudioOperation audioOperations = new BoundedAudioOperation(250);
     private String sourceApk = "";
     private String packageName = "";
@@ -115,6 +119,8 @@ public final class ShizukuBridgeUserService extends Binder {
                         sendSms(data.readString(), data.readString(), data.readInt(),
                                 data.createTypedArrayList(android.app.PendingIntent.CREATOR));
                 case PrivilegedBridgeProtocol.TRANSACTION_SMS_PREFLIGHT -> smsPreflight();
+                case PrivilegedBridgeProtocol.TRANSACTION_NOTIFICATION_SMS_MODE ->
+                        Integer.toString(notificationSmsMode(data));
                 case PrivilegedBridgeProtocol.TRANSACTION_RESOLVE_SMS_SUBSCRIPTION ->
                         resolveSmsSubscription(data.readString());
                 case PrivilegedBridgeProtocol.TRANSACTION_RESOLVE_SIM_METADATA ->
@@ -134,8 +140,45 @@ public final class ShizukuBridgeUserService extends Binder {
         }
     }
 
+    private int notificationSmsMode(Parcel data) {
+        // No root/shell exception here. Only the installed AirSIM UID can call
+        // this Binder transaction, even if Shizuku itself runs as root.
+        if (serviceContext == null || Binder.getCallingUid() != serviceContext.getApplicationInfo().uid
+                || data.dataAvail() != Integer.BYTES) return -1;
+        int confirmation = data.readInt();
+        if (confirmation != 0 && confirmation != 1) return -1;
+        long identity = Binder.clearCallingIdentity();
+        try { return notificationSmsMode(confirmation == 1); }
+        finally { Binder.restoreCallingIdentity(identity); }
+    }
+
+    // Also used in-process by the authenticated Root supervisor. No audio locks.
+    int notificationSmsMode(boolean allowConfirmed) {
+        if (serviceContext == null || !notificationSmsBusy.compareAndSet(false, true)) return -1;
+        try {
+            int uid = serviceContext.getApplicationInfo().uid;
+            return NotificationSmsAppOps.mode(packageName, uid, allowConfirmed, () -> smsAccessAllowed(uid));
+        } finally { notificationSmsBusy.set(false); }
+    }
+
+    private boolean smsAccessAllowed(int uid) {
+        if (shuttingDown || !PrivilegedBridgeProtocol.supportsUid(Process.myUid())
+                || !NotificationSmsAppOps.isXiaomi(Build.MANUFACTURER, Build.BRAND)) return false;
+        try {
+            PackageManager pm = serviceContext.getPackageManager();
+            return packageName.equals(serviceContext.getPackageName())
+                    && pm.getPackageUid(packageName, 0) == uid
+                    && pm.checkPermission(android.Manifest.permission.READ_SMS, packageName)
+                    == PackageManager.PERMISSION_GRANTED
+                    && (pm.getApplicationInfo("com.miui.securitycenter", 0).flags
+                    & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+        } catch (PackageManager.NameNotFoundException unavailable) { return false; }
+    }
+
     /** Synthetic text division only; never calls a send API. */
     private String smsPreflight() {
+        String blocked = SMSPrivilegedResult.preDispatchFailure(Build.VERSION.SDK_INT, Process.myUid());
+        if (blocked != null) return blocked;
         long identity = Binder.clearCallingIdentity();
         String stage = "manager";
         try {
@@ -163,6 +206,10 @@ public final class ShizukuBridgeUserService extends Binder {
         if (serviceContext == null) return "error:no_context";
         if (destination == null || destination.trim().isEmpty()
                 || body == null || body.trim().isEmpty()) return "error:invalid";
+        // Sui can run this service as root even in Shizuku-only mode. Check
+        // the sending process, not the app UID inherited from the Binder caller.
+        String blocked = SMSPrivilegedResult.preDispatchFailure(Build.VERSION.SDK_INT, Process.myUid());
+        if (blocked != null) return blocked;
         long identity = Binder.clearCallingIdentity();
         String stage = "manager";
         try {

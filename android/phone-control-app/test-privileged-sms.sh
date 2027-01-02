@@ -18,6 +18,7 @@ mkdir -p "$OUT"
   "$ROOT"/test/privileged-sms/android/media/*.java \
   "$ROOT"/test/privileged-sms/android/app/*.java \
   "$ROOT"/test/privileged-sms/android/content/*.java \
+  "$ROOT"/test/privileged-sms/android/content/pm/*.java \
   "$ROOT"/test/privileged-sms/android/net/*.java \
   "$ROOT"/test/privileged-sms/android/provider/*.java \
   "$ROOT"/test/privileged-sms/android/telephony/*.java \
@@ -26,6 +27,7 @@ mkdir -p "$OUT"
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.AudioVolumePolicyServiceTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.IsolationRecoveryServiceTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSMSTests
+"$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.NotificationSmsAppOpsTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.ShellProviderQueryTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.RootSMSProviderCallTests
 "$TASK_JAVA_HOME/bin/java" -cp "$OUT:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedInboxTests

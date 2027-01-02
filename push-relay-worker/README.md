@@ -2,6 +2,8 @@
 
 ## 先选部署方式
 
+iPhone 进入「设置 → 设备 → 云端 Relay」。新版关闭「使用自建 Relay」时使用传统中继，打开后可配置 Docker 扫码版。已有自建注册会保留。下表中「官方唤醒」仅指扫码版可选的推送通道。普通 Relay 继续使用原有 APNs 注册流程。
+
 | 方案 | 用户入口 | Apple 推送与存储 |
 | --- | --- | --- |
 | [Docker 扫码版](self-hosted/PRIVATE-RELAY.md) | iPhone「AI 一键部署自建 Relay」或[默认提示词](self-hosted/DEPLOY-PROMPT.txt)，再到「服务器配置」扫码 | 服务器端无需 Apple 凭据，使用独立 `private_state` 卷。默认前台收取，可选官方唤醒 |
@@ -9,9 +11,15 @@
 | 本文的 Cloudflare 完整版 | iPhone「保存 Relay 地址」 | 自己管理 APNs、Worker、KV、Durable Objects 与域名 |
 | [官方唤醒网关](wake-gateway/README.md) | 在「服务器配置」核对默认或自定义网关地址，再手动开启唤醒 | 由签名方单独部署，向 Apple 投递通知。通话音频和指令仍通过自建 Relay |
 
-iPhone 的「云端连接自检」可单独检查唤醒网关和自建 Relay。用户的扫码版 Relay 检查 `/healthz`。开发者维护的唤醒网关检查 `/v1/wake/healthz`，应返回 `ok=true` 和 `airsim-wake`。官方普通 Relay 与唤醒网关可[共用 HTTPS 入口](wake-gateway/README.md#官方普通-relay-与唤醒共用-https-入口)。扫码版会返回 `capabilities.private_relay: 1`、`origin`、`private_bundle_id` 和 `wake_gateway`。传统部署没有扫码能力。仅看 `version`、`e2e_sms` 或 HTTP 200 不能选定配置方式。两个扫码版之间可在新版客户端选择[更换自建 Relay](self-hosted/PRIVATE-RELAY.md#更换自建服务器)。返回完整版前，先[恢复原配置](self-hosted/PRIVATE-RELAY.md#恢复首次自建之前的配置)。请在通话结束后操作。
+iPhone 的「云端连接自检」可单独检查唤醒网关和自建 Relay。用户的扫码版 Relay 检查 `/healthz`。开发者维护的唤醒网关检查 `/v1/wake/healthz`，应返回 `ok=true` 和 `airsim-wake`。正式版的官方普通 Relay 与唤醒网关默认[共用 HTTPS 入口](wake-gateway/README.md#官方普通-relay-与唤醒共用-https-入口)。扫码版会返回 `capabilities.private_relay: 1`、`origin`、`private_bundle_id` 和 `wake_gateway`。传统部署没有扫码能力。仅看 `version`、`e2e_sms` 或 HTTP 200 不能选定配置方式。两个扫码版之间可在新版客户端选择[更换自建 Relay](self-hosted/PRIVATE-RELAY.md#更换自建服务器)。返回完整版前，先[恢复原配置](self-hosted/PRIVATE-RELAY.md#恢复首次自建之前的配置)。请在通话结束后操作。
 
 以下章节只适用于完整 Cloudflare 部署。多安卓命令的设备归属和升级顺序见[定向路由](../docs/relay-agent-routing.md)。[反馈](../docs/manual-feedback-policy.md)只允许用户手动提交。示例中的域名、Cloudflare 资源、Apple Team ID 和密钥均需替换。测试资源与生产环境、DJOneHub 及其他 AirSIM 实例分别隔离，不能复用设备密钥、授权令牌或数据存储。旧部署记录仅用来追溯版本。
+
+### 官方域名分流
+
+正式版与 TestFlight 的默认源为 `https://airsim-push.remotepilot.site`，无需填写默认端口。普通 Relay 与官方唤醒分别使用 `/healthz` 和 `/v1/wake/healthz`。[独立的唤醒 Worker](wake-gateway/README.md#由-cloudflare-worker-提供同域入口) 仅接管 `/v1/wake/*`，通过 HTTPS 转发到阿里云原有的 IP 网关。普通 Relay 的脚本、绑定和域名保持不变。扫码版用户无需部署该 Worker。
+
+2027-01-02 同域上线时，原入口的 `/v1/wake/healthz` 返回 405。先仅为该路径启用路由，核对普通 Relay、同域唤醒与原 IP 网关的健康响应和服务名，再启用完整唤醒路径。复查时，三项健康检查均返回 200，普通 Worker 版本未变。登记、撤销、投递的空请求均按预期返回 400。此项检查不发送 Apple 通知，锁屏送达需按[真机验收](self-hosted/PRIVATE-RELAY.md#真机验收)另测。
 
 ## 维护者部署状态（2026-10-09）
 

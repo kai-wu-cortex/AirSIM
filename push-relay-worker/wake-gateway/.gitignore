@@ -2,3 +2,5 @@ data/
 .env*
 *.p8
 *.sqlite*
+wrangler.edge.toml
+.wrangler/

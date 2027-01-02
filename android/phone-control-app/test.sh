@@ -411,6 +411,19 @@ mkdir -p "$SMS_OUT"
 "$JAVA" -cp "$SMS_OUT" com.airsim.phonecontrol.RootSMSCallbackStoreTests
 sh "$ROOT/test-sms-confirmation.sh"
 
+# Run the real executor and privileged confirmation against in-memory SMS callbacks.
+ROUTE_OUT="$SMS_OUT/routing"
+mkdir -p "$ROUTE_OUT"
+"$JAVAC" --release 17 -cp "$SMS_OUT:$OUT:$ANDROID_JAR" -d "$ROUTE_OUT" \
+  "$ROOT"/test/sms-confirmation/android/content/Context.java \
+  "$ROOT"/test/sms-confirmation/android/content/Intent.java \
+  "$ROOT"/test/sms-confirmation/android/content/BroadcastReceiver.java \
+  "$ROOT"/test/sms-confirmation/android/app/PendingIntent.java \
+  "$ROOT"/test/sms-confirmation/android/telephony/SmsManager.java \
+  "$ROOT"/test/compat/android/provider/Telephony.java \
+  "$ROOT"/src/com/airsim/phonecontrol/PrivilegedSmsConfirmation.java \
+  "$ROOT"/test/com/airsim/phonecontrol/SMSRoutingTests.java
+"$JAVA" -cp "$ROUTE_OUT:$SMS_OUT:$OUT:$ANDROID_JAR" com.airsim.phonecontrol.SMSRoutingTests
 
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/CloudPCMAudioQueue.java \

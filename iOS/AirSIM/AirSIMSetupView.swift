@@ -455,7 +455,7 @@ private struct SettingsSectionTabs<Content: View>: View {
     let onHome: () -> Void
     @ViewBuilder let content: (AirSIMSettingsTab) -> Content
     @Environment(\.layoutDirection) private var direction
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.phoneHasVerticalBars) private var verticalBars
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var selection: Binding<AirSIMSettingsTab> {
@@ -468,12 +468,14 @@ private struct SettingsSectionTabs<Content: View>: View {
         VStack(spacing: 0) {
 #if compiler(>=6.4)
             if #available(iOS 27.0, *) {
-                let stacked = horizontalSizeClass == .compact && verticalSizeClass != .compact
-                // Prominent tabs are always trailing. Mirror only this bar and
-                // reverse its items, restoring the app direction inside every stack.
+                // Mirror the bottom bar only. A vertical bar stays on the
+                // hardware edge and must fit all five items in one group.
+                let stacked = PhoneTabExchange.stackedLabels(verticalBars: verticalBars,
+                                                            compactHeight: verticalSizeClass == .compact)
+                let tabs = verticalBars ? AirSIMSettingsTab.allCases : Array(AirSIMSettingsTab.allCases.reversed())
                 TabView(selection: selection) {
-                    ForEach(AirSIMSettingsTab.allCases.reversed()) { tab in
-                        Tab(value: tab, role: tab == .home ? .prominent : nil) {
+                    ForEach(tabs) { tab in
+                        Tab(value: tab, role: !verticalBars && tab == .home ? .prominent : nil) {
                             screen(tab).environment(\.layoutDirection, direction)
                                 .background { PhoneTabBarHandoff() }
                         } label: {
@@ -481,7 +483,7 @@ private struct SettingsSectionTabs<Content: View>: View {
                         }
                     }
                 }
-                .environment(\.layoutDirection, direction == .leftToRight ? .rightToLeft : .leftToRight)
+                .environment(\.layoutDirection, verticalBars ? direction : (direction == .leftToRight ? .rightToLeft : .leftToRight))
                 .tabBarMinimizeBehavior(.never)
                 .sensoryFeedback(.selection, trigger: section)
             } else {
@@ -491,7 +493,6 @@ private struct SettingsSectionTabs<Content: View>: View {
             standardTabs
 #endif
         }
-        .toolbar(.hidden, for: .tabBar)
     }
 
     private var standardTabs: some View {
@@ -882,6 +883,7 @@ private struct AirSIMSettingsHomeContent: View, Equatable {
 
 struct AirSIMSettingsView: View {
     @Binding var section: AirSIMSettingsTab
+    @Binding var paths: [AirSIMSettingsTab: [AirSIMSettingsPage]]
     let onHome: () -> Void
 
     private enum SelfTestPhase {
@@ -917,6 +919,7 @@ struct AirSIMSettingsView: View {
     @State private var feedbackUploadStatus = ""
     @State private var feedbackUploading = false
     @ObservedObject private var privateRelay = PrivateRelayController.shared
+    @State private var gatewayEdit: WakeGatewayEdit?
     @State private var relayURL = RelayConfiguration.effectiveURL(
         stored: UserDefaults.standard.string(forKey: "airsim.push-relay-url"),
         buildSetting: Bundle.main.object(forInfoDictionaryKey: "AirSIMPushRelayURL") as? String,
@@ -949,7 +952,6 @@ struct AirSIMSettingsView: View {
         case remark
     }
 
-    @State private var paths: [AirSIMSettingsTab: [AirSIMSettingsPage]] = [:]
     @State private var localCheckRunning = false
     @State private var localCheckDate: Date?
     @State private var localCheckStatus: String?
@@ -1032,6 +1034,7 @@ struct AirSIMSettingsView: View {
             Text("清除本机配对和缓存，不删除手机系统短信与通话记录。重新使用需要配对；离线设备上的远端凭据不会自动撤销。")
         }
         .onChange(of: privateRelay.wakeGateway) { _ in resetCloudChecks() }
+        .onChange(of: privateRelay.isSelected) { _ in resetCloudChecks() }
         .onDisappear {
             updateViewVisible = false
             selfTestTask?.cancel()
@@ -1055,6 +1058,11 @@ struct AirSIMSettingsView: View {
         case .logs: AgentVerboseTraceView(api: model.verboseDiagnosticsAPI)
         case .androidDownload: AndroidStandaloneDownloadView(updates: appUpdates)
         case .sponsor: SponsorView()
+        case .relay:
+            // Anchor the sheet to the destination, not a lazy or conditional Form section.
+            settingsForm(page).sheet(item: $gatewayEdit) { edit in
+                WakeGatewayEditor(controller: privateRelay, edit: edit)
+            }
         default: settingsForm(page)
         }
     }
@@ -1076,15 +1084,39 @@ struct AirSIMSettingsView: View {
             .navigationBarTitleDisplayMode(page == .home ? .large : .inline)
             .accessibilityIdentifier("settings.page.\(page.id)")
             .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") {
-                        feedbackFocusedField = nil
-                        networkPrefixesFocused = false
-                        deviceAliasFocused = false
+                // iOS 27 can measure InputAccessoryBar with an invalid frame
+                // as system bars move. Let the active page own a native action.
+                if #available(iOS 27.0, *) {
+                    if isEditing(page) {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button(action: finishEditing) {
+                                Label(L10n.t("收起键盘"), systemImage: "keyboard.chevron.compact.down")
+                            }
+                            .accessibilityIdentifier("settings.finishEditing")
+                        }
+                    }
+                } else if isEditing(page) {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("完成", action: finishEditing)
                     }
                 }
             }
+    }
+
+    private func isEditing(_ page: AirSIMSettingsPage) -> Bool {
+        switch page {
+        case .device: return deviceAliasFocused
+        case .prefixes: return networkPrefixesFocused
+        case .feedback: return feedbackFocusedField != nil
+        default: return false
+        }
+    }
+
+    private func finishEditing() {
+        feedbackFocusedField = nil
+        networkPrefixesFocused = false
+        deviceAliasFocused = false
     }
 
     private func link(_ page: AirSIMSettingsPage, _ icon: String, detail: String? = nil) -> some View {
@@ -1419,33 +1451,35 @@ struct AirSIMSettingsView: View {
 
     private var relaySections: some View {
         Group {
-            PrivateRelaySettings(pureLocal: pureLocalEnabled, blocked: pureLocalEnabled || updateCallBusy || relaySaving,
+            PrivateRelaySettings(gatewayEdit: $gatewayEdit, pureLocal: pureLocalEnabled, blocked: pureLocalEnabled || updateCallBusy || relaySaving,
                                  signaling: cloudSignalingEnabled, enableSignaling: {
                 cloudSignalingEnabled = true
                 model.setCloudSignalingEnabled(true)
             }, didChange: {
-                relayURL = VoIPPushController.shared.configuredRelayURL()
+                relayURL = VoIPPushController.shared.standardRelayURL()
                 resetCloudChecks()
                 message = nil
                 Task { await model.refreshCloudStatusForDiagnostics() }
-            })
-            if !privateRelay.isSelected {
-            Section {
-                LabeledContent("云端通话", value: pureLocalEnabled ? "纯本地已阻止" : runtimePolicy.startsCloud ? "当前模式启用" : "当前未使用")
-                TextField("https://relay.example.com", text: $relayURL)
-                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .accessibilityIdentifier("settings.relayURL")
-                Button(relaySaving ? "正在保存…" : "保存 Relay 地址") { saveRelay() }
-                    .disabled(pureLocalEnabled || updateCallBusy || relaySaving)
-                if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
-            } header: {
-                Text("普通 Relay")
-            } footer: {
-                Text(pureLocalEnabled ? "纯本地模式已阻止 Relay，请先关闭纯本地模式。" : "保存地址与设备注册是不同步骤。当前未使用云端通话，也可手动自检。")
-            }
-            }
+            }) { standardRelaySection }
             cloudAudioBufferSection
             Section { link(.cloudCheck, "stethoscope") }
+        }
+    }
+
+    private var standardRelaySection: some View {
+        Section {
+            LabeledContent("云端通话", value: pureLocalEnabled ? "纯本地已阻止" : runtimePolicy.startsCloud ? "当前模式启用" : "当前未使用")
+            TextField("https://relay.example.com", text: $relayURL)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .submitLabel(.done)
+                .accessibilityIdentifier("settings.relayURL")
+            Button(relaySaving ? "正在保存…" : "保存 Relay 地址") { saveRelay() }
+                .disabled(pureLocalEnabled || updateCallBusy || relaySaving)
+            if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+        } header: {
+            Text(L10n.t("普通 Relay"))
+        } footer: {
+            Text(pureLocalEnabled ? "纯本地模式已阻止 Relay，请先关闭纯本地模式。" : "保存地址后可运行云端连接自检，确认服务器和设备注册状态。")
         }
     }
 
@@ -1530,10 +1564,10 @@ struct AirSIMSettingsView: View {
                 let base = "https://" + host + (origin.port.flatMap { $0 == 443 ? nil : ":\($0)" } ?? "")
                 switch await PrivateRelayClient().relayService(base) {
                 case .privateRelay:
-                    message = "这台自建 Relay 需要一次性配置码，请在上方扫码或粘贴配置链接。"
+                    message = "请先打开「使用自建 Relay」，再扫码或粘贴一次性配置链接。"
                     return
                 case .wakeOnly:
-                    message = "这是专用唤醒网关。请填写普通 Relay 地址，或在上方扫码配置自建 Relay。"
+                    message = "这是专用唤醒网关。请填写普通 Relay 地址，或打开「使用自建 Relay」扫码配置。"
                     return
                 case .unverified where privateRelay.isGateway(base):
                     message = "暂时无法确认此网关同时提供普通 Relay，请检查连接后重试。"
@@ -1811,7 +1845,8 @@ struct AirSIMSettingsView: View {
     private var wakeSelfTestSection: some View {
         Section {
             LabeledContent("网关地址") {
-                Text(verbatim: wakeCheckAddress).font(.callout.monospaced()).textSelection(.enabled)
+                Text(verbatim: wakeCheckAddress).font(.callout.monospacedDigit()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("cloudCheck.wake.address")
             }
             LabeledContent("本机推送环境", value: wakeEnvironmentTitle)
@@ -1858,7 +1893,8 @@ struct AirSIMSettingsView: View {
         Section {
             LabeledContent("中继地址") {
                 Text(verbatim: PrivateRelayFormat.diagnosticAddress(VoIPPushController.shared.configuredRelayURL()) ?? "未配置")
-                    .font(.callout.monospaced()).textSelection(.enabled)
+                    .font(.callout.monospacedDigit()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("cloudCheck.relay.address")
             }
             Button {

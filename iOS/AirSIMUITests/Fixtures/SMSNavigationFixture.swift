@@ -51,7 +51,9 @@ struct SMSNavigationFixture {
         UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         let defaults = UserDefaults(suiteName: "AirSIM.UITest.\(UUID().uuidString)")!
         defaults.set(true, forKey: "airsim.first-connection-complete")
-        defaults.set(PhoneTab.messages.rawValue, forKey: "airsim.selected-tab")
+        let restoreSettings = ProcessInfo.processInfo.environment["AIRSIM_UI_RESTORE_SETTINGS"] == "1"
+        defaults.set((restoreSettings ? PhoneTab.settings : .messages).rawValue, forKey: "airsim.selected-tab")
+        if restoreSettings { defaults.set(PhoneTab.messages.rawValue, forKey: "airsim.settings.return-tab") }
         let history = LocalHistoryStore(directoryURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("AirSIM-UI-\(UUID().uuidString)", isDirectory: true))
         let content = ProcessInfo.processInfo.environment["AIRSIM_UI_CODE_SMS"] == "1"

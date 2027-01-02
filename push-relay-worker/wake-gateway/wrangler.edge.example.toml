@@ -1,0 +1,20 @@
+# Independent of the ordinary Relay Worker. Use a path route over the
+# existing Custom Domain. Never attach the domain itself to this Worker.
+name = "airsim-official-wake"
+main = "edge-worker.mjs"
+compatibility_date = "2026-08-20"
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "https://push.example.com/v1/wake/*"
+zone_name = "example.com"
+
+[observability]
+enabled = false
+
+[vars]
+OFFICIAL_WAKE_PUBLIC = "https://push.example.com"
+# Use the gateway's fixed public IPv4 with a trusted IP SAN certificate on
+# HTTPS port 443, or a dedicated HTTPS DNS origin. This is a placeholder IP.
+OFFICIAL_WAKE_ORIGIN = "https://192.0.2.10"

@@ -477,6 +477,37 @@ final class ShizukuBridgeManager {
         bindPrivilegedService();
     }
 
+    // Never initialize a manager, request access or change channels for this check.
+    static boolean hasSmsPermissionChannel() {
+        ShizukuBridgeManager current = instance;
+        if (current == null) return false;
+        try {
+            RootBridgeTransport root = current.rootTransport;
+            if (root != null) return current.channel != PrivilegeChannelPreference.Channel.SHIZUKU && root.isAlive();
+            PrivilegedBridgeClient client = current.privilegedClient;
+            if (current.channel == PrivilegeChannelPreference.Channel.ROOT || client == null || !client.isAlive())
+                return false;
+            IBinder server = Shizuku.getBinder();
+            return server != null && server.isBinderAlive()
+                    && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+        } catch (RuntimeException | LinkageError unavailable) { return false; }
+    }
+
+    /** Call off the UI and audio workers. A failed request never retries via another transport. */
+    static int notificationSmsMode(boolean allowConfirmed) {
+        ShizukuBridgeManager current = instance;
+        if (current == null) return -1;
+        try {
+            RootBridgeTransport root = current.rootTransport;
+            PrivilegedBridgeClient client = current.privilegedClient;
+            if (!hasSmsPermissionChannel() || current.rootTransport != root || current.privilegedClient != client
+                    || current.app.checkSelfPermission(android.Manifest.permission.READ_SMS)
+                    != PackageManager.PERMISSION_GRANTED) return -1;
+            return NotificationSmsAppOps.parseReply(root != null ? root.notificationSmsMode(allowConfirmed)
+                    : client.notificationSmsMode(allowConfirmed));
+        } catch (Exception | LinkageError unavailable) { return -1; }
+    }
+
     /** Resolve only an exact enabled account through the existing authorized service. */
     String smsPreflight() {
         PrivilegedBridgeClient client = privilegedClient;

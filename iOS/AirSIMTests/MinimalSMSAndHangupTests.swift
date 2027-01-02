@@ -6,6 +6,36 @@ import UIKit
 final class PhoneTabExchangeTests: XCTestCase {
     private let t0 = Date(timeIntervalSinceReferenceDate: 123)
 
+    func testOpenPhoneKeepsBottomCapsulesCenteredAndBothCaptionsVisible() {
+        // 2007 px portrait recording at 3x. The native bar spans 1200 px.
+        XCTAssertEqual(PhoneTabExchange.bottomBarWidth(in: 669), 400)
+        XCTAssertEqual(PhoneTabExchange.bottomBarWidth(in: 420), 380)
+        XCTAssertEqual(PhoneTabExchange.bottomBarWidth(in: 320), 280)
+        XCTAssertEqual(PhoneTabExchange.bottomBarWidth(in: 0), 0)
+        XCTAssertTrue(PhoneTabExchange.stackedLabels(verticalBars: false, compactHeight: false))
+        XCTAssertFalse(PhoneTabExchange.stackedLabels(verticalBars: true, compactHeight: false))
+        XCTAssertFalse(PhoneTabExchange.stackedLabels(verticalBars: false, compactHeight: true))
+    }
+
+    func testSingleSideSelectionStaysInsideRailForAllTabPairsAndReversals() {
+        let slots = (0..<5).map { CGRect(x: 0, y: 1 + 52 * $0, width: 48, height: 52) }
+        for from in slots.dropLast() {
+            for to in slots.dropFirst() {
+                for step in -3...103 {
+                    let t = Double(step) / 100
+                    let sample = PhoneTabExchange.Sample(position: t, velocity: 0)
+                    let reverse = PhoneTabExchange.Sample(position: 1 - t, velocity: 0)
+                    let lens = sample.railSelection(from: from, to: to)
+                    XCTAssertEqual(lens.midX, 24)
+                    XCTAssertEqual(lens.midY, reverse.railSelection(from: to, to: from).midY, accuracy: 0.001)
+                    XCTAssertTrue(CGRect(x: 0, y: 0, width: 48, height: 262).contains(lens))
+                    if t <= 0 { XCTAssertEqual(lens, from) }
+                    if t >= 1 { XCTAssertEqual(lens, to) }
+                }
+            }
+        }
+    }
+
     func testOnlyMovingBetweenTheTwoGroupsStartsAnExchange() throws {
         for from in PhoneTab.allCases {
             for to in PhoneTab.allCases {
@@ -66,6 +96,35 @@ final class PhoneTabExchangeTests: XCTestCase {
         XCTAssertEqual(end.width(leading: true, available: 380), 62)
         XCTAssertEqual(end.width(leading: false, available: 380), 310)
         XCTAssertEqual(end.velocity, 0)
+    }
+
+    func testSideRailOpensAtTappedEndAndReversesInsideTheMeasuredBounds() throws {
+        guard #available(iOS 17, *) else { throw XCTSkip("SwiftUI spring") }
+        var enter = try XCTUnwrap(PhoneTabExchange(from: .messages, to: .settings))
+        var leave = try XCTUnwrap(PhoneTabExchange(from: .settings, to: .messages))
+        enter.start(at: t0)
+        leave.start(at: t0)
+        for size in [CGSize(width: 48, height: 262), CGSize(width: 54, height: 300)] {
+            let beginning = enter.sample(at: t0).railSeam(in: size)
+            XCTAssertEqual(beginning.center, size.height)
+            XCTAssertEqual(beginning.gap, 0)
+            var previous = beginning.center
+            for index in 0...45 {
+                let instant = t0.addingTimeInterval(Double(index) / 120)
+                let forward = enter.sample(at: instant).railSeam(in: size)
+                let reverse = leave.sample(at: instant).railSeam(in: size)
+                XCTAssertEqual(forward.center + reverse.center, size.height, accuracy: 0.001)
+                XCTAssertEqual(forward.gap, reverse.gap, accuracy: 0.001)
+                XCTAssertLessThanOrEqual(forward.center, previous + 0.001)
+                XCTAssertGreaterThanOrEqual(forward.center - forward.gap / 2, 0)
+                XCTAssertLessThanOrEqual(forward.center + forward.gap / 2, size.height)
+                previous = forward.center
+            }
+            XCTAssertGreaterThan(enter.sample(at: t0.addingTimeInterval(0.07)).railSeam(in: size).gap, 0)
+            let end = enter.sample(at: t0.addingTimeInterval(0.4)).railSeam(in: size)
+            XCTAssertEqual(end.center, 0)
+            XCTAssertEqual(end.gap, 0)
+        }
     }
 
     func testFastReturnContinuesFromTheDisplayedPositionAndVelocity() throws {

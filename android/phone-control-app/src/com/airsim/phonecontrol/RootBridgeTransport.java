@@ -141,6 +141,12 @@ final class RootBridgeTransport implements PrivilegedBridgeCoordinator.Transport
         return request("ensure_dialer_role", new JSONObject());
     }
 
+    boolean isAlive() { return !closed && process.isAlive() && ownerFile.isFile(); }
+
+    String notificationSmsMode(boolean allowConfirmed) throws Exception {
+        return request("notification_sms_mode", new JSONObject().put("allow_confirmed", allowConfirmed));
+    }
+
     private String request(String op, JSONObject args) throws Exception {
         if (closed) throw new IOException("root transport closed");
         JSONObject request = new JSONObject(args.toString()).put("op", op).put("token", token);

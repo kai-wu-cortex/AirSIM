@@ -16,6 +16,7 @@ extension PrivateRelayProfile {
 final class PrivateRelayController: ObservableObject {
     static let shared = PrivateRelayController()
     private static let selection = "airsim.private-relay.selected"
+    private static let savedSelection = "airsim.private-relay.saved"
     private static let retryKey = "airsim.private-relay.retry-revoke"
     private let client = PrivateRelayClient()
     private let keys = KeychainE2EKeyStore.shared
@@ -31,6 +32,7 @@ final class PrivateRelayController: ObservableObject {
     @Published private(set) var relayWakeConfirmed: Bool?
     @Published private(set) var wakeRefreshFailed = false
     @Published private(set) var profile: PrivateRelayProfile?
+    @Published private(set) var savedOrigin: String?
     @Published private(set) var customGateway: String?
     @Published private(set) var gatewayLoaded = false
     var active: PrivateRelayProfile? { isSelected && profile?.ready == true ? profile : nil }
@@ -41,14 +43,38 @@ final class PrivateRelayController: ObservableObject {
 
     private init() {
         loadGateway()
-        if isSelected { profile = try? PrivateRelayVault.read() }
+        loadProfile()
+    }
+
+    private func loadProfile() {
+        // Never adopt credentials left by an earlier install. The ordinary
+        // selection stays active if an inactive bookmark cannot be read.
+        guard isSelected || UserDefaults.standard.bool(forKey: Self.savedSelection),
+              let stored = try? PrivateRelayVault.read() else { return }
+        if stored.suspended == true {
+            savedOrigin = stored.origin
+            isSelected = false
+        } else if isSelected {
+            profile = stored
+        }
     }
 
     private func save(_ newValue: PrivateRelayProfile?) throws {
         try PrivateRelayVault.save(newValue)
-        UserDefaults.standard.set(newValue != nil, forKey: Self.selection)
-        profile = newValue
-        isSelected = newValue != nil
+        let saved = newValue?.suspended == true
+        let selected = newValue != nil && !saved
+        UserDefaults.standard.set(saved, forKey: Self.savedSelection)
+        UserDefaults.standard.set(selected, forKey: Self.selection)
+        savedOrigin = saved ? newValue?.origin : nil
+        profile = selected ? newValue : nil
+        isSelected = selected
+    }
+
+    func forgetSavedRelay() throws {
+        guard !operating, !isSelected, let savedOrigin,
+              let stored = try PrivateRelayVault.read(), stored.suspended == true,
+              stored.origin == savedOrigin else { throw PrivateRelayError.busy }
+        try save(nil)
     }
 
     private func validateChange(requireSignaling: Bool = true) throws {
@@ -72,6 +98,34 @@ final class PrivateRelayController: ObservableObject {
     }
 
     func install(_ invite: PrivateRelayInvite?, beforePairing: Bool = false) async throws {
+        try await activate(invite.map(Activation.claim), beforePairing: beforePairing)
+    }
+
+    func resumeSavedRelay() async throws {
+        guard !isSelected, let savedOrigin else { throw PrivateRelayError.busy }
+        try await activate(.resume(savedOrigin), beforePairing: canConfigureBeforePairing)
+    }
+
+    private enum Activation {
+        case claim(PrivateRelayInvite)
+        case resume(String)
+    }
+
+    private func resumeIdentity(at origin: String) async throws -> PrivateRelayProfile {
+        guard gatewayLoaded, let saved = try PrivateRelayVault.read(),
+              saved.suspended == true, saved.origin == origin else { throw PrivateRelayError.locked }
+        guard !isGateway(origin) else { throw PrivateRelayError.gatewayConflict }
+        let identity = saved.identityOnly
+        _ = try await client.health(origin, bundle: identity.registration.bundleID)
+        try validateChange(requireSignaling: false)
+        try await client.register(identity, bundle: identity.registration.bundleID,
+                                  environment: identity.registration.environment)
+        try validateChange(requireSignaling: false)
+        return identity
+    }
+
+    // A nil source retries a previously committed, unacknowledged installation.
+    private func activate(_ source: Activation?, beforePairing: Bool) async throws {
         guard !operating, !refreshing, active == nil, profile?.restoring != true, profile?.replacement == nil
         else { throw PrivateRelayError.busy }
         operating = true
@@ -79,18 +133,23 @@ final class PrivateRelayController: ObservableObject {
         try await VoIPPushController.shared.withPrivateRelayChange {
             try self.validateChange(requireSignaling: false)
             guard self.keys.canStore() else { throw PrivateRelayError.locked }
-            if beforePairing && (invite == nil || !self.canConfigureBeforePairing) { throw PrivateRelayError.missingAgent }
+            if beforePairing && !self.canConfigureBeforePairing { throw PrivateRelayError.missingAgent }
             let candidates = beforePairing ? [] : try await self.pairedCandidates()
             let candidate: PrivateRelayProfile
-            if let invite {
+            if let source {
                 guard !self.isSelected else { throw PrivateRelayError.pending }
-                var new = try await self.claim(invite)
+                var new: PrivateRelayProfile
+                switch source {
+                case .claim(let invite): new = try await self.claim(invite)
+                case .resume(let origin): new = try await self.resumeIdentity(at: origin)
+                }
+                guard !beforePairing || self.canConfigureBeforePairing else { throw PrivateRelayError.missingAgent }
                 new.previousSignaling = CloudSignalingPreference.isEnabled()
                 new.pending = !beforePairing
                 try self.save(new)
                 candidate = new
             } else {
-                guard let pending = self.profile, pending.pending else { throw PrivateRelayError.locked }
+                guard !beforePairing, let pending = self.profile, pending.pending else { throw PrivateRelayError.locked }
                 candidate = pending
             }
             // No ordinary Relay registration may run between user confirmation and
@@ -273,7 +332,7 @@ final class PrivateRelayController: ObservableObject {
         try await apply(api, agentID: id)
     }
 
-    func restore() async throws {
+    func restore(keepingIdentity: Bool = false) async throws {
         guard !operating, !refreshing, let current = profile, current.replacement == nil else { throw PrivateRelayError.busy }
         operating = true
         defer { operating = false }
@@ -281,6 +340,8 @@ final class PrivateRelayController: ObservableObject {
             try self.validateChange(requireSignaling: false)
             let needed = current.agents.filter { PairedAndroidDeviceStore.permits($0) }
             let routes = try await self.associatedRoutes(current)
+            try self.validateChange(requireSignaling: false)
+            guard self.profile == current else { throw PrivateRelayError.wrongAgent }
             if current.wake != nil { try await self.revokeWake(restoring: true) }
             // A successful restore can lose its response. Freeze automatic sync
             // before the first write and retry every idempotent restore on demand.
@@ -289,13 +350,21 @@ final class PrivateRelayController: ObservableObject {
             try self.save(restoring)
             self.stop()
             for (api, id) in routes {
+                try self.validateChange(requireSignaling: false)
+                guard self.profile == restoring, PairedAndroidDeviceStore.permits(id),
+                      VoIPPushController.shared.registrationAPIs?().contains(where: { $0.route == api.route }) == true
+                else { throw PrivateRelayError.wrongAgent }
                 _ = try await api.privateRelayCommand("restore", agentID: id, profile: current)
             }
+            try self.validateChange(requireSignaling: false)
+            guard self.profile == restoring else { throw PrivateRelayError.wrongAgent }
             for id in needed where try self.keys.record(agentID: id)?.deviceID == current.deviceID {
                 if let previous = current.previousKeys[id] { try self.keys.save(previous, agentID: id) }
                 else { self.keys.remove(agentID: id) }
             }
-            try self.save(nil)
+            var saved = current.identityOnly
+            saved.suspended = true
+            try self.save(keepingIdentity ? saved : nil)
             if let enabled = current.previousSignaling { CloudSignalingPreference.set(enabled) }
         }
     }
@@ -315,7 +384,7 @@ final class PrivateRelayController: ObservableObject {
            CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked {
             Task { try? await retryRevocations() }
         }
-        if isSelected && profile == nil { profile = try? PrivateRelayVault.read() }
+        if profile == nil && savedOrigin == nil { loadProfile() }
         guard let p = active, CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked,
               UIApplication.shared.applicationState == .active else { stop(); return }
         if p.wake != nil { Task { try? await refreshWake() } }

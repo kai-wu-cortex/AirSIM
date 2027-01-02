@@ -135,6 +135,27 @@ struct IncomingSMSNotificationTarget {
          "agent_id": message.sourceAgentID ?? "", "delivery_id": message.deliveryID ?? ""]
     }
 
+    /// Only authenticated, complete deliveries missing from this installation.
+    /// Filter by the local delivery ledger before doing any Keychain work.
+    static func missingEncryptedMessages(_ payloads: [[AnyHashable: Any]], stored: [SMSMessage],
+                                         keyStore: any E2EKeyStoring = KeychainE2EKeyStore.shared,
+                                         permits: (String) -> Bool) -> [SMSMessage] {
+        struct Delivery: Hashable { let agent: String; let id: String }
+        var known = Set(stored.compactMap { message -> Delivery? in
+            guard !message.isOutgoing, let agent = message.sourceAgentID, let id = message.deliveryID else { return nil }
+            return Delivery(agent: agent, id: id)
+        })
+        return payloads.compactMap { info in
+            guard info["event"] as? String == "incoming_sms", info["e2e"] != nil,
+                  let agent = info["agent_id"] as? String, let id = info["delivery_id"] as? String,
+                  !known.contains(Delivery(agent: agent, id: id)), permits(agent),
+                  let pushed = try? IncomingRemoteSMS(userInfo: info, keyStore: keyStore),
+                  pushed.agentID == agent, pushed.deliveryID == id, !pushed.contentTruncated else { return nil }
+            known.insert(Delivery(agent: agent, id: id))
+            return pushed.message
+        }
+    }
+
     static func resolve(userInfo: [AnyHashable: Any], requestIdentifier: String,
                         isRemote: Bool, storedMessages: [SMSMessage],
                         keyStore: any E2EKeyStoring = KeychainE2EKeyStore.shared) -> Self? {
@@ -222,6 +243,56 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         VoIPPushController.shared.start()
         application.registerForRemoteNotifications()
         Task { await VoIPPushController.shared.syncRegistration() }
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        recoverDeliveredSMS()
+    }
+
+    /// iOS can display a push without running the app, or before first unlock.
+    /// Re-open only encrypted payloads still in Notification Center, locally.
+    /// Use the same deletion/attention rules as normal receipt and never alert again.
+    private var recoveringSMS = false
+    func recoverDeliveredSMS() {
+        guard CloudSignalingPreference.isEnabled(), !recoveringSMS else { return }
+        recoveringSMS = true
+        Task { @MainActor in
+            defer { recoveringSMS = false }
+            let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+            guard CloudSignalingPreference.isEnabled() else { return }
+            let encrypted = delivered.compactMap { item -> [AnyHashable: Any]? in
+                guard item.request.trigger is UNPushNotificationTrigger,
+                      let info = PrivateRelayVault.unpack(item.request.content.userInfo),
+                      info["event"] as? String == "incoming_sms", info["e2e"] != nil else { return nil }
+                return info
+            }
+            guard !encrypted.isEmpty, let stored = historyStore.notificationDeliveries() else { return }
+            let recovered = IncomingSMSNotificationTarget.missingEncryptedMessages(encrypted, stored: stored) {
+                PairedAndroidDeviceStore.permits($0)
+            }
+            if !recovered.isEmpty {
+                let saved = PairedAndroidDeviceStore.withSMSIdentitySnapshot { current in
+                    historyStore.ingestMessages(recovered, legacySourceAgentID: current.uniqueAgentID)
+                }
+                if saved?.changed == true {
+                    refreshSMSWidgetSnapshot()
+                    NotificationCenter.default.post(name: .airsimRemoteSMSReceived, object: nil)
+                }
+            }
+            // The app may already have the full SMS while the extension ran before unlock.
+            // Only replace placeholders still present for non-deleted, verified deliveries.
+            let messages = recovered.isEmpty ? stored : (historyStore.notificationDeliveries() ?? [])
+            for item in delivered where item.request.trigger is UNPushNotificationTrigger {
+                let info = item.request.content.userInfo
+                guard info[E2ESMSPush.deferredPreviewKey] as? Bool == true,
+                      let agent = info["agent_id"] as? String, PairedAndroidDeviceStore.permits(agent),
+                      let id = info["delivery_id"] as? String,
+                      let message = messages.first(where: {
+                          !$0.isOutgoing && $0.sourceAgentID == agent && $0.deliveryID == id
+                      }) else { continue }
+                IncomingSMSNotifier.restorePreview(item.request, for: message)
+            }
+        }
     }
 
     func application(
@@ -335,18 +406,19 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
             completionHandler([])
             return
         }
+        var presentation: SMSNotificationCoordinator.RemotePresentation = .alert
         if notification.request.trigger is UNPushNotificationTrigger,
            let pushed = try? IncomingRemoteSMS(userInfo: info) {
-            let decision = SMSNotificationCoordinator.shared.claimRemotePresentation(
+            presentation = SMSNotificationCoordinator.shared.claimRemotePresentation(
                 agentID: pushed.agentID, deliveryID: pushed.deliveryID, carrier: pushed.carrierDelivery)
-            // The extension has withdrawn the first banner. Keep the corrected
-            // list entry even if it reuses that banner's original delivery ID.
-            if notification.request.content.interruptionLevel == .passive { completionHandler([.list]); return }
-            switch decision {
-            case .alert: break
-            case .replaceLocal: completionHandler([.list]); return
-            case .ignore: completionHandler([]); return
-            }
+        }
+        // Silent repairs may be local or remote. Keep the corrected list entry
+        // even when the extension has already withdrawn the original banner.
+        if notification.request.content.interruptionLevel == .passive { completionHandler([.list]); return }
+        switch presentation {
+        case .alert: break
+        case .replaceLocal: completionHandler([.list]); return
+        case .ignore: completionHandler([]); return
         }
         // Check after the delivery claim so a delayed APNs receipt still
         // prevents a second local banner. A locked extension may not decrypt.
@@ -1284,27 +1356,38 @@ final class IncomingSMSNotifier {
                 // Check the system's delivered list, not only the in-process ledger.
                 let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
                 let info = IncomingSMSNotificationTarget.localUserInfo(for: message)
-                if let existing = delivered.first(where: {
+                let existing = delivered.filter {
                     SMSNotificationIdentity.matches(info, other: $0.request.content.userInfo,
                         identifier: $0.request.identifier)
-                }) {
-                    if existing.request.trigger is UNPushNotificationTrigger {
+                }
+                var placeholders: [String] = []
+                for item in existing {
+                    let request = item.request
+                    guard request.trigger is UNPushNotificationTrigger else { return }
+                    let remote = request.content.userInfo
+                    // A failed preview is not a successful delivery. A separately
+                    // received local SMS can replace it silently, never by sender alone.
+                    if remote["e2e"] != nil, SMSNotificationIdentity.sameDelivery(info, remote),
+                       remote[E2ESMSPush.deferredPreviewKey] as? Bool == true
+                        || !E2ESMSPush.open(remote, store: KeychainE2EKeyStore.shared).readable {
+                        placeholders.append(request.identifier)
+                    } else {
                         self.coordinator.markPush(agentID: message.sourceAgentID, deliveryID: message.deliveryID)
+                        return
                     }
-                    return
                 }
                 // iOS may suspend the fallback task for much longer than two seconds.
                 guard !Task.isCancelled, UIApplication.shared.applicationState != .active,
                       SMSAlertFreshness.shouldAlert(timestamp: message.timestamp, receivedAtMS: message.receivedAtMS)
                 else { return }
-                self.post(message: message, displayName: displayName)
+                self.post(message: message, displayName: displayName, replacing: placeholders)
             }
             return
         }
         post(message: message, displayName: displayName)
     }
 
-    private func post(message: SMSMessage, displayName: String) {
+    private func post(message: SMSMessage, displayName: String, replacing placeholders: [String] = []) {
         let carrier = SMSCarrierDelivery(agentID: message.sourceAgentID, deliveryID: message.deliveryID,
             sender: message.sender, content: message.content, timestamp: message.timestamp,
             simSlot: message.simSlot, simSubID: message.simSubID, simNumber: message.simNumber)
@@ -1312,18 +1395,40 @@ final class IncomingSMSNotifier {
             agentID: message.sourceAgentID, deliveryID: message.deliveryID, carrier: carrier) else { return }
         notifiedMessageIDs.append(message.id)
         if notifiedMessageIDs.count > 64 { notifiedMessageIDs.removeFirst() }
+        Self.publish(message, title: displayName, identifier: claim.identifier, replacing: placeholders)
+    }
+
+    static func restorePreview(_ request: UNNotificationRequest, for message: SMSMessage,
+                               keyStore: any E2EKeyStoring = KeychainE2EKeyStore.shared) {
+        let info = request.content.userInfo
+        guard request.trigger is UNPushNotificationTrigger, !message.isOutgoing,
+              info[E2ESMSPush.deferredPreviewKey] as? Bool == true,
+              SMSNotificationIdentity.sameDelivery(info, IncomingSMSNotificationTarget.localUserInfo(for: message)),
+              case .decrypted(let sms) = E2ESMSPush.open(info, store: keyStore), !sms.truncated,
+              SMSCarrierDelivery.unpadded(sms.content) == SMSCarrierDelivery.unpadded(message.content)
+        else { return }
+        let identifier = SMSNotificationCoordinator.localIdentifier(agentID: message.sourceAgentID,
+                                                                   deliveryID: message.deliveryID)
+        publish(message, title: E2ESMSPush.displaySender(sms.sender), identifier: identifier,
+                replacing: [request.identifier])
+    }
+
+    private static func publish(_ message: SMSMessage, title: String, identifier: String, replacing placeholders: [String]) {
         let content = UNMutableNotificationContent()
-        content.title = displayName
+        content.title = title
         content.subtitle = message.simDeliveryLabel
         content.body = message.content
-        content.sound = .default
-        content.interruptionLevel = .active
+        content.sound = placeholders.isEmpty ? .default : nil
+        content.interruptionLevel = placeholders.isEmpty ? .active : .passive
         content.userInfo = IncomingSMSNotificationTarget.localUserInfo(for: message)
         let request = UNNotificationRequest(
-            identifier: claim.identifier,
+            identifier: identifier,
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request)
+        UNUserNotificationCenter.current().add(request) { error in
+            guard error == nil, !placeholders.isEmpty else { return }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: placeholders)
+        }
     }
 }

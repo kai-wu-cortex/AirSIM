@@ -15,11 +15,14 @@ project = plistlib.loads(subprocess.check_output([
 target = next(v for v in project.values() if v.get('isa') == 'PBXNativeTarget' and v.get('name') == 'AirSIM')
 configs = {project[k]['name']: project[k]['buildSettings']
            for k in project[target['buildConfigurationList']]['buildConfigurations']}
-for name, aps, environment, suffix in [('Debug','development','sandbox',':18444'),('Release','production','production','')]:
+for name, aps, environment in [('Debug','development','sandbox'),('Release','production','production')]:
     settings = configs[name]
     assert (settings['APS_ENVIRONMENT'], settings['AIRSIM_APNS_ENVIRONMENT']) == (aps, environment)
-    assert settings['AIRSIM_WAKE_GATEWAY_URL'] == 'https://118.178.109.247' + suffix, name
-print('Official wake defaults passed: APNs sandbox and production use separate origins')
+assert configs['Debug']['AIRSIM_WAKE_GATEWAY_URL'] == 'https://118.178.109.247:18444'
+release = configs['Release']
+assert release['AIRSIM_OFFICIAL_ORIGIN'] == 'https://airsim-push.remotepilot.site'
+assert release['AIRSIM_PUSH_RELAY_URL'] == release['AIRSIM_WAKE_GATEWAY_URL'] == '$(AIRSIM_OFFICIAL_ORIGIN)'
+print('Official Relay and wake share the production origin, APNs sandbox remains separate')
 push=(root/'AirSIM/VoIPPushController.swift').read_text()
 media=(root/'AirSIM/IPhoneCloudCallSession.swift').read_text()
 (out/'Models.swift').write_text('import Foundation\nstruct NotificationForwardingConfig: Codable, Equatable, Sendable {}\n'+

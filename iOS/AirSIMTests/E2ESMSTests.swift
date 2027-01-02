@@ -6,7 +6,45 @@ import XCTest
 /// sources the Notification Service Extension compiles too. App-side behavior is in E2ESMSAppTests.
 final class E2ESMSTests: XCTestCase {
     private let failureCopy = E2ESMSPush.Notification(
-        title: "AirSIM", body: "这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。", threadIdentifier: nil)
+        title: "AirSIM", body: "暂时无法显示短信预览，请打开 AirSIM 查看。", threadIdentifier: nil)
+
+    func testNotificationRetriesKeychainVisibilityWithoutNetworkOrPairing() throws {
+        let store = MemoryE2EKeyStore()
+        let done = expectation(description: "extension reopens locally")
+        let push = try E2ESMSFixture.push()
+        E2ESMSPush.openForNotification(push, store: store) { outcome in
+            XCTAssertEqual(outcome, .decrypted(E2ESMSFixture.plaintext))
+            XCTAssertEqual(E2ESMSPush.notification(for: outcome)?.body, E2ESMSFixture.plaintext.content)
+            done.fulfill()
+        }
+        try store.save(XCTUnwrap(E2ESMSFixture.store().record(agentID: "android-A")), agentID: "android-A")
+        wait(for: [done], timeout: 3)
+    }
+
+    func testNotificationNeverUsesUnauthenticatedTextOrRetriesTampering() throws {
+        var push = try E2ESMSFixture.push()
+        push["delivery_id"] = "altered"
+        push["content"] = "untrusted"
+        var received: E2ESMSPush.Outcome?
+        E2ESMSPush.openForNotification(push, store: E2ESMSFixture.store()) { received = $0 }
+        XCTAssertEqual(received, .undecryptable)
+        XCTAssertEqual(E2ESMSPush.notification(for: try XCTUnwrap(received)), failureCopy)
+    }
+
+    func testDelayedPreviewRequiresExactDeviceAndDeliveryAcrossNetworkChanges() throws {
+        let push = try E2ESMSFixture.push()
+        var local = push
+        local.removeValue(forKey: "e2e")
+        local["network"] = "second-wifi"
+        XCTAssertTrue(SMSNotificationIdentity.sameDelivery(local, push))
+        for key in ["agent_id", "delivery_id"] {
+            var changed = local
+            changed[key] = "different"
+            XCTAssertFalse(SMSNotificationIdentity.sameDelivery(changed, push))
+            changed[key] = nil
+            XCTAssertFalse(SMSNotificationIdentity.sameDelivery(changed, push))
+        }
+    }
 
     func testSubkeyAndKidMatchNode() {
         let smsIn = E2ESMS.subkey(E2ESMSFixture.key, purpose: "sms-in").withUnsafeBytes { Data($0) }

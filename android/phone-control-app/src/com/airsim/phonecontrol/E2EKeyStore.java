@@ -3,11 +3,14 @@ package com.airsim.phonecontrol;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Base64;
 
 import org.json.JSONObject;
 
-/** E2E SMS key of each cloud registration (iPhone device id + Relay); written only by a sealed pairing claim. */
+/** Per-iPhone and Relay SMS key. Only authenticated, sealed local exchanges may write it. */
 final class E2EKeyStore {
     private static final String FILE = "e2e_sms_keys";
 
@@ -19,7 +22,7 @@ final class E2EKeyStore {
         prepareEncryptedPairing(preferences(context), deviceID, relayURL);
     }
 
-    static void prepareEncryptedPairing(SharedPreferences preferences, String deviceID, String relayURL) {
+    static synchronized void prepareEncryptedPairing(SharedPreferences preferences, String deviceID, String relayURL) {
         String entry = entry(deviceID, relayURL);
         if (preferences.getString(entry, null) == null
                 && !preferences.edit().putString(entry, "pending-encrypted-pairing").commit()) {
@@ -31,6 +34,10 @@ final class E2EKeyStore {
         save(preferences(context), deviceID, relayURL, key);
     }
 
+    static void saveForPairing(Context context, String deviceID, String relayURL, byte[] key, String pairing) {
+        save(preferences(context), deviceID, relayURL, key, pairing);
+    }
+
     static byte[] forRegistration(Context context, JSONObject registration) {
         return forRegistration(preferences(context), registration);
     }
@@ -40,22 +47,52 @@ final class E2EKeyStore {
     }
 
     /** Re-pairing without a key: the old one would seal SMS this iPhone no longer opens. */
-    static boolean remove(SharedPreferences preferences, String deviceID, String relayURL) {
+    static synchronized boolean remove(SharedPreferences preferences, String deviceID, String relayURL) {
         if (deviceID == null || deviceID.trim().isEmpty()) return false;
         String entry = entry(deviceID, relayURL);
         if (preferences.getString(entry, null) == null) return false;
-        if (!preferences.edit().remove(entry).commit()) throw new IllegalStateException("E2E key could not be removed");
+        if (!preferences.edit().remove(entry).remove(entry + "|pairing").commit())
+            throw new IllegalStateException("E2E key could not be removed");
         return true;
     }
 
     static void save(SharedPreferences preferences, String deviceID, String relayURL, byte[] key) {
+        save(preferences, deviceID, relayURL, key, null);
+    }
+
+    private static synchronized void save(SharedPreferences preferences, String deviceID, String relayURL,
+                                          byte[] key, String pairing) {
         if (key == null || key.length != 32 || deviceID == null || deviceID.trim().isEmpty()) {
             throw new IllegalArgumentException("invalid E2E key entry");
         }
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(key);
-        if (!preferences.edit().putString(entry(deviceID, relayURL), encoded).commit()) {
+        String entry = entry(deviceID, relayURL);
+        var editor = preferences.edit().putString(entry, encoded);
+        if (pairing == null) editor.remove(entry + "|pairing");
+        else editor.putString(entry + "|pairing", pairing);
+        if (!editor.commit()) {
             throw new IllegalStateException("E2E key could not be saved");
         }
+    }
+
+    /** Called with the registration and active VoWLAN pairings locked. Serialize with pairing writes too. */
+    static synchronized String sync(Context context, String deviceID, String relayURL, String pairing,
+                                    boolean solePairing, String expectedKid, byte[] proposed) throws GeneralSecurityException {
+        SharedPreferences preferences = preferences(context);
+        String owner = preferences.getString(entry(deviceID, relayURL) + "|pairing", null);
+        // Prior versions had no owner. Never guess among multiple paired iPhones.
+        if (owner == null ? !solePairing : !owner.equals(pairing))
+            throw new GeneralSecurityException();
+        byte[] current = key(preferences, deviceID, relayURL);
+        if (current == null) throw new GeneralSecurityException();
+        try {
+            String kid = E2ESMSCrypto.keys(proposed).kid();
+            if (MessageDigest.isEqual(current, proposed)) return kid; // Acknowledgement lost.
+            if (!E2ESMSCrypto.keys(current).kid().equals(expectedKid) || kid.equals(expectedKid))
+                throw new GeneralSecurityException();
+            save(preferences, deviceID, relayURL, proposed, pairing);
+            return kid;
+        } finally { Arrays.fill(current, (byte) 0); }
     }
 
     static byte[] key(SharedPreferences preferences, String deviceID, String relayURL) {

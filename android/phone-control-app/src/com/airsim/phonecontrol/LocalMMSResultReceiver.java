@@ -5,8 +5,9 @@ import android.content.*;
 public final class LocalMMSResultReceiver extends BroadcastReceiver {
   @Override
   public void onReceive(Context c, Intent i) {
-    PendingResult p = goAsync();
+    // goAsync() detaches the pending result from this receiver.
     int code = getResultCode();
+    PendingResult p = goAsync();
     new Thread(
             () -> {
               try {

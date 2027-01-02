@@ -4,18 +4,25 @@ import VisionKit
 
 /// Scanner and manual input share the same parser. Nothing leaves the phone until
 /// the user confirms the exact server origin. No URL handlers or clipboard reads.
-struct PrivateRelaySettings: View {
+struct PrivateRelaySettings<Standard: View>: View {
     @ObservedObject private var controller = PrivateRelayController.shared
+    @Binding var gatewayEdit: WakeGatewayEdit?
     let pureLocal: Bool
     let blocked: Bool
     let signaling: Bool
     let enableSignaling: () -> Void
     let didChange: () -> Void
+    @ViewBuilder let standard: () -> Standard
     @State private var busy = false
     @State private var editingID: String?
     @State private var message: String?
+    // A Form may retain its offscreen rows. Give every new setup its own
+    // editor so a discarded invite cannot reappear after a quick off/on.
+    @State private var setupID: UUID?
+    private var settingUp: Bool { setupID != nil }
     @State private var confirmRestore = false
-    @State private var gatewayEdit: WakeGatewayEdit?
+    @State private var confirmResume = false
+    @State private var confirmForget = false
 
     private var canEditGateway: Bool {
         controller.gatewayLoaded && !blocked && !busy && editingID == nil
@@ -29,12 +36,113 @@ struct PrivateRelaySettings: View {
     }
 
     var body: some View {
-        Section {
-            RelayPathMonitor(controller: controller, pureLocal: pureLocal, signaling: signaling, busy: busy || blocked) { enabled in
-                perform { try await controller.setWake(enabled) }
+        modeSection
+        if !controller.isSelected && settingUp {
+            serverConfiguration
+            deployment
+        } else {
+            Section {
+                RelayPathMonitor(controller: controller, pureLocal: pureLocal, signaling: signaling, busy: busy || blocked) { enabled in
+                    perform { try await controller.setWake(enabled) }
+                }
+            }
+            if controller.isSelected {
+                serverConfiguration
+                deployment
+            } else {
+                standard()
             }
         }
-        if !controller.isSelected { deployment }
+        if controller.hasDeferredRevocations {
+            recovery
+        }
+    }
+
+    // The setup draft never selects an unverified server. The controller is
+    // the only source of the committed mode, including incomplete migrations.
+    private var modeSection: some View {
+        Section {
+            Toggle(isOn: Binding(get: { controller.isSelected || settingUp }, set: selectMode)) {
+                Label(L10n.t("使用自建 Relay"), systemImage: "server.rack")
+            }
+            .accessibilityIdentifier("relay.private.enabled")
+            .disabled(blocked || busy || (controller.isSelected && controller.profile == nil)
+                      || controller.profile?.replacement != nil)
+            .confirmationDialog("切回普通 Relay？", isPresented: $confirmRestore, titleVisibility: .visible) {
+                Button("切回普通 Relay") { restore() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("请让关联的安卓手机连接同一 Wi-Fi。将恢复原来的服务器、短信密钥和云端通知设置，并停用自建唤醒。自建连接保存在本机，以后可免扫码开启。")
+            }
+            .confirmationDialog("重新连接已保存的自建 Relay？", isPresented: $confirmResume, titleVisibility: .visible) {
+                Button("连接并同步") {
+                    perform {
+                        try await controller.resumeSavedRelay()
+                        didChange()
+                    }
+                }
+                Button("扫描其他配置") { setupID = UUID() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将连接到 \(controller.savedOrigin ?? "")。已配对的安卓手机需在同一 Wi-Fi。唤醒默认关闭。")
+            }
+            if !controller.isSelected, !settingUp, controller.savedOrigin != nil {
+                Button("忘记已保存的自建 Relay", role: .destructive) { confirmForget = true }
+                    .disabled(busy || blocked)
+                    .confirmationDialog("忘记后需重新扫码，当前普通 Relay 不受影响。", isPresented: $confirmForget,
+                                        titleVisibility: .visible) {
+                        Button("忘记自建 Relay", role: .destructive) {
+                            perform { try controller.forgetSavedRelay() }
+                        }
+                    }
+            }
+            if controller.profile?.restoring == true {
+                Button("重试切回普通 Relay") { restore() }.disabled(busy || blocked)
+            }
+            if busy { ProgressView("正在更新配置…") }
+            if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+        } footer: {
+            Text(L10n.t(modeNote)).accessibilityIdentifier("relay.private.modeNote")
+        }
+    }
+
+    private var modeNote: String {
+        if pureLocal { return "纯本地模式已阻止云端连接。关闭纯本地模式后可切换 Relay。" }
+        if controller.profile?.replacement != nil { return "请先完成或撤销正在进行的更换，再切回普通 Relay。" }
+        if controller.profile?.restoring == true { return "切换尚未完成。请让所有关联的安卓手机连接同一 Wi-Fi 后重试。" }
+        if controller.isSelected {
+            if controller.active == nil { return "自建 Relay 尚未就绪，普通 Relay 已暂停。" }
+            if !signaling { return "已选择自建 Relay，云端通知已关闭。可在下方恢复连接。" }
+            return "云端通话和短信使用自建服务器。需要锁屏提醒时，可单独开启唤醒。"
+        }
+        if settingUp { return "等待扫码或粘贴配置。确认前保留普通 Relay 的设置。" }
+        if !signaling { return "已选择普通 Relay，云端通知已关闭。仅在使用自己的服务器时打开此开关。" }
+        return "普通 Relay 自带推送。仅在使用自己的服务器时打开此开关。"
+    }
+
+    private func selectMode(_ enabled: Bool) {
+        guard !blocked, !busy else { return }
+        message = nil
+        if enabled {
+            if controller.savedOrigin != nil { confirmResume = true }
+            else { setupID = UUID() }
+        } else if controller.isSelected {
+            confirmRestore = true
+        } else {
+            setupID = nil
+        }
+    }
+
+    private func restore() {
+        perform {
+            try await controller.restore(keepingIdentity: true)
+            editingID = nil
+            setupID = nil
+            didChange()
+        }
+    }
+
+    private var serverConfiguration: some View {
         Section {
             if let profile = controller.profile {
                 RelayAddressRow(title: profile.replacement == nil ? "自建 Relay 地址" : "原自建 Relay 地址",
@@ -44,10 +152,8 @@ struct PrivateRelaySettings: View {
             } else if controller.isSelected {
                 Text("请解锁 iPhone 后重新打开设置以读取密钥。")
             } else {
-                editor(for: nil)
+                editor(for: nil).id(setupID)
             }
-            if busy { ProgressView("正在更新配置…") }
-            if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             if !controller.gatewayLoaded {
                 Text("无法读取保存的唤醒网关，请解锁 iPhone 后重试。").font(.footnote).foregroundStyle(.secondary)
             }
@@ -57,19 +163,12 @@ struct PrivateRelaySettings: View {
                 .id(controller.wakeGateway)
                 .id(controller.active?.deviceID)
         } header: {
-            Text("服务器配置")
+            Text(L10n.t("服务器配置"))
         } footer: {
             Text(controller.isSelected
                 ? "网关地址需与自建 Relay 的 WAKE_GATEWAY_URL 一致。检查连接只验证服务是否可达，锁屏提醒还需开启上方的唤醒开关。"
                 : "自建 Relay 的配置码有效期为 5 分钟。官方唤醒由 AirSIM 开发者维护，按需开启，无需自行部署网关。")
         }
-        .sheet(item: $gatewayEdit) { edit in
-            WakeGatewayEditor(controller: controller, edit: edit)
-        }
-        if controller.hasDeferredRevocations || (controller.profile != nil && controller.profile?.replacement == nil) {
-            recovery
-        }
-        if controller.isSelected { deployment }
     }
 
     private var deployment: some View {
@@ -141,20 +240,9 @@ struct PrivateRelaySettings: View {
 
     private var recovery: some View {
         Section {
-            if let profile = controller.profile, profile.replacement == nil {
-                Button(profile.restoring == true ? "重试恢复原来的 Relay" : "恢复原来的 Relay", role: .destructive) { confirmRestore = true }
-                    .confirmationDialog("恢复首次使用自建 Relay 之前的服务器和短信密钥？请确保关联的安卓手机都在同一 Wi-Fi。",
-                                        isPresented: $confirmRestore, titleVisibility: .visible) {
-                        Button("恢复原配置", role: .destructive) {
-                            perform { try await controller.restore(); editingID = nil; didChange() }
-                        }
-                    }
-            }
-            if controller.hasDeferredRevocations {
-                Text("原自建服务器已停止投递。旧唤醒授权待撤销，开启云端连接后会在前台重试。授权最长 30 天到期。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Button("重试撤销旧授权") { perform { try await controller.retryRevocations() } }
-            }
+            Text("原自建服务器已停止投递。旧唤醒授权待撤销，开启云端连接后会在前台重试。授权最长 30 天到期。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("重试撤销旧授权") { perform { try await controller.retryRevocations() } }
         }.disabled(blocked || busy)
     }
 
@@ -197,7 +285,10 @@ struct PrivateRelaySettings: View {
         busy = true
         message = nil
         Task { @MainActor in
-            defer { busy = false }
+            defer {
+                if controller.isSelected { setupID = nil }
+                busy = false
+            }
             do { try await operation() }
             catch let failure as PrivateRelayError { message = failure.localizedDescription }
             catch { message = "未完成配置，请检查手机连接、Relay 地址和证书后重试。" }
@@ -213,8 +304,10 @@ private struct RelayAddressRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Label(title, systemImage: symbol).font(.subheadline.weight(.medium))
+            // Keep the scheme and host together on compact widths where
+            // possible. Larger type and custom hosts may wrap without clipping.
             Text(verbatim: address)
-                .font(.callout.monospaced()).foregroundStyle(.secondary)
+                .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -223,13 +316,13 @@ private struct RelayAddressRow: View {
     }
 }
 
-private struct WakeGatewayEdit: Identifiable {
+struct WakeGatewayEdit: Identifiable {
     let id = UUID()
     let deviceID: String?
     let custom: String?
 }
 
-private struct WakeGatewayEditor: View {
+struct WakeGatewayEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var controller: PrivateRelayController
     let edit: WakeGatewayEdit
@@ -281,7 +374,8 @@ private struct WakeGatewayEditor: View {
                             .accessibilityIdentifier("relay.gateway.address")
                     } else {
                         Text(verbatim: controller.officialGateway ?? "此版本未提供默认网关")
-                            .font(.callout.monospaced()).textSelection(.enabled)
+                            .font(.callout.monospacedDigit()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } header: {
                     Text("网关地址")
@@ -439,9 +533,10 @@ private struct PrivateRelayEditor: View {
             Button("重新选择") { self.preview = nil; message = nil }
         } else {
             scanButton
-            DisclosureGroup("粘贴配置链接", isExpanded: $manual) {
+            DisclosureGroup(L10n.t("粘贴配置链接"), isExpanded: $manual) {
                 SecureField("airsim://relay/v1?…", text: $raw)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.done)
                     .accessibilityIdentifier("relay.private.link")
                 Button("检查配置") { parse(raw) }.disabled(raw.isEmpty)
             }
@@ -480,7 +575,7 @@ private struct PrivateRelayEditor: View {
                 }
                 scanning = true
             }
-        } label: { Label("扫描自建 Relay 二维码", systemImage: "qrcode.viewfinder") }
+        } label: { Label(L10n.t("扫描自建 Relay 二维码"), systemImage: "qrcode.viewfinder") }
         .accessibilityIdentifier("relay.private.scan")
         .sheet(isPresented: $scanning) {
             NavigationStack {
@@ -575,7 +670,7 @@ private struct PrivateRelayDeploymentBox: View {
                 .accessibilityAddTraits(.isHeader)
             Text("复制给能操作你服务器的 AI，部署完成后回到这里扫码。")
                 .font(.footnote).foregroundStyle(.secondary)
-            DisclosureGroup("指定部署参数（可选）") {
+            DisclosureGroup {
                 VStack(alignment: .leading, spacing: 10) {
                     TextField("域名或公网 IPv4，可含端口", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -586,7 +681,10 @@ private struct PrivateRelayDeploymentBox: View {
                     Toggle("提示词中包含唤醒网关", isOn: $includeGateway)
                         .accessibilityIdentifier("relay.private.prompt.gateway")
                     if includeGateway {
-                        if let gateway { Text(verbatim: gateway).font(.footnote.monospaced()) }
+                        if let gateway {
+                            Text(verbatim: gateway).font(.footnote.monospacedDigit())
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Button(gateway == nil ? "设置唤醒网关" : "编辑唤醒网关", action: edit)
                             .disabled(!canEdit)
                             .accessibilityIdentifier("relay.private.prompt.gateway.edit")
@@ -594,9 +692,12 @@ private struct PrivateRelayDeploymentBox: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }.padding(.top, 8)
+            } label: {
+                Text("指定部署参数（可选）")
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("relay.private.prompt.options")
             }
             .buttonStyle(.borderless)
-            .accessibilityIdentifier("relay.private.prompt.options")
             if let prompt {
                 actions(prompt)
                 Text(verbatim: prompt)

@@ -5367,6 +5367,19 @@ final class AirSIMTests: XCTestCase {
         XCTAssertGreaterThan(AirSIMAPI.voWLANDialTimeout, 12)
     }
 
+    func testOfficialReleaseRelayDefaultPreservesCustomAndResignedBuilds() {
+        let official = "https://airsim-push.remotepilot.site"
+        let custom = "https://relay.example.org:8443"
+        XCTAssertEqual(RelayConfiguration.effectiveURL(stored: nil, buildSetting: official,
+            bundleID: RelayConfiguration.maintainerBundleID), official)
+        XCTAssertEqual(RelayConfiguration.effectiveURL(stored: custom, buildSetting: official,
+            bundleID: RelayConfiguration.maintainerBundleID), custom)
+        XCTAssertEqual(RelayConfiguration.effectiveURL(stored: nil, buildSetting: official,
+            bundleID: "org.example.sideload"), "")
+        XCTAssertEqual(RelayConfiguration.effectiveURL(stored: nil, buildSetting: custom,
+            bundleID: "org.example.sideload"), custom)
+    }
+
     func testMaintainerBundleUsesDedicatedRelayFallback() {
         XCTAssertEqual(
             RelayConfiguration.effectiveURL(

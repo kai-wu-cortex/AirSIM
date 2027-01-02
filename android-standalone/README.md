@@ -2,7 +2,14 @@
 
 [首次配置](#安装与首次配置) · [自建 Relay 与熄屏检查](#自建-relay-与熄屏检查) · [构建与测试](#构建与测试) · [通话诊断](../docs/android-agent-audio-detection.md)
 
-[0.9.13（162）发布说明](../docs/releases/0.9.13.md) · [下载 Standalone APK](https://github.com/kai-wu-cortex/AirSIM/releases/download/v0.9.13/AirSIM-Android-Standalone-0.9.13.apk)。使用扫码版自建 Relay 时，请同时更新 iPhone 和服务器。
+[0.9.14（163）发布说明](../docs/releases/0.9.14.md) · [下载 Standalone APK](https://github.com/kai-wu-cortex/AirSIM/releases/download/v0.9.14/AirSIM-Android-Standalone-0.9.14.apk)。使用扫码版自建 Relay 时，请同时更新 iPhone 和服务器。
+
+## 0.9.14 的改动
+
+- 本机短信和彩信发送后，保留系统返回的真实回执，修复已发送却显示失败的问题。
+- Android 10 在发送前跳过不兼容的 UID 0 通道。通话音频权限设置不变，短信发送结果不确定时不会重复发送。
+- 在支持检测的小米系统上，短信列表会提示「通知类短信」权限受限，可前往设置核对。仅在用户确认后尝试辅助开启。
+- 保留原配对。普通 Relay 模式下，更新两端并恢复一次已认证直连，可自动核对短信密钥。此后更换 Wi-Fi 或使用蜂窝数据无需再次配对。
 
 ## 0.9.13 的改动
 
@@ -40,7 +47,7 @@ AirSIM 是统一的安卓应用，不区分三星版、Redmi 版或其他厂商�
 
 ## 自建 Relay 与熄屏检查
 
-1. 在 iPhone「设置 → 设备 → 云端 Relay」复制部署提示词，粘贴给有服务器权限的 AI，也可按 [Docker 自建指南](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)手动部署。二维码由 **iPhone** 在「云端 Relay」扫描，安卓使用已配对的本地连接接收配置，无需手填设备 ID、Apple 凭据或短信密钥。
+1. 在 iPhone「设置 → 设备 → 云端 Relay」打开「使用自建 Relay」，复制部署提示词，粘贴给有服务器权限的 AI，也可按 [Docker 自建指南](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)手动部署。二维码由 **iPhone** 在「云端 Relay」扫描，安卓使用已配对的本地连接接收配置，无需手填设备 ID、Apple 凭据或短信密钥。
 2. 两端连同一 Wi-Fi，打开 Standalone 并让本地网关可达。已有支持云端的配对时，在 iPhone 确认同步。尚未配对时，先在 iPhone 确认配置，再从安卓「状态」开启一次性配对，在 iPhone 添加设备并允许云端连接。
 3. 在安卓「状态 → 云端 Relay」或「设置 → 连接与服务 → 云端 Relay」看实时状态。iPhone 上显示「安卓回执未确认」时，保持同网并在 iPhone 点「重试同步到安卓」。若缺少收件加密密钥，自建模式暂停上传，不能靠修改默认 SIM 解决。
 4. 验证云端时先在 iPhone 选择「云端」，避免同网时自动走 VoWLAN。正常接通后再让安卓熄屏超过 3 分钟，使用 iPhone 前台观察不同时间点的心跳，重复测试来电和短信。最后单独验证 iPhone 锁屏提醒。
@@ -53,7 +60,7 @@ AirSIM 是统一的安卓应用，不区分三星版、Redmi 版或其他厂商�
 | 能接通但单向无声 | 对照「调试 → 当前通话 / 上一通」的 N4 媒体握手、N5/N6 下行、N7/N8 上行，检查音频桥和通话权限。可导出脱敏流程与诊断日志 |
 | iPhone 前台收信，锁屏没提醒 | 扫码版默认前台收取。到 [iPhone 端](../iOS/README.md#自建-relay-与官方唤醒)分别自检唤醒网关和自建 Relay，核对通知权限及网关授权。安卓只需同步 Relay 地址，模拟开关不修改真实配置 |
 
-切回原服务器前，保持两台手机同网，在 iPhone 选择「恢复原来的 Relay」。多台安卓要分别核对心跳和恢复回执。完整 APNs 服务的注册恢复步骤见下文，扫码模式无需进入 Dashboard 操作。
+切回原服务器前，保持两台手机同网，在 iPhone 关闭「使用自建 Relay」，确认「切回普通 Relay」。多台安卓要分别核对心跳和恢复回执。完整 APNs 服务的注册恢复步骤见下文，扫码模式无需进入 Dashboard 操作。
 
 <details>
 <summary>较早的发布与候选记录（保留当时的版本和验证范围）</summary>
@@ -149,6 +156,8 @@ adb shell dumpsys activity service com.airsim.phonecontrol.standalone/com.airsim
 - 需要同时更新 Android、Relay 和 iOS 才能覆盖全部路径。可在调试日志中检查 `sms_inbox_scan` 的扫描与跳过数量，以及 `sms_notification_stale`。排查时无需提交号码、短信正文或验证码。
 
 ## 云端短信上传与重试
+
+普通 Relay 已启用短信加密后，更换 Wi-Fi 或切到蜂窝网络不需要重新配对。若 iPhone 列表里能看到正文，通知却提示无法预览，请先更新两端并保留原配对。让 iPhone 和安卓网关恢复一次已认证的直连，刷新推送注册时会自动核对密钥。相同密钥不会重写，已失配的密钥只允许原接收设备通过加密通道同步。旧记录缺少归属信息时，安卓仅在存在唯一有效配对且接收端身份匹配时允许修复。密钥不会发送给 Relay。
 
 扫码版先将加密短信交给自建收件箱。提交成功只代表中继已接收。iPhone 前台确认或通过所选的唤醒网关收到提醒是后续步骤。下文关于 APNs 回执和密钥的排查适用于自行运营推送的完整部署。
 

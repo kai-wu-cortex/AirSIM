@@ -42,6 +42,7 @@ public final class PrivateRelaySetupTests {
     static class Fake implements PrivateRelaySetup.Endpoint {
         final Context context = new Context();
         final StandaloneAgentStore store = new StandaloneAgentStore(context);
+        byte[] expectedKey = KEY;
         boolean busy, fail, blockedDuringPreflight, changeDuringPreflight;
         int preflights, writes;
         public boolean busy() { return busy; }
@@ -61,7 +62,7 @@ public final class PrivateRelaySetupTests {
         }
         public void apply(JSONObject value) throws Exception {
             assert Arrays.equals(E2EKeyStore.forRegistration(context,value),
-                    NEW_ID.equals(value.getString("device_id")) ? NEW_KEY : KEY) : "key must precede registration";
+                    NEW_ID.equals(value.getString("device_id")) ? NEW_KEY : expectedKey) : "key must precede registration";
             writes++;
             store.saveRegistration(value.toString());
         }
@@ -83,6 +84,137 @@ public final class PrivateRelaySetupTests {
     private static void rejected(Action action) {
         try { action.run(); } catch (Exception expected) { return; }
         throw new AssertionError("unexpected configuration success");
+    }
+
+    // PushDeviceIdentity.deviceID for the ordinary fixture's device_secret. Private IDs are not UUIDs.
+    private static final String STANDARD = "c0b6304b-d6ce-4b3e-a515-0392c91a3aa7";
+
+    private static JSONObject smsSync(String expected, byte[] key) throws Exception {
+        return command("sync_sms").put("device_id", STANDARD)
+                .put("device_secret", registration().getString("device_secret")).put("relay_url", ORIGIN)
+                .put("expected_kid", expected).put("e2e_key", encode(key));
+    }
+
+    private static void noSMSKey(Fake f) throws Exception {
+        JSONObject status = f.store.pushStatus();
+        assert !status.has("sms_key_id") && !status.has("android_agent_id");
+        assert !status.has("device_secret") && !status.has("e2e_key");
+    }
+
+    private static void checkStandardSMS() throws Exception {
+        Fake f = new Fake();
+        String first = E2ESMSCrypto.keys(KEY).kid();
+        String next = E2ESMSCrypto.keys(NEW_KEY).kid();
+        JSONObject request = smsSync(first, NEW_KEY);
+        VoWLANPairingStore.saveEncoded(f.context, encode(SECRET));
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        JSONObject ordinary = registration().put("relay_mode", (Object) null).put("device_id", STANDARD)
+                .put("relay_url", ORIGIN + "/").put("alert_token", "cd".repeat(32));
+        f.store.saveRegistration(ordinary.toString());
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        E2EKeyStore.prepareEncryptedPairing(f.context, STANDARD, ORIGIN);
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        E2EKeyStore.save(f.context, STANDARD, ORIGIN, KEY);
+        f.store.setCloudEnabled(false);
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        f.store.setCloudEnabled(true);
+        f.store.recordHeartbeat(f.store.registration());
+        JSONObject status = f.store.pushStatus();
+        assert status.getString("sms_key_id").equals(first) && status.getString("android_agent_id").equals(PHONE);
+        assert !status.has("device_secret") && !status.has("e2e_key");
+        assert status.getString("relay_url").equals(ORIGIN);
+        String before = f.store.registration().toString();
+        rejected(() -> f.invoke(request, new byte[32]));
+        rejected(() -> PrivateRelaySetup.dispatch(f.context, PHONE, VoWLANPairingStore.pairingID(encode(SECRET)),
+                SECRET, request, f)); // A plaintext command cannot reach the update.
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("agent_id", "other"), SECRET));
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("device_id", DID), SECRET));
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("device_secret", "3".repeat(64)), SECRET));
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("relay_url", "https://another.example"), SECRET));
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("registration", ordinary), SECRET));
+        rejected(() -> f.invoke(smsSync(first, new byte[31]), SECRET));
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("e2e_key", encode(NEW_KEY) + "="), SECRET));
+        rejected(() -> f.invoke(smsSync("bad", NEW_KEY), SECRET));
+        rejected(() -> f.invoke(smsSync(next, NEW_KEY), SECRET));
+        f.busy = true;
+        rejected(() -> f.invoke(request, SECRET));
+        f.busy = false;
+        RelayEgressGate.shared.disableAndDrain(1000);
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        RelayEgressGate.shared.enableAfterRestore();
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context, ordinary), KEY);
+        JSONObject reply = f.invoke(request, SECRET);
+        assert reply.getBoolean("configured") && reply.getString("device_id").equals(STANDARD);
+        assert reply.getString("relay_url").equals(ORIGIN) && reply.getString("sms_key_id").equals(next);
+        assert reply.length() == 7 && f.preflights == 0 && f.writes == 0;
+        assert before.equals(f.store.registration().toString()) && f.store.lastHeartbeat() > 0;
+        assert f.invoke(request, SECRET).getBoolean("configured") : "lost acknowledgement";
+        assert f.invoke(smsSync(next, NEW_KEY), SECRET).getBoolean("configured");
+        rejected(() -> f.invoke(smsSync(first, new byte[32]), SECRET));
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context.reopen(), ordinary), NEW_KEY);
+        assert f.store.pushStatus().getString("sms_key_id").equals(next);
+        byte[] other = new byte[32];
+        VoWLANPairingStore.saveEncoded(f.context, encode(other));
+        rejected(() -> f.invoke(smsSync(next, KEY), other));
+        f.store.saveRegistration(ordinary.put("alert_token", "ef".repeat(32)).toString());
+        assert f.invoke(smsSync(next, KEY), SECRET).getBoolean("configured");
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context, ordinary), KEY);
+        // An upgraded registration without any recorded owner cannot choose between pairings.
+        E2EKeyStore.save(f.context, STANDARD, ORIGIN, KEY);
+        rejected(() -> f.invoke(request, SECRET));
+        rejected(() -> f.invoke(request, other));
+        String owner = VoWLANPairingStore.pairingID(encode(SECRET));
+        E2EKeyStore.saveForPairing(f.context, STANDARD, ORIGIN, KEY, owner);
+        rejected(() -> f.invoke(request, other));
+        assert f.invoke(request, SECRET).getBoolean("configured");
+        VoWLANPairingStore.clear(f.context);
+        rejected(() -> f.invoke(smsSync(next, KEY), SECRET));
+        VoWLANPairingStore.saveEncoded(f.context, encode(other));
+        rejected(() -> f.invoke(smsSync(next, KEY), other)); // sole pairing is no longer the recorded owner
+        assert E2EKeyStore.remove(f.context, STANDARD, ORIGIN);
+        E2EKeyStore.save(f.context, STANDARD, ORIGIN, KEY);
+        // Matching the mutable registration alone must not prove ownership of a legacy key.
+        f.store.saveRegistration(ordinary.put("device_secret", "3".repeat(64)).toString());
+        rejected(() -> f.invoke(smsSync(first, NEW_KEY).put("device_secret", "3".repeat(64)), other));
+        f.store.saveRegistration(ordinary.put("device_secret", request.getString("device_secret")).toString());
+        assert f.invoke(request, other).getBoolean("configured");
+        VoWLANPairingStore.saveEncoded(f.context, encode(SECRET));
+        f.store.saveRegistration(registration().toString());
+        E2EKeyStore.save(f.context, DID, ORIGIN, NEW_KEY);
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        f.store.saveRegistration(ordinary.put("local_mode", true).put("cloud_enabled", false).toString());
+        noSMSKey(f);
+        rejected(() -> f.invoke(request, SECRET));
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context, registration()), NEW_KEY);
+    }
+
+    private static void checkInterruptedSMS() throws Exception {
+        Fake f = new Fake() {
+            @Override public boolean busy() {
+                // The envelope has already been authenticated when the call check runs.
+                if (busy) VoWLANPairingStore.clear(context);
+                else try {
+                    RelayEgressGate.shared.disableAndDrain(1000);
+                    RelayEgressGate.shared.enableAfterRestore();
+                } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                return false;
+            }
+        };
+        VoWLANPairingStore.saveEncoded(f.context, encode(SECRET));
+        f.store.saveRegistration(registration().put("relay_mode", (Object) null).put("device_id", STANDARD)
+                .put("alert_token", "cd".repeat(32)).toString());
+        E2EKeyStore.save(f.context, STANDARD, ORIGIN, KEY);
+        JSONObject request = smsSync(E2ESMSCrypto.keys(KEY).kid(), NEW_KEY);
+        rejected(() -> f.invoke(request, SECRET)); // cloud mode disabled and restored during the request
+        f.busy = true;
+        rejected(() -> f.invoke(request, SECRET)); // pairing revoked during the request
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context, f.store.registration()), KEY);
     }
 
     private static void checkReplacement(Fake f, byte[] otherPairing) throws Exception {
@@ -140,6 +272,8 @@ public final class PrivateRelaySetupTests {
         VoWLANPairingStore.saveEncoded(f.context,encode(SECRET));
         rejected(()->f.run("apply")); // Persisted pure-local restriction.
         RelayEgressGate.shared.enableAfterRestore();
+        checkStandardSMS();
+        checkInterruptedSMS();
         assert !f.run("probe").has("device_id");
         rejected(()->f.run("check_replace"));
         rejected(()->f.invoke(replacement(false),SECRET));
@@ -180,6 +314,17 @@ public final class PrivateRelaySetupTests {
         JSONObject previous = new StandaloneAgentStore(f.context.reopen()).registration();
         assert previous.getString("device_id").equals("before");
         assert previous.getString("alert_token").equals(original.getString("alert_token"));
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,previous),new byte[32]);
+        assert E2EKeyStore.forRegistration(f.context,registration())==null;
+        // Re-enable the saved QR identity with a fresh SMS key. The next
+        // switch back must restore the latest ordinary device and token.
+        previous.put("alert_token", "cd".repeat(32));
+        f.store.saveRegistration(previous.toString());
+        f.expectedKey = "r".repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        assert f.invoke(command("apply").put("e2e_key",encode(f.expectedKey)), SECRET).getBoolean("configured");
+        assert Arrays.equals(E2EKeyStore.forRegistration(f.context,registration()), f.expectedKey);
+        assert f.run("restore").getBoolean("configured");
+        assert f.store.registration().getString("alert_token").equals(previous.getString("alert_token"));
         assert Arrays.equals(E2EKeyStore.forRegistration(f.context,previous),new byte[32]);
         assert E2EKeyStore.forRegistration(f.context,registration())==null;
         f.store.recordHeartbeat(previous);

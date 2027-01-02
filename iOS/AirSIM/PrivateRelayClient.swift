@@ -156,12 +156,13 @@ struct PrivateRelayClient: Sendable {
     }
 
     enum WakeHealth: Equatable, Sendable {
-        case unconfigured, blocked, unavailable, wrongService, reachable
+        case unconfigured, blocked, timedOut, unavailable, wrongService, reachable
 
         var detail: String {
             switch self {
             case .unconfigured: return "未配置唤醒网关"
             case .blocked: return "纯本地模式已阻止联网"
+            case .timedOut: return "唤醒检查超时，暂时无法确认网关状态。请稍后重试。"
             case .unavailable: return "网关不可达或服务未就绪，请核对网络、地址和服务状态"
             case .wrongService: return "此地址未提供唤醒服务，请核对网关配置"
             case .reachable: return "唤醒网关可达 · airsim-wake"
@@ -178,7 +179,9 @@ struct PrivateRelayClient: Sendable {
         do {
             let data: Data
             do {
-                data = try await request(pinned, Self.wakeHealthPath, timeout: 5)
+                // The shared endpoint allows 10 s for its IP origin. Let the
+                // read-only probe receive that response without retrying.
+                data = try await request(pinned, Self.wakeHealthPath, timeout: 12)
             } catch MissingRoute.wakeHealth {
                 // Older dedicated gateways only expose /healthz. Never retry
                 // a provider outage, a redirect or a mismatched response.
@@ -190,6 +193,9 @@ struct PrivateRelayClient: Sendable {
             guard let status = try? JSONDecoder().decode(ServiceIdentity.self, from: data),
                   status.service == "airsim-wake" else { return .wrongService }
             return status.ok ? .reachable : .unavailable
+        } catch let error as URLError where error.code == .timedOut {
+            try Task.checkCancellation()
+            return .timedOut
         } catch {
             try Task.checkCancellation()
             return .unavailable

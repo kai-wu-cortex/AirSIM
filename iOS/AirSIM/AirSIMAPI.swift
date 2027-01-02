@@ -1,4 +1,9 @@
+import CryptoKit
 import Foundation
+
+enum SMSKeySyncError: Error {
+    case noResponse, invalidReceipt
+}
 
 struct LocalCallControlBody: Encodable {
     let callID: String?
@@ -200,6 +205,39 @@ struct AirSIMAPI: Sendable {
     }
 
     func pushStatus() async throws -> AgentPushStatus { try await get("api/push/status") }
+
+    /// Standard Relay SMS repairs use only the paired gateway's sealed configuration
+    /// channel. Neither the ordinary registration nor a Relay receives this payload.
+    func syncSMSKey(agentID: String, registration: AgentPushRegistration, relay: String,
+                    expectedKeyID: String, key: Data) async throws {
+        guard let credential = route.credential, !registration.privateRelay, !registration.localMode,
+              key.count == 32 else { throw SMSKeySyncError.invalidReceipt }
+        let requestID = try PrivateRelayFormat.random(16)
+        let command = [
+            "op": "sync_sms", "request_id": requestID, "agent_id": agentID,
+            "device_id": registration.deviceID, "device_secret": registration.deviceSecret,
+            "relay_url": relay, "expected_kid": expectedKeyID, "e2e_key": E2ESMS.base64URL(key)
+        ]
+        let box = try PrivateRelayBox.seal(JSONEncoder().encode(command), secret: credential.secret)
+        let reply: PrivateRelayBox
+        do {
+            reply = try await postDecoded("api/push/private", box, timeout: 5)
+        } catch {
+            if error is APIError || error is DecodingError || error is CancellationError
+                || (error as? URLError)?.code == .cancelled { throw error }
+            throw SMSKeySyncError.noResponse
+        }
+        let receipt = try reply.open(secret: credential.secret)
+        guard receipt["request_id"] as? String == requestID, receipt["op"] as? String == "sync_sms",
+              receipt["agent_id"] as? String == agentID, receipt["device_id"] as? String == registration.deviceID,
+              receipt["relay_url"] as? String == relay,
+              receipt["sms_key_id"] as? String == E2ESMS.kid(of: SymmetricKey(data: key)),
+              let configured = receipt["configured"] as? NSNumber,
+              CFGetTypeID(configured) == CFBooleanGetTypeID(), configured.boolValue else {
+            throw SMSKeySyncError.invalidReceipt
+        }
+    }
+
     func setPushCloudEnabled(_ enabled: Bool) async throws {
         try await post("api/push/mode", ["enabled": enabled])
     }

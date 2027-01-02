@@ -69,6 +69,7 @@ struct AirSIMIPadApp: App {
             switch phase {
             case .active:
                 model.didBecomeActive()
+                appDelegate.recoverDeliveredSMS()
             case .inactive:
                 // 必须在真正进入后台前启动音频会话；等到 .background 才启动时，
                 // iOS 可能已经冻结进程，后续来电和短信事件便无法继续等待。

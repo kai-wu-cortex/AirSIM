@@ -240,7 +240,10 @@ enum RelayConfiguration {
         bundleID: String?
     ) -> String {
         let isMaintainer = bundleID == maintainerBundleID
-        for raw in [stored, buildSetting] {
+        // Release embeds the shared official origin for the signed AirSIM
+        // client. Re-signed builds still need their own ordinary APNs Relay.
+        let configured = !isMaintainer && buildSetting == maintainerRelayURL ? nil : buildSetting
+        for raw in [stored, configured] {
             guard let value = usableURL(raw, isMaintainer: isMaintainer) else { continue }
             return value
         }
@@ -556,6 +559,9 @@ struct PushRegistrationLedger<Route: Equatable> {
     mutating func retain(_ routes: [Route]) {
         entries.removeAll { entry in !routes.contains(entry.route) }
     }
+    mutating func invalidateSuccessfulRoutes() {
+        entries.removeAll { $0.succeeded }
+    }
 }
 
 enum PushDiagnostics {
@@ -868,6 +874,10 @@ struct AgentPushStatus: Decodable, Sendable {
     let environment: String?
     let relayURL: String?
     let lastError: String?
+    let relayMode: String?
+    let deviceID: String?
+    let androidAgentID: String?
+    let smsKeyID: String?
 
     var preservesLocalPairing: Bool {
         if let localMode { return localMode }
@@ -875,6 +885,15 @@ struct AgentPushStatus: Decodable, Sendable {
         // cloud credentials for a local pairing. Never infer from HTTP 200 alone.
         return configured && cloudModeEnabled == false && !callPushReady && !messagePushReady
             && (relayURL ?? "").isEmpty
+    }
+
+    /// More than one iPhone can have a valid WLAN route. Only an explicit pairing
+    /// may replace another phone's ordinary cloud registration.
+    func protectsOtherRecipient(from registration: AgentPushRegistration) -> Bool {
+        guard configured, !registration.privateRelay else { return false }
+        if relayMode == "private_v1" { return true }
+        guard let deviceID, !deviceID.isEmpty else { return false } // Legacy gateway.
+        return deviceID != registration.deviceID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -886,6 +905,67 @@ struct AgentPushStatus: Decodable, Sendable {
         case environment
         case relayURL = "relay_url"
         case lastError = "last_error"
+        case relayMode = "relay_mode"
+        case deviceID = "device_id"
+        case androidAgentID = "android_agent_id"
+        case smsKeyID = "sms_key_id"
+    }
+}
+
+/// A status response is a hint, never proof of ownership or of a key change.
+/// The verified route, saved pairing and sealed acknowledgement are independent checks.
+@MainActor
+enum StandardSMSKeySync {
+    static func reconcile(
+        status: AgentPushStatus, registration: AgentPushRegistration, api: AirSIMAPI,
+        store: any E2EKeyStoring = KeychainE2EKeyStore.shared,
+        pairedCredential: (String) -> VoWLANCredential? = { id in
+            guard PairedAndroidDeviceStore.records().contains(where: { $0.id == id }) else { return nil }
+            return VoWLANCredentialStore.load(agentID: id)
+        },
+        isCurrent: (String) -> Bool
+    ) async throws -> String? {
+        guard !registration.privateRelay, !registration.localMode, registration.cloudModeEnabled,
+              status.configured, status.localMode == false, status.cloudModeEnabled == true,
+              status.relayMode == nil, !registration.deviceID.isEmpty, !registration.deviceSecret.isEmpty,
+              status.deviceID == registration.deviceID,
+              let agentID = status.androidAgentID, !agentID.isEmpty,
+              let expected = status.smsKeyID, PrivateRelayFormat.hex(expected, count: 8),
+              let credential = api.route.credential else { return nil }
+        // Match Android's registration storage exactly, including any Relay path.
+        var relay = registration.relayURL
+        while relay.hasSuffix("/") { relay.removeLast() }
+        guard status.relayURL == relay, RelayEndpoint.url(base: relay, path: "/") != nil else { return nil }
+        func authorized() -> Bool {
+            !Task.isCancelled && isCurrent(agentID) && pairedCredential(agentID)?.secret == credential.secret
+        }
+        guard authorized() else { return nil }
+        let original = try store.record(agentID: agentID)
+        let key: Data
+        if let original {
+            guard original.deviceID == registration.deviceID, original.key.count == 32,
+                  E2ESMS.kid(of: SymmetricKey(data: original.key)) != expected else { return nil }
+            key = original.key
+        } else {
+            guard store.canStore() else { return nil }
+            key = E2ESMS.newKey().withUnsafeBytes { Data($0) }
+        }
+
+        // A lost acknowledgement may follow a successful write. Retry once with
+        // the same in-memory candidate and a fresh request ID, never a second key.
+        for attempt in 0...1 {
+            guard authorized(), try store.record(agentID: agentID) == original else { return nil }
+            do {
+                try await api.syncSMSKey(agentID: agentID, registration: registration, relay: relay,
+                                         expectedKeyID: expected, key: key)
+            } catch SMSKeySyncError.noResponse where attempt == 0 { continue }
+            guard authorized(), try store.record(agentID: agentID) == original else { return nil }
+            if original == nil {
+                try store.save(E2EKeyRecord(key: key, deviceID: registration.deviceID), agentID: agentID)
+            }
+            return agentID
+        }
+        return nil
     }
 }
 
@@ -1050,6 +1130,9 @@ final class VoIPPushController: NSObject {
     private var registrationRetryTask: Task<Void, Never>?
     /// Supplies only currently authenticated, non-forgotten gateways.
     var registrationAPIs: (() -> [AirSIMAPI])?
+    /// Bind the claimed Agent ID to the exact live route, including for
+    /// historical clients that used a shared WLAN credential.
+    var registrationRouteMatchesAgent: ((LocalAgentRoute, String) -> Bool)?
     var callInProgress: () -> Bool = { false }
     private var pendingRegistrationAPIs: [AirSIMAPI] = []
     private var registrationEpoch: UInt64 = 0
@@ -1271,6 +1354,14 @@ final class VoIPPushController: NSObject {
         Task { await syncRegistration() }
     }
 
+    /// A different Wi-Fi can reuse the same IP. Recheck on the next verified
+    /// route, preserving both gateway backoff and the independent Relay ledger.
+    func invalidateAgentRegistrationsAfterNetworkChange() {
+        registrationEpoch &+= 1
+        pendingRegistrationAPIs.removeAll()
+        agentRegistrations.invalidateSuccessfulRoutes()
+    }
+
     func syncRegistration(with requestedAPI: AirSIMAPI? = nil) async {
         guard CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked else { return }
         var routes = registrationAPIs?() ?? []
@@ -1355,35 +1446,54 @@ final class VoIPPushController: NSObject {
             guard agentRegistrations.needsRegistration(api.route, fingerprint: fingerprint) else { continue }
             guard agentRegistrations.shouldAttempt(api.route, fingerprint: fingerprint),
                   pairingGate.beginAgentWrite() else { needsAgentRetry = true; continue }
+            defer { pairingGate.endAgentWrite() }
             do {
                 let status = try await api.pushStatus()
                 guard CloudSignalingPreference.isEnabled(), !RelayEgressGate.shared.isBlocked,
-                      epoch == registrationEpoch else {
-                    pairingGate.endAgentWrite()
-                    return
-                }
+                      epoch == registrationEpoch else { return }
                 if let provider = registrationAPIs,
                    !provider().contains(where: { $0.route == api.route }) {
-                    pairingGate.endAgentWrite()
                     continue
                 }
                 if status.preservesLocalPairing {
                     PushDiagnostics.record("保留网关纯本地配对，未写入云端凭据")
+                } else if status.protectsOtherRecipient(from: registration) {
+                    PushDiagnostics.record("保留网关已有云端接收设备")
                 } else {
                     if registration.privateRelay {
                         try await PrivateRelayController.shared.sync(api)
                     } else {
                         try await api.registerVoIPPush(registration)
+                        // A missing or incompatible SMS extension must never undo
+                        // a successful token refresh or start a registration retry loop.
+                        do {
+                            if let id = try await StandardSMSKeySync.reconcile(
+                                status: status, registration: registration, api: api,
+                                isCurrent: { id in
+                                    epoch == self.registrationEpoch && CloudSignalingPreference.isEnabled()
+                                        && !RelayEgressGate.shared.isBlocked && !self.callInProgress()
+                                        && !CallKitController.shared.currentCallIsAnswered
+                                        && self.registrationRouteMatchesAgent?(api.route, id) == true
+                                        && self.registrationAPIs?().contains(where: { $0.route == api.route }) == true
+                                        && self.currentRegistration() == registration
+                                }) {
+                                PairingSMSStatus.reset(id)
+                                PushDiagnostics.record("已确认云端短信密钥同步")
+                            }
+                        } catch {
+                            PushDiagnostics.record("云端短信密钥同步未确认", error: error)
+                        }
                     }
                     PushDiagnostics.record("网关推送注册成功", fields: ["environment": registration.environment])
                 }
+                guard epoch == registrationEpoch else { return }
                 agentRegistrations.record(api.route, fingerprint: fingerprint, succeeded: true)
             } catch {
+                guard epoch == registrationEpoch else { return }
                 agentRegistrations.record(api.route, fingerprint: fingerprint, succeeded: false)
                 needsAgentRetry = true
                 PushDiagnostics.record("网关推送注册失败", error: error, fields: ["failure_kind": "gateway_registration"])
             }
-            pairingGate.endAgentWrite()
         }
         if let provider = registrationAPIs { agentRegistrations.retain(provider().map(\.route)) }
         if needsAgentRetry || (!relayRegistered && relayRegistrationFailures < 5) {

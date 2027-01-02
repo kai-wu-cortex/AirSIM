@@ -277,7 +277,8 @@ public final class PairingServer implements Closeable {
                 String deviceID = registration.optString("device_id", "");
                 String relayURL = registration.optString("relay_url", "");
                 if (e2eKey != null) {
-                    E2EKeyStore.save(context, deviceID, relayURL, e2eKey);
+                    E2EKeyStore.saveForPairing(context, deviceID, relayURL, e2eKey,
+                            StandaloneAgentStore.isPrivate(registration) ? null : VoWLANPairingStore.pairingID(vowlanSecret));
                     BridgeLog.info("e2e_sms_key_saved");
                 } else if (E2EKeyStore.remove(context, deviceID, relayURL)) {
                     // Each pairing replaces the key; a pairing without one turns encryption off.

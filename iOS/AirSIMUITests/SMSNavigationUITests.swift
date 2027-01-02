@@ -1,5 +1,42 @@
 import XCTest
 
+private extension XCUIApplication {
+    // The detail header includes the sender too. A live XCUI query must
+    // continue to refer to the inbox row after its unread badge disappears.
+    @MainActor var fixtureConversationRow: XCUIElement {
+        buttons.matching(NSPredicate(format: "label CONTAINS %@ AND identifier != %@",
+                                     "sms-navigation-fixture", "sms.conversationInfo")).firstMatch
+    }
+
+    @MainActor var systemBackButton: XCUIElement {
+        let sideButton = buttons["BackButton"]
+        return sideButton.exists ? sideButton : navigationBars.firstMatch.buttons.firstMatch
+    }
+
+    @MainActor func launchInbox() {
+        launch()
+        #if targetEnvironment(simulator)
+        // An install can foreground the welcome screen instead of the test
+        // inbox. A tab under the cover can still exist in the accessibility tree.
+        // Relaunch only this fixture, without accepting the real welcome.
+        let compose = buttons["sms-compose"]
+        if !compose.waitForExistence(timeout: 5) && buttons["onboarding.continue"].exists {
+            terminate()
+            launch()
+        }
+        XCTAssertTrue(compose.waitForExistence(timeout: 15), "real toolbar must expose its compose action")
+        #endif
+    }
+
+    @MainActor func launchInboxAndTapTab(_ title: String) {
+        launchInbox()
+        let tab = buttons[title]
+        XCTAssertTrue(tab.waitForExistence(timeout: 15))
+        XCTAssertTrue(tab.isHittable, title)
+        tab.tap()
+    }
+}
+
 final class SMSNavigationUITests: XCTestCase {
     /// Opt-in device check. Only the two group controls are tapped, and the
     /// test leaves the same group selected without opening calls or threads.
@@ -14,17 +51,26 @@ final class SMSNavigationUITests: XCTestCase {
         let first = initiallyInSettings ? home : settings
         let second = initiallyInSettings ? settings : home
         try XCTSkipUnless(first.waitForExistence(timeout: 5) && first.isHittable)
-        let startingFrame = first.frame
-        for _ in 0..<2 {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        let rotate = ProcessInfo.processInfo.environment["AIRSIM_LIVE_TAB_ROTATE"] == "1"
+        defer { if rotate { device.orientation = original } }
+        for round in 0..<2 {
+            if rotate { device.orientation = round == 0 ? .portrait : .landscapeRight }
+            XCTAssertTrue(first.isHittable)
+            let startingFrame = first.frame
             first.tap()
             XCTAssertTrue(second.waitForExistence(timeout: 5))
             XCTAssertTrue(second.isHittable)
             XCTAssertFalse(first.exists && first.isHittable)
-            if initiallyInSettings {
-                XCTAssertLessThan(startingFrame.midX, second.frame.midX)
-            } else {
-                XCTAssertGreaterThan(startingFrame.midX, second.frame.midX)
-            }
+            let end = second.frame
+            let dx = end.midX - startingFrame.midX
+            let dy = end.midY - startingFrame.midY
+            let vertical = abs(dy) > abs(dx)
+            if rotate { XCTAssertEqual(vertical, round == 1) }
+            XCTAssertEqual(vertical ? dx : dy, 0, accuracy: 2)
+            let travel = vertical ? dy : dx
+            XCTAssertGreaterThan(initiallyInSettings ? travel : -travel, 0)
             second.tap()
             XCTAssertTrue(first.waitForExistence(timeout: 5))
             XCTAssertTrue(first.isHittable)
@@ -315,7 +361,7 @@ final class SMSNavigationUITests: XCTestCase {
         app.launchEnvironment["AIRSIM_UI_CODE_SMS"] = "1"
         app.launch()
         defer { app.terminate() }
-        let conversation = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        let conversation = app.fixtureConversationRow
         XCTAssertTrue(conversation.waitForExistence(timeout: 10))
         conversation.tap()
         let codeBody = app.textViews.matching(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", "123456", "123456")).firstMatch
@@ -332,7 +378,7 @@ final class SMSNavigationUITests: XCTestCase {
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
         app.launchEnvironment["AIRSIM_UI_CODE_SMS"] = "1"
         app.launch()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch.tap()
+        app.fixtureConversationRow.tap()
         let body = app.textViews.matching(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", "123456", "123456")).firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 5))
         body.press(forDuration: 1.2)
@@ -356,9 +402,7 @@ final class SMSNavigationUITests: XCTestCase {
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
         app.launchEnvironment["AIRSIM_UI_RECENTS"] = "1"
         app.launchEnvironment["AIRSIM_UI_RECENTS_LONG_REGION"] = "1"
-        app.launch()
-        XCTAssertTrue(app.buttons["最近"].waitForExistence(timeout: 10))
-        app.buttons["最近"].tap()
+        app.launchInboxAndTapTab("最近")
         XCTAssertTrue(app.buttons["recents.select"].waitForExistence(timeout: 5))
         return app
     }
@@ -423,6 +467,54 @@ final class SMSNavigationUITests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    @MainActor func testColdLaunchRestoresSettingsAndValidReturnTab() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-airsim.language", "zh"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_RESTORE_SETTINGS"] = "1"
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["首页"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["设备"].isHittable)
+        XCTAssertFalse(app.buttons["设置"].exists)
+        app.buttons["首页"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["设置"].isHittable)
+    }
+
+    @MainActor func testRepeatedSettingsExchangeReturnsToInbox() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-airsim.language", "zh"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchInbox()
+        defer { app.terminate() }
+
+        // The native buttons on Duo's cover sit outside XCUIElementTypeTabBar.
+        let main = ["拨号", "最近", "短信", "联系人", "设置"]
+        let sections = ["首页", "设备", "通信", "外观", "支持"]
+        func checkGroup(_ visible: [String], hiding hidden: [String]) {
+            for name in visible {
+                XCTAssertEqual(app.buttons.matching(identifier: name).count, 1, name)
+                XCTAssertTrue(app.buttons[name].isHittable, name)
+            }
+            let inactive = app.buttons.matching(NSPredicate(format: "label IN %@", hidden))
+            XCTAssertEqual(inactive.count, 0, "Previous tab group must leave the accessibility tree")
+        }
+
+        for _ in 0..<2 {
+            app.buttons["设置"].tap()
+            XCTAssertTrue(app.buttons["settings.link.connections"].waitForExistence(timeout: 5))
+            checkGroup(sections, hiding: main)
+            app.buttons["首页"].tap()
+            XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+            checkGroup(main, hiding: sections)
+        }
+    }
+
     @MainActor func testCommunicationTabBarAndSeparateSettings() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         XCUIDevice.shared.orientation = .portrait
@@ -432,19 +524,25 @@ final class SMSNavigationUITests: XCTestCase {
             func checkBar(_ names: [String]) {
                 let items = names.map { app.buttons[$0] }
                 let frames = items.map(\.frame)
+                let vertical = abs(frames.last!.midY - frames[0].midY) > abs(frames.last!.midX - frames[0].midX)
                 for (index, item) in items.enumerated() {
                     XCTAssertTrue(item.isHittable, names[index])
                     XCTAssertGreaterThanOrEqual(frames[index].width, 44, names[index])
                     XCTAssertGreaterThanOrEqual(frames[index].height, 44, names[index])
-                    XCTAssertEqual(frames[index].midY, frames[0].midY, accuracy: 3)
+                    XCTAssertEqual(vertical ? frames[index].midX : frames[index].midY,
+                                   vertical ? frames[0].midX : frames[0].midY, accuracy: 3)
                     if index > 0 {
-                        XCTAssertGreaterThan(frames[index].midX, frames[index - 1].midX)
+                        XCTAssertGreaterThan(vertical ? frames[index].midY : frames[index].midX,
+                                             vertical ? frames[index - 1].midY : frames[index - 1].midX)
                     }
                 }
             }
             func capture(_ state: String) throws {
                 let screenshot = XCUIScreen.main.screenshot().image
-                let rect = CGRect(x: 0, y: screenshot.size.height - 110, width: screenshot.size.width, height: 110)
+                let items = (state == "recents" || state == "messages")
+                    ? ["拨号", "最近", "短信", "联系人", "设置"] : ["首页", "设备", "通信", "外观", "支持"]
+                let rect = items.reduce(CGRect.null) { $0.union(app.buttons[$1].frame) }
+                    .insetBy(dx: -8, dy: -8).intersection(CGRect(origin: .zero, size: screenshot.size))
                 let pixels = rect.applying(.init(scaleX: screenshot.scale, y: screenshot.scale))
                 let crop = try XCTUnwrap(screenshot.cgImage?.cropping(to: pixels))
                 let attachment = XCTAttachment(image: UIImage(cgImage: crop))
@@ -712,7 +810,7 @@ final class SMSNavigationUITests: XCTestCase {
         more.tap()
         XCTAssertTrue(app.buttons["完成选择"].waitForExistence(timeout: 5))
         app.buttons["完成选择"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch.tap()
+        app.fixtureConversationRow.tap()
         let body = app.textViews.matching(NSPredicate(format: "value CONTAINS %@ OR label CONTAINS %@", "123456", "123456")).firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["验证码 (code)"].exists)
@@ -838,7 +936,7 @@ final class SMSNavigationUITests: XCTestCase {
         firstSIM.tap()
         XCTAssertTrue(selector.label.contains("SIM 1"))
         app.buttons["取消"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch.tap()
+        app.fixtureConversationRow.tap()
         app.buttons["sms.conversationInfo"].tap()
         XCTAssertTrue(selector.waitForExistence(timeout: 5))
         selector.tap()
@@ -973,10 +1071,10 @@ final class SMSNavigationUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
-        app.launch()
+        app.launchInbox()
         defer { app.terminate() }
         let compose = app.buttons["sms-compose"]
-        XCTAssertTrue(compose.waitForExistence(timeout: 10), "real toolbar must expose its compose action")
+        XCTAssertTrue(compose.isHittable, "real toolbar must expose its compose action")
         for iteration in 0..<3 {
             app.buttons["设置"].tap()
             app.buttons[UIDevice.current.userInterfaceIdiom == .phone ? "首页" : "短信"].tap()
@@ -989,7 +1087,7 @@ final class SMSNavigationUITests: XCTestCase {
                 cancel.tap()
                 XCTAssertTrue(compose.waitForExistence(timeout: 5))
             }
-            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+            let row = app.fixtureConversationRow
             XCTAssertTrue(row.waitForExistence(timeout: 5))
             row.tap()
             let header = app.buttons["sms.conversationInfo"]
@@ -1004,8 +1102,8 @@ final class SMSNavigationUITests: XCTestCase {
                     "expanded conversation must occupy a separate detail column")
                 XCTAssertTrue(app.buttons["短信"].isHittable)
             } else {
-                XCTAssertFalse(app.tabBars.buttons["短信"].isHittable, "compact conversation must cover the root tabs")
-                app.navigationBars.buttons.element(boundBy: 0).tap()
+                XCTAssertFalse(app.buttons["短信"].isHittable, "compact conversation must cover the root tabs")
+                app.systemBackButton.tap()
             }
             XCTAssertTrue(compose.waitForExistence(timeout: 5))
             XCTAssertTrue(app.buttons["短信"].isHittable)
@@ -1079,7 +1177,7 @@ final class SMSNavigationUITests: XCTestCase {
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
         app.launch()
         defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        let row = app.fixtureConversationRow
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
         let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch
@@ -1163,6 +1261,7 @@ final class SettingsJourneyUITests: XCTestCase {
         }
         tap("onboarding.relay")
         XCTAssertTrue(app.staticTexts["onboarding.relay.detail"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["onboarding.relay.detail"].label.contains("使用自建 Relay"))
         tap("onboarding.checks")
         XCTAssertTrue(app.staticTexts["onboarding.checks.detail"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["onboarding.relay.detail"].waitForNonExistence(timeout: 3))
@@ -1201,11 +1300,134 @@ final class SettingsJourneyUITests: XCTestCase {
         XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
+    @MainActor private func openPrivateSetup(_ app: XCUIApplication) {
+        open("relay", in: app)
+        let toggle = app.switches["relay.private.enabled"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertFalse(app.buttons["relay.private.scan"].exists)
+        XCTAssertFalse(app.buttons["relay.private.gateway.edit"].exists)
+        toggle.switches.firstMatch.tap()
+        XCTAssertTrue(app.buttons["relay.private.scan"].waitForExistence(timeout: 4))
+        XCTAssertEqual(toggle.value as? String, "1")
+        XCTAssertFalse(app.textFields["settings.relayURL"].exists)
+    }
+
+    @MainActor func testRelaySwitchReturnsToStandardAndTabsRemainAccessible() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        let app = launchSettings()
+        defer { app.terminate() }
+        openPrivateSetup(app)
+        // The native back button can be titled “设置” on the expanded screen.
+        XCTAssertTrue(app.buttons["拨号"].firstMatch.waitForNonExistence(timeout: 3))
+        for label in ["首页", "设备", "通信", "外观", "支持"] {
+            XCTAssertEqual(app.buttons.matching(identifier: label).count, 1, label)
+            XCTAssertTrue(app.buttons[label].isHittable, label)
+        }
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "relay-private-setup"; shot.lifetime = .keepAlways; add(shot)
+        let toggle = app.switches["relay.private.enabled"].firstMatch
+        toggle.switches.firstMatch.tap()
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertFalse(app.buttons["relay.private.scan"].exists)
+        XCTAssertFalse(app.buttons["relay.private.gateway.edit"].exists)
+        let standard = app.textFields["settings.relayURL"]
+        for _ in 0..<4 where !standard.isHittable { app.swipeUp() }
+        XCTAssertTrue(standard.isHittable)
+        let ordinary = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        ordinary.name = "relay-standard-restored"; ordinary.lifetime = .keepAlways; add(ordinary)
+        app.buttons["通信"].tap()
+        XCTAssertTrue(app.buttons["settings.link.calls"].waitForExistence(timeout: 4))
+        app.buttons["设备"].tap()
+        XCTAssertTrue(app.navigationBars["云端 Relay"].waitForExistence(timeout: 4))
+        app.buttons["首页"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["首页"].exists)
+        XCTAssertEqual(app.buttons.matching(identifier: "设置").count, 1)
+    }
+
+    @MainActor func testRelayUnconfirmedLinkIsDiscardedWhenSwitchingOff() {
+        let app = launchSettings()
+        defer { app.terminate() }
+        openPrivateSetup(app)
+        let link = app.secureTextFields["relay.private.link"]
+        app.buttons["粘贴配置链接"].tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 4))
+        link.tap()
+        link.typeText("not-an-invite")
+        app.buttons["检查配置"].tap()
+        XCTAssertTrue(app.staticTexts["请扫描自建 Relay 生成的配置二维码。"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["relay.private.apply"].exists)
+        link.tap()
+        link.typeText("discard-me")
+        XCTAssertTrue(app.buttons["检查配置"].isEnabled)
+        let toggle = app.switches["relay.private.enabled"].firstMatch.switches.firstMatch
+        // On the short cover display the keyboard takes up the lower half.
+        // Drag the form itself until the entire switch clears the navigation bar.
+        let navBottom = app.navigationBars.firstMatch.frame.maxY
+        let form = app.collectionViews.firstMatch
+        for _ in 0..<3 {
+            if toggle.isHittable && toggle.frame.minY >= navBottom { break }
+            form.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.2))
+                .press(forDuration: 0.08, thenDragTo: form.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.55)))
+        }
+        XCTAssertTrue(toggle.isHittable)
+        XCTAssertGreaterThanOrEqual(toggle.frame.minY, navBottom)
+        toggle.tap()
+        // The secure keyboard and Form row can leave the AX tree on different
+        // frames. Check the committed switch state before opening a new draft.
+        XCTAssertTrue(link.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(app.switches["relay.private.enabled"].firstMatch.value as? String, "0")
+        toggle.tap()
+        XCTAssertTrue(app.buttons["relay.private.scan"].waitForExistence(timeout: 4))
+        XCTAssertFalse(link.exists)
+        XCTAssertFalse(app.staticTexts["请扫描自建 Relay 生成的配置二维码。"].exists)
+        app.buttons["粘贴配置链接"].tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["检查配置"].isEnabled)
+    }
+
+    @MainActor func testEnglishRelaySwitchAndSettingsTabs() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        let app = launchSettings(english: true)
+        defer { app.terminate() }
+        openPrivateSetup(app)
+        XCTAssertTrue(app.switches["relay.private.enabled"].firstMatch.label.contains("Use Self-Hosted Relay"))
+        XCTAssertEqual(app.buttons["relay.private.scan"].label, "Scan Relay QR Code")
+        for name in ["Home", "Devices", "Phone", "Display", "Support"] {
+            let item = app.buttons[name]
+            XCTAssertTrue(item.isHittable, name)
+            XCTAssertGreaterThanOrEqual(min(item.frame.width, item.frame.height), 44, name)
+        }
+        app.buttons["Home"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testRelaySwitchAtAccessibilitySize() {
+        let app = launchSettings(largeType: true)
+        defer { app.terminate() }
+        open("relay", in: app)
+        let toggle = app.switches["relay.private.enabled"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertTrue(toggle.isHittable)
+        toggle.switches.firstMatch.tap()
+        let scan = app.buttons["relay.private.scan"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 4))
+        for _ in 0..<3 where !scan.isHittable { app.swipeUp() }
+        XCTAssertTrue(scan.isHittable)
+        XCTAssertGreaterThanOrEqual(scan.frame.height, 44)
+        XCTAssertFalse(app.textFields["settings.relayURL"].exists)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "relay-private-large"; shot.lifetime = .keepAlways; add(shot)
+        back(app)
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 4))
+    }
+
     // A clipboard-writing test must never replace a tester's clipboard on a live phone.
     @MainActor func testRelayPromptCopiesFromPreviewAndExpandsWithoutStartingSetup() {
         let app = launchSettings()
         defer { app.terminate() }
-        open("relay", in: app)
+        openPrivateSetup(app)
         let copy = app.buttons["relay.private.prompt.copy"]
         let expand = app.buttons["relay.private.prompt.expand"]
         let text = app.descendants(matching: .any).matching(identifier: "relay.private.prompt.text").firstMatch
@@ -1213,8 +1435,9 @@ final class SettingsJourneyUITests: XCTestCase {
         XCTAssertTrue(copy.isHittable && expand.isHittable)
         XCTAssertTrue(text.exists)
         let height = text.frame.height
-        XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
-        XCTAssertGreaterThanOrEqual(expand.frame.height, 44)
+        // AX can report 43.999999999999886 after converting scaled screen coordinates.
+        XCTAssertGreaterThanOrEqual(copy.frame.height, 44 - 0.001)
+        XCTAssertGreaterThanOrEqual(expand.frame.height, 44 - 0.001)
         XCTAssertFalse(copy.frame.intersects(expand.frame))
         copy.tap()
         let feedback = NSPredicate(format: "label CONTAINS %@", "已复制全文")
@@ -1238,7 +1461,7 @@ final class SettingsJourneyUITests: XCTestCase {
     @MainActor func testRelayPromptOptionalHostDoesNotApplyConfiguration() {
         let app = launchSettings()
         defer { app.terminate() }
-        open("relay", in: app)
+        openPrivateSetup(app)
         let copy = app.buttons["relay.private.prompt.copy"]
         for _ in 0..<6 where !copy.isHittable { app.swipeUp() }
         XCTAssertTrue(copy.isHittable)
@@ -1259,7 +1482,7 @@ final class SettingsJourneyUITests: XCTestCase {
     @MainActor func testCustomGatewayEditorValidatesAndCancelsWithoutChangingSettings() {
         let app = launchSettings()
         defer { app.terminate() }
-        open("relay", in: app)
+        openPrivateSetup(app)
         let edit = app.buttons["relay.private.gateway.edit"]
         for _ in 0..<10 where !edit.isHittable { app.swipeUp() }
         XCTAssertTrue(edit.isHittable)
@@ -1318,7 +1541,7 @@ final class SettingsJourneyUITests: XCTestCase {
         shot.name = "Paired device"; shot.lifetime = .keepAlways; add(shot)
         device.tap()
         XCTAssertTrue(app.textFields["settings.deviceName"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
+        back(app)
         open("connections", in: app)
         let listDevice = app.buttons["settings.device.sms-sim-fixture"]
         XCTAssertTrue(listDevice.waitForExistence(timeout: 5))
@@ -1327,16 +1550,21 @@ final class SettingsJourneyUITests: XCTestCase {
         XCTAssertTrue(app.textFields["settings.deviceName"].waitForExistence(timeout: 5))
     }
 
-    @MainActor private func launchSettings(emptyPairingScan: Bool = false) -> XCUIApplication {
+    @MainActor private func launchSettings(emptyPairingScan: Bool = false, largeType: Bool = false,
+                                           english: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        let title = english ? "Settings" : "设置"
+        app.launchArguments = ["-AppleLanguages", english ? "(en)" : "(zh-Hans)",
+                               "-AppleLocale", english ? "en_US" : "zh_CN",
+                               "-airsim.language", english ? "en" : "zh"]
+        if largeType {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        }
         app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
         if emptyPairingScan { app.launchEnvironment["AIRSIM_UI_EMPTY_PAIRING"] = "1" }
-        app.launch()
-        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 15))
-        app.buttons["设置"].tap()
-        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        app.launchInboxAndTapTab(title)
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "settings-home"; shot.lifetime = .keepAlways; add(shot)
         return app
@@ -1396,9 +1624,7 @@ final class SettingsJourneyUITests: XCTestCase {
     }
 
     @MainActor private func back(_ app: XCUIApplication) {
-        let back = app.buttons["BackButton"]
-        if back.exists { back.tap() }
-        else { app.navigationBars.firstMatch.buttons.firstMatch.tap() }
+        app.systemBackButton.tap()
     }
 
     @MainActor func testEmptyDiscoveryOffersManualPairingAndNeverSubmits() {
@@ -1468,8 +1694,14 @@ final class SettingsJourneyUITests: XCTestCase {
         }
         text.typeText("settings draft retained")
         XCTAssertEqual(text.value as? String, "settings draft retained")
-        let done = app.toolbars.buttons["完成"]
-        if done.exists { done.tap() }
+        if #available(iOS 27.0, *) {
+            let dismiss = app.buttons["settings.finishEditing"]
+            XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+            dismiss.tap()
+            XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+        } else if app.toolbars.buttons["完成"].exists {
+            app.toolbars.buttons["完成"].tap()
+        }
         open("feedbackPreview", in: app)
         XCTAssertTrue(app.navigationBars["上传内容范围"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["settings draft retained"].waitForExistence(timeout: 3))
@@ -1486,6 +1718,14 @@ final class SettingsJourneyUITests: XCTestCase {
         XCTAssertTrue(run.isEnabled)
         XCTAssertTrue(app.buttons["cloudCheck.wake.run"].exists)
         XCTAssertTrue(app.buttons["cloudCheck.relay.run"].exists)
+        #if targetEnvironment(simulator)
+        // LabeledContent exposes the host as a label or a combined row value,
+        // depending on the OS. Do not append the default HTTPS port to either.
+        let defaultPort = NSPredicate(format: "label ENDSWITH %@ OR value ENDSWITH %@", ":443", ":443")
+        XCTAssertFalse(app.descendants(matching: .any).matching(defaultPort).firstMatch.exists)
+        let addresses = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        addresses.name = "relay-diagnostic-addresses"; addresses.lifetime = .keepAlways; add(addresses)
+        #endif
         // No live Relay request, call, SMS or feedback upload in this test.
     }
 }
@@ -1493,15 +1733,8 @@ final class SettingsJourneyUITests: XCTestCase {
 
 extension SettingsJourneyUITests {
     @MainActor func testLargeTypeCategoryNavigationAndScreenshots() {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
-        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
-        app.launch(); defer { app.terminate() }
-        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 15))
-        app.buttons["设置"].tap()
-        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        let app = launchSettings(largeType: true)
+        defer { app.terminate() }
         for (id, title) in [("connections", "连接与设备"), ("calls", "来电与短信"),
                             ("widgets", "灵动岛与小组件"), ("preferences", "外观与偏好"),
                             ("help", "帮助与诊断"), ("about", "关于 AirSIM")] {
@@ -1566,7 +1799,7 @@ final class CallSMSMultitaskingUITests: XCTestCase {
         defer { app.terminate() }
         XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 10))
         app.buttons["call.messages"].tap()
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        let row = app.fixtureConversationRow
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
         let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch

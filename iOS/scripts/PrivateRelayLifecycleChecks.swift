@@ -63,7 +63,8 @@ enum PrivateRelayVault {
     static func revocations() throws -> [PrivateRelayRevocation] { queue }
     static func saveRevocations(_ entries: [PrivateRelayRevocation]) throws { queue = entries }
     static func read() throws -> PrivateRelayProfile? {
-        try data.map { try JSONDecoder().decode(PrivateRelayProfile.self, from: $0) }
+        if locked { throw PrivateRelayError.locked }
+        return try data.map { try JSONDecoder().decode(PrivateRelayProfile.self, from: $0) }
     }
     static func save(_ profile: PrivateRelayProfile?) throws { data = try profile.map { try JSONEncoder().encode($0) } }
 }
@@ -77,6 +78,8 @@ final class RelayEgressGate: @unchecked Sendable {
     var failWake = false
     var refuseClaim = false
     var claims = [String]()
+    var registrations = [String]()
+    var refuseRegistration = false
     var advertised = "https://wake.example"
     var gatewayCode = 200
     var gatewayReady = true
@@ -107,6 +110,14 @@ final class RelayEgressGate: @unchecked Sendable {
             json = ["ok": true, "service": "airsim-push-relay", "version": "0.2.1", "origin": "https://" + url.host!,
                     "private_bundle_id": "org.example.airsim", "wake_gateway": advertised,
                     "capabilities": ["private_relay": 1, "e2e_sms": 1, "agent_command_routing": 1]]
+        case "/v1/devices/register":
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            let id = body["device_id"] as! String
+            precondition(claims.contains(id) && body["relay_mode"] as? String == "private_v1")
+            precondition(body["invite"] == nil && body["voip_token"] == nil && body["e2e_key"] == nil)
+            registrations.append(id)
+            if refuseRegistration { return (Data(), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!) }
+            json = ["registered": true]
         case "/v1/private/claim":
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             precondition(body["voip_token"] == nil && body["e2e_key"] == nil && body["previous_device_id"] == nil)
@@ -571,6 +582,86 @@ struct PrivateRelayLifecycleChecks {
         print("Custom wake gateway passed: pre-scan, restart, locked storage, mismatch, opt-in, rotation, deferred revoke and reset")
     }
 
+    @MainActor static func checkModeSwitch(_ qr: PrivateRelayInvite) async throws {
+        let push = VoIPPushController.shared, wire = RelayEgressGate.shared, keys = KeychainE2EKeyStore.shared
+        let phone = AirSIMAPI("switch-test"), other = AirSIMAPI("other")
+        let original = E2EKeyRecord(key: Data(repeating: 3, count: 32), deviceID: "standard")
+        push.apis = [phone, other]
+        keys.items = [phone.route.id: original]
+        PairedAndroidDeviceStore.current = [phone.route.id, other.route.id]
+        CloudSignalingPreference.set(false)
+        let c = PrivateRelayController.relaunchedForTest()
+        precondition(!c.isSelected && c.savedOrigin == nil)
+        try await c.install(qr)
+        try await c.sync(other)
+        try await c.setWake(true)
+        let privateID = c.active!.deviceID, firstKey = phone.installedKey!
+        let claims = wire.claims.count
+        precondition(PrivateRelayController.relaunchedForTest().active?.deviceID == privateID)
+        push.apis = [phone]
+        await rejects { try await c.restore(keepingIdentity: true) }
+        precondition(c.active?.wakeEnabled == true && phone.restores == 0)
+        push.apis.append(other)
+        other.loseAck = true
+        await rejects { try await c.restore(keepingIdentity: true) }
+        let retry = PrivateRelayController.relaunchedForTest()
+        precondition(retry.isSelected && retry.active == nil && retry.profile?.restoring == true)
+        other.loseAck = false
+        try await retry.restore(keepingIdentity: true)
+        precondition(!retry.isSelected && retry.profile == nil && retry.savedOrigin == qr.origin)
+        precondition(!CloudSignalingPreference.enabled && keys.items == [phone.route.id: original])
+        let saved = try PrivateRelayVault.read()!
+        precondition(saved.suspended == true && !saved.ready && saved.wake == nil)
+        precondition(saved.agents.isEmpty && saved.previousKeys.isEmpty && saved.previousSignaling == nil)
+        precondition(saved.deviceID == privateID && phone.installedID == nil && other.installedID == nil)
+
+        PrivateRelayVault.locked = true
+        let restart = PrivateRelayController.relaunchedForTest()
+        precondition(!restart.isSelected && restart.savedOrigin == nil)
+        PrivateRelayVault.locked = false
+        restart.foregroundChanged()
+        precondition(restart.savedOrigin == qr.origin && restart.inboxState == .idle)
+        let requests = wire.requests.count
+        push.busy = true
+        await rejects { try await restart.resumeSavedRelay() }
+        push.busy = false
+        wire.isBlocked = true
+        await rejects { try await restart.resumeSavedRelay() }
+        wire.isBlocked = false
+        precondition(wire.requests.count == requests)
+        wire.refuseRegistration = true
+        await rejects { try await restart.resumeSavedRelay() }
+        wire.refuseRegistration = false
+        precondition(!restart.isSelected && restart.savedOrigin == qr.origin && !CloudSignalingPreference.enabled)
+        precondition(keys.items == [phone.route.id: original] && phone.installedID == nil)
+        // A new standard registration while the switch is off must be restored
+        // next time, not the backup from the first QR claim.
+        let updated = E2EKeyRecord(key: Data(repeating: 8, count: 32), deviceID: "updated")
+        keys.items = [phone.route.id: updated]
+        phone.loseAck = true
+        await rejects { try await restart.resumeSavedRelay() }
+        precondition(restart.isSelected && restart.active == nil && restart.profile?.pending == true)
+        phone.loseAck = false
+        try await restart.install(nil)
+        try await restart.sync(other)
+        precondition(wire.claims.count == claims && wire.registrations.last == privateID)
+        precondition(restart.active?.deviceID == privateID && restart.active?.wakeEnabled == false)
+        precondition(restart.savedOrigin == nil && phone.installedID == privateID && phone.installedKey != firstKey)
+        precondition(restart.active?.previousKeys[phone.route.id] == updated && CloudSignalingPreference.enabled)
+        do { try restart.forgetSavedRelay(); fatalError("cannot forget active relay") } catch {}
+        try await restart.restore(keepingIdentity: true)
+        precondition(keys.items == [phone.route.id: updated] && !CloudSignalingPreference.enabled)
+        push.apis = []
+        PairedAndroidDeviceStore.current.removeAll()
+        try await restart.resumeSavedRelay()
+        precondition(restart.active?.deviceID == privateID && restart.active?.agents.isEmpty == true)
+        try await restart.restore(keepingIdentity: true)
+        try restart.forgetSavedRelay()
+        precondition(PrivateRelayVault.data == nil && PrivateRelayController.relaunchedForTest().savedOrigin == nil)
+        await rejects { try await restart.resumeSavedRelay() }
+        print("Relay switch passed: default, restore retry, inactive keychain, no second QR, fresh SMS keys, separate wake, forget")
+    }
+
     @MainActor static func main() async throws {
         RelayPathChecks.run()
         let c = PrivateRelayController.shared, push = VoIPPushController.shared
@@ -689,5 +780,6 @@ struct PrivateRelayLifecycleChecks {
         try await checkIndependentServices(c)
         try await checkReplacement(c, qr)
         try await checkCustomGateway(qr)
+        try await checkModeSwitch(qr)
     }
 }

@@ -8,8 +8,9 @@ public final class LocalSMSResultReceiver extends BroadcastReceiver {
 
   @Override
   public void onReceive(Context c, Intent i) {
-    PendingResult p = goAsync();
+    // goAsync() detaches the pending result from this receiver.
     int code = getResultCode();
+    PendingResult p = goAsync();
     Context app = c.getApplicationContext();
     WORK.execute(
         () -> {

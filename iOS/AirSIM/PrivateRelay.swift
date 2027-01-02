@@ -52,12 +52,14 @@ enum PrivateRelayFormat {
         return value
     }
 
-    /// Only report public endpoints, never URL credentials, paths or queries.
+    /// Show the host and any nonstandard port, never credentials, paths or queries.
     static func diagnosticAddress(_ raw: String) -> String? {
         guard let url = URLComponents(string: raw),
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
-        return "\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
+        guard let port = url.port, port != (scheme == "https" ? 443 : 80) else { return host }
+        let address = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(address):\(port)"
     }
 
     static func hex(_ value: String, count: Int) -> Bool {
@@ -129,6 +131,9 @@ struct PrivateRelayProfile: Codable, Equatable, Sendable {
     // Keep a partially restored set of phones out of automatic registration,
     // including after a crash. Missing on configurations created before this flag.
     var restoring: Bool?
+    // An explicitly disabled Relay keeps only its device identity in the
+    // existing device-only keychain slot. It is never an inbox or push owner.
+    var suspended: Bool?
     var previousSignaling: Bool?
     var agents = [String]()
     // Only the paired iPhone can re-use or restore its previous SMS keys.
@@ -155,7 +160,11 @@ struct PrivateRelayProfile: Codable, Equatable, Sendable {
 
     var identity: [String: String] { ["device_id": deviceID, "device_secret": deviceSecret] }
     var wakeEnabled: Bool { wake?.retiring == false && wake?.refreshedAt != nil }
-    var ready: Bool { !pending && restoring != true && replacement == nil }
+    var ready: Bool { !pending && restoring != true && suspended != true && replacement == nil }
+
+    var identityOnly: Self {
+        Self(origin: origin, deviceID: deviceID, deviceSecret: deviceSecret)
+    }
 
     func acceptsAgent(_ id: String) -> Bool {
         ready && agents.contains(id)

@@ -6,6 +6,8 @@ import { join } from "node:path";
 // Uses only an ephemeral local workerd instance; no credentials or production traffic.
 const {Miniflare,convertV4MiniflareOptions} = await import(process.env.AIRSIM_MINIFLARE_MODULE || "miniflare");
 const sourceRoot=fileURLToPath(new URL("../src/",import.meta.url));
+const wakeOrigin = "https://wake-origin.example";
+const forwarded = [];
 const options = {
   modulesRoot:sourceRoot,
   modules:["index.mjs",...readdirSync(sourceRoot).filter(f=>f.endsWith(".mjs") && f!=="index.mjs")]
@@ -17,8 +19,40 @@ const options = {
   },
 };
 const runtime = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
+const edgeOptions = {
+  modulesRoot:join(sourceRoot,".."),
+  modules:["wake-gateway/edge-worker.mjs","wake-gateway/edge.mjs","wake-gateway/ip-https.mjs",
+           "src/private-relay.mjs","src/auth-crypto.mjs"]
+    .map(f=>({type:"ESModule",path:join(sourceRoot,"..",f)})),
+  compatibilityDate:options.compatibilityDate,
+  bindings:{OFFICIAL_WAKE_PUBLIC:"https://relay.example",OFFICIAL_WAKE_ORIGIN:wakeOrigin},
+  async outboundService(request) {
+    forwarded.push([request.method, request.url]);
+    if (request.url === wakeOrigin + "/v1/wake/healthz")
+      return Response.json({ok:true, service:"airsim-wake"});
+    if (request.url === wakeOrigin + "/v1/wake/deliver" && (await request.json()).route === "fixture")
+      return Response.json({accepted:true}, {status:202});
+    return Response.json({error:"unexpected outbound request"}, {status:404});
+  },
+};
+const edge = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(edgeOptions) : edgeOptions);
 const sockets=[];
 try {
+  const host = "https://relay.example";
+  const check = await runtime.dispatchFetch(host + "/healthz");
+  assert.equal((await check.json()).service, "airsim-push-relay");
+  assert.equal((await edge.dispatchFetch(host + "/healthz")).status,404);
+  assert.equal((await runtime.dispatchFetch(host + "/v1/wake/healthz")).status,405);
+  const wake = await edge.dispatchFetch(host + "/v1/wake/healthz");
+  assert.equal(wake.status, 200);
+  assert.deepEqual(await wake.json(), {ok:true, service:"airsim-wake"});
+  const delivery = await edge.dispatchFetch(host + "/v1/wake/deliver", {
+    method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({route:"fixture"}),
+  });
+  assert.equal(delivery.status, 202);
+  assert.deepEqual(await delivery.json(), {accepted:true});
+  assert.deepEqual(forwarded, [["GET", wakeOrigin + "/v1/wake/healthz"], ["POST", wakeOrigin + "/v1/wake/deliver"]]);
+  console.log("Local workerd shared host passed: ordinary Relay, wake health and delivery");
   const env=await runtime.getBindings();
   const stub=env.COMMANDS.get(env.COMMANDS.idFromName("synthetic-device"));
   async function connect(agent) {
@@ -98,5 +132,5 @@ try {
   console.log("Local workerd media integration passed: owner, duplex, replacement, hold/resume, paced PCM bundles");
 } finally {
   for(const socket of sockets) try {socket.close(1000,"test done");}catch{}
-  await runtime.dispose();
+  await Promise.all([runtime.dispose(),edge.dispose()]);
 }

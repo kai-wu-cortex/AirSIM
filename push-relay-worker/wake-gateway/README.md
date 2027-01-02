@@ -2,13 +2,25 @@
 
 [用户扫码配置](../self-hosted/PRIVATE-RELAY.md) · [锁屏与熄屏验收](../self-hosted/PRIVATE-RELAY.md#真机验收) · [iPhone 构建](../../iOS/README.md#签名与推送)
 
-官方唤醒由签发 iPhone 客户端的运营方维护。每个客户端可保留运营方公布的固定地址，也可明确选择与本 App 签名和推送环境匹配的自定义网关。切换 Relay 不会自动修改网关。普通自建用户只需要 [Docker 自建 Relay](../self-hosted/PRIVATE-RELAY.md)，不需要提供 Apple 私钥。iPhone 默认地址为 `https://118.178.109.247`。默认地址只决定去哪里检查，服务是否可用以实际自检和投递为准。未配置网关或用户未开启时，保持前台轮询和离线短信补收。
+官方唤醒由签发 iPhone 客户端的运营方维护。每个客户端可保留运营方公布的固定地址，也可明确选择与本 App 签名和推送环境匹配的自定义网关。切换 Relay 不会自动修改网关。普通自建用户只需要 [Docker 自建 Relay](../self-hosted/PRIVATE-RELAY.md)，不需要提供 Apple 私钥。iPhone 默认地址为 `https://airsim-push.remotepilot.site`。默认地址只决定去哪里检查，服务是否可用以实际自检和投递为准。未配置网关或用户未开启时，保持前台轮询和离线短信补收。
 
 ## 生产网关
 
-AirSIM 官方生产地址是 `https://118.178.109.247`。用户在扫码版 Relay 里填这个 HTTPS 源地址即可，具体步骤见[启用官方唤醒](../self-hosted/PRIVATE-RELAY.md#3-选择是否需要官方唤醒)。自建通话和短信继续由用户的 Relay 承载，启用唤醒需要用户在 iPhone 上单独授权。
+新版 AirSIM 正式构建默认使用的地址是 `https://airsim-push.remotepilot.site`。用户在扫码版 Relay 里填这个 HTTPS 源地址即可，具体步骤见[启用官方唤醒](../self-hosted/PRIVATE-RELAY.md#3-选择是否需要官方唤醒)。自建通话和短信继续由用户的 Relay 承载，启用唤醒需要用户在 iPhone 上单独授权。
 
 此入口只接受匹配主 App 的 Apple 生产环境登记。用已包含自建功能的 TestFlight 或 App Store 构建做生产验收。使用开发签名的调试包应单独指定沙盒网关，扫码版的 `WAKE_GATEWAY_URL` 也要指向同一沙盒地址。分开使用推送密钥、系统用户、回环端口和数据目录，禁止按客户端提交的环境动态切换 Apple 服务。
+
+### 由 Cloudflare Worker 提供同域入口
+
+如果官方域名已绑定普通 Relay 的 Custom Domain，维护者可在其上增加一条仅覆盖 `https://<官方域名>/v1/wake/*` 的 [Worker Route](https://developers.cloudflare.com/workers/configuration/routing/routes/)。[唤醒 Worker](edge-worker.mjs) 单独部署。保留普通 Relay 的脚本、Custom Domain、存储和媒体绑定。采用 Nginx 直接分流时可以跳过这一步。
+
+1. 在本目录将 [wrangler.edge.example.toml](wrangler.edge.example.toml) 复制为 `wrangler.edge.toml`。将 `pattern`、`zone_name` 和 `OFFICIAL_WAKE_PUBLIC` 改为自己的公开域名及所属区域。保留协议和路径范围，切勿设置 `custom_domain = true`。
+2. 将 `OFFICIAL_WAKE_ORIGIN` 设为生产唤醒网关的 HTTPS 源地址。AirSIM 在阿里云保留固定公网 IPv4，使用覆盖该 IP 的受信任证书和 HTTPS 默认端口。填写 `https://<公网 IPv4>` 即可，无需添加域名或 `:443`。IP 回源使用[启用 TLS 的 Cloudflare TCP Socket](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/) 和[受限的 HTTPS 请求](ip-https.mjs)。其他维护者也可以指定独立的 HTTPS 域名。地址不能含路径、指向沙盒或回到此 Worker。Apple 密钥、授权和推送令牌由源站网关保管。
+3. 从本目录运行 `../node_modules/.bin/wrangler deploy --config wrangler.edge.toml --dry-run`。核对 Worker 名称和两项地址。首次上线可将路由限定为 `/v1/wake/healthz`，验证通过后再扩大至 `/v1/wake/*`。实际发布使用同一命令去掉 `--dry-run`。
+
+Worker 只接受 `GET /v1/wake/healthz` 和 `POST /v1/wake/{enroll,revoke,deliver}`，不跟随重定向，不透传客户端的 Cookie 或鉴权头。扫码版容器里的 `WAKE_GATEWAY_URL` 应填写手机看到的**公开地址**。普通用户无需知道回源地址。网关不可用时，普通 Relay 保持工作。
+
+发布前先检查回源，再核对下方两个公开接口的服务名。唤醒接口若返回 405 或普通中继服务名，表示分流尚未生效。发布后复查旧网关并保留其存量授权。首次部署需要回退时只移除新增的唤醒路径路由，后续升级则恢复独立唤醒 Worker 的上一版本和路由。保留普通 Relay 和网关数据。
 
 ### 维护者部署与验收
 
@@ -20,8 +32,8 @@ AirSIM 官方生产地址是 `https://118.178.109.247`。用户在扫码版 Rela
 ```sh
 systemctl show airsim-wake -p ActiveState -p NRestarts
 curl -fsS http://127.0.0.1:8792/v1/wake/healthz
-curl -fsS https://118.178.109.247/healthz
-curl -fsS https://118.178.109.247/v1/wake/healthz
+curl -fsS https://airsim-push.remotepilot.site/healthz
+curl -fsS https://airsim-push.remotepilot.site/v1/wake/healthz
 ```
 
 5. 最后在已授权的生产签名测试机上完成登记、锁屏短信、真实来电与撤销验收。仅凭 HTTP 200 无法验证 Apple 是否接受设备证明或实际投递。
@@ -97,7 +109,7 @@ nginx -t -c /tmp/airsim-wake-candidate.conf
 
 1. 官方地址已内置。沙盒测试时可在 iPhone 主 App 构建命令中覆盖 `AIRSIM_WAKE_GATEWAY_URL=https://wake-test.example.com`。应为完整的 HTTPS 来源，省略末尾斜线、路径和默认端口。用 Xcode 构建时可将该值作为独立的 `xcodebuild` 参数传入。若写入 `.xcconfig`，请留意 `//` 注释规则，检查构建产物的 `Info.plist` 内 `AirSIMWakeGatewayURL` 是否完整。
 2. 在部署扫码版的服务器上从 `push-relay-worker/self-hosted` 目录执行 `ALLOWED_BUNDLE_ID=com.example.airsim ./start.sh relay-test.example.com https://wake-test.example.com`。已有测试实例可修改 `.private-relay.env` 的 `WAKE_GATEWAY_URL` 后执行 `./start.sh update`。请将第一个地址替换为你部署的扫码版 Relay，第二个地址填入 iPhone 选定的唤醒网关。请勿把扫码版 Relay 本身设置为推送令牌的接收方。
-3. 在 iPhone「设置 → 设备 → 云端 Relay → 服务器配置」扫码。可在扫码前后点「编辑唤醒网关」，保留「官方默认」或选择「自定义」并明确保存。使用 AI 部署时，需在复制前选择「指定部署参数（可选）→ 提示词中包含唤醒网关」。扫描二维码不会自动采纳服务器返回的网关。更换地址会停用旧授权，只向旧地址重试撤销。
+3. 在 iPhone「设置 → 设备 → 云端 Relay → 使用自建 Relay → 服务器配置」扫码。可在扫码前后点「编辑唤醒网关」，保留「官方默认」或选择「自定义」并明确保存。使用 AI 部署时，需在复制前选择「指定部署参数（可选）→ 提示词中包含唤醒网关」。扫描二维码不会自动采纳服务器返回的网关。更换地址会停用旧授权，只向旧地址重试撤销。
    在「云端连接自检」分别检查「官方唤醒」或「自定义唤醒」以及「自建 Relay」。前者只访问本机选择的网关，后者只验证中继并核对其 `wake_gateway`。在「服务器配置」点「检查网关连接」可执行启用前联合核对。确认后手动开启唤醒。首次开启和续期前都会核对地址并匿名检查网关。预检失败时不会发送推送令牌，前台收取仍可使用。
 4. 先在前台验证来电和收信，再在测试机锁屏后验证真实来电、挂断、短信和关闭唤醒。关闭后应停止新的唤醒请求，并能在前台补收。不要用虚假 VoIP 通知做存活探测。
 
@@ -123,4 +135,4 @@ SQLite 仅保存路由与凭据的摘要、加密的推送令牌、临时证明�
 
 ## 本地测试
 
-在 `push-relay-worker` 运行 `node --test test/wake-gateway.test.mjs`，再进入 `self-hosted` 执行 `npm ci && npm test`。测试使用临时数据库、生成的测试密钥、模拟 Apple 回执和回环网关，不会发送真实通知。iPhone 侧可在仓库根目录运行 `./iOS/scripts/test-private-relay.sh`，覆盖唤醒授权、网络失败回滚、离线撤销重试和切换中断。
+在 `push-relay-worker` 运行 `node --test test/wake-gateway.test.mjs test/official-wake.test.mjs` 和 `npm run test:runtime`，再进入 `self-hosted` 执行 `npm ci && npm test`。测试使用临时数据库、生成的测试密钥、模拟 Apple 回执和回环网关，覆盖同域和旧地址之间的授权、去重及撤销，不会发送真实通知。iPhone 侧可在仓库根目录运行 `./iOS/scripts/test-private-relay.sh`，覆盖唤醒授权、网络失败回滚、离线撤销重试和切换中断。

@@ -14,6 +14,27 @@ final class LocalPhoneStore {
     prefs = context.getSharedPreferences("local_phone_ui", Context.MODE_PRIVATE);
   }
 
+  /** A provider failure must not hide local sends or bring back deleted messages. */
+  List<LocalPhonePresentation.Message> localHistory() {
+    return visibleHistory(List.of());
+  }
+
+  List<LocalPhonePresentation.Message> visibleHistory(List<LocalPhonePresentation.Message> system) {
+    synchronized (LOCK) {
+      Set<String> ids = new HashSet<>();
+      for (var row : system) ids.add(row.id());
+      var linked = links();
+      var hidden = hidden();
+      var pending = outgoing();
+      pending.removeIf(row -> ids.contains(linked.get(row.id())) || hidden.contains(linked.get(row.id())));
+      var rows = new ArrayList<>(system);
+      rows.addAll(drafts());
+      var merged = LocalPhonePresentation.merge(rows, pending);
+      merged.removeIf(row -> hidden.contains(row.id()));
+      return merged;
+    }
+  }
+
   List<LocalPhonePresentation.Message> outgoing() {
     synchronized (LOCK) {
       List<LocalPhonePresentation.Message> result = new ArrayList<>();

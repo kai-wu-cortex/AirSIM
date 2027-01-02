@@ -9,6 +9,7 @@ import { randomBytes, generateKeyPairSync } from "node:crypto";
 import { WakeGateway, pushFor } from "../wake-gateway/gateway.mjs";
 import { appleProvider } from "../wake-gateway/apple.mjs";
 import { wakeServer } from "../wake-gateway/server.mjs";
+import edge from "../wake-gateway/edge.mjs";
 import { privateEnvelope } from "../src/private-relay.mjs";
 
 const hex = (bytes=32) => randomBytes(bytes).toString("hex");
@@ -20,6 +21,40 @@ const call = () => ({v:1,id:hex(),kind:"call",exp:now+30000,box:randomBytes(1024
 const sms = () => ({v:1,id:hex(),kind:"sms",exp:now+7*day});
 const service = (overrides={}) => new WakeGateway({path:":memory:",bundle,environment,
   now:()=>now,verify:async()=>true,send:async()=>200,...overrides});
+
+test("old and shared wake addresses use one grant store, dedup and revocation", async t => {
+  const sends = [];
+  const gateway = service({send:async (_, push) => { sends.push(push.pushType); return 200; }});
+  const server = wakeServer(gateway);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); gateway.close(); });
+  const env = {OFFICIAL_WAKE_PUBLIC:"https://push.example", OFFICIAL_WAKE_ORIGIN:"https://origin.example"};
+  const realFetch = globalThis.fetch;
+  const direct = (path, options) => realFetch("http://127.0.0.1:" + server.address().port + path, options);
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    assert.equal(new URL(url).origin, env.OFFICIAL_WAKE_ORIGIN);
+    return direct(new URL(url).pathname, init);
+  });
+  const send = (shared, path, body) => {
+    const options = {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)};
+    return shared ? edge.fetch(new Request(env.OFFICIAL_WAKE_PUBLIC + path, options), env)
+                  : direct(path, options);
+  };
+  for (const shared of [false, true]) {
+    const grant = newGrant();
+    const {route, owner, ticket} = grant;
+    assert.equal((await send(shared, enroll, grant)).status, 200);
+    for (const envelope of [call(), sms()]) {
+      const event = {route,ticket,envelope};
+      assert.deepEqual(await (await send(!shared, deliver, event)).json(), {accepted:true});
+      assert.deepEqual(await (await send(shared, deliver, event)).json(), {duplicate:true});
+    }
+    assert.deepEqual(await (await send(!shared, revoke, {route,owner})).json(), {revoked:true});
+    assert.equal((await send(shared, deliver, {route,ticket,envelope:sms()})).status, 403);
+  }
+  assert.deepEqual(sends, ["voip","alert","voip","alert"]);
+});
 
 test("a staged listener without its Apple provider is never ready or accepting registrations",async t=>{
   const server=wakeServer(null);

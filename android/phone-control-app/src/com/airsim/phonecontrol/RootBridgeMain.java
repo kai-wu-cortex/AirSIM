@@ -3,6 +3,7 @@ package com.airsim.phonecontrol;
 import android.content.Context;
 import android.os.Looper;
 import android.os.Parcel;
+import android.system.Os;
 
 import org.json.JSONObject;
 
@@ -17,6 +18,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.io.File;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * KernelSU root process. It hosts the same ShizukuBridgeUserService protocol
@@ -25,6 +29,14 @@ import java.io.File;
  */
 public final class RootBridgeMain {
     private RootBridgeMain() {}
+    private enum Result { NEXT, STOP, ASYNC }
+    // A second request fails immediately. Never queue an old confirmation.
+    private static final ThreadPoolExecutor smsWorker = new ThreadPoolExecutor(
+            0, 1, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+                Thread thread = new Thread(task, "AirSIM-Root-sms-permission");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     public static void main(String[] args) {
         try {
@@ -40,6 +52,7 @@ public final class RootBridgeMain {
             int ownerPid = Integer.parseInt(args[3]);
             String ownerStart = args[4];
             if (!ownerAlive(ownerPid, ownerStart, args[2])) throw new IllegalStateException("app owner unavailable");
+            boolean smsOwner = smsOwnerMatches(app, ownerPid, args[2]);
             retireLegacyHelpers(packageName, app.getCacheDir().getAbsolutePath());
             ShizukuBridgeUserService service = new ShizukuBridgeUserService(app);
             try (ServerSocket server = new ServerSocket(port, 4, InetAddress.getLoopbackAddress())) {
@@ -53,11 +66,17 @@ public final class RootBridgeMain {
                 ownerMonitor.setDaemon(true);
                 ownerMonitor.start();
                 while (!server.isClosed()) {
-                    try (Socket client = server.accept()) {
+                    Socket client = null;
+                    try {
+                        client = server.accept();
                         client.setSoTimeout(6_000);
-                        if (!handle(client, service, token)) break;
+                        Result result = handle(client, service, token, smsOwner);
+                        if (result == Result.STOP) break;
+                        if (result == Result.ASYNC) client = null; // SMS worker owns this socket.
                     } catch (Throwable error) {
                         // A malformed or timed-out client must not take down PCM.
+                    } finally {
+                        if (client != null) try { client.close(); } catch (Exception ignored) {}
                     }
                 }
             } finally {
@@ -72,25 +91,47 @@ public final class RootBridgeMain {
         }
     }
 
-    private static boolean handle(Socket client, ShizukuBridgeUserService service, String token)
+    private static boolean smsOwnerMatches(Context app, int pid, String lease) {
+        try {
+            int uid = app.getApplicationInfo().uid;
+            return Os.stat(lease).st_uid == uid && Os.stat("/proc/" + pid).st_uid == uid;
+        } catch (Exception unavailable) { return false; }
+    }
+
+    private static Result handle(Socket client, ShizukuBridgeUserService service, String token, boolean smsOwner)
             throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(
                 client.getInputStream(), StandardCharsets.UTF_8));
         BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
                 client.getOutputStream(), StandardCharsets.UTF_8));
         String line = reader.readLine();
-        if (line == null) return true;
+        if (line == null) return Result.NEXT;
         JSONObject request = new JSONObject(line);
         if (!RootBridgeTransport.sameToken(token, request.optString("token", ""))) {
             writer.write(new JSONObject().put("error", "unauthorized").toString());
             writer.newLine();
             writer.flush();
-            return true;
+            return Result.NEXT;
         }
         JSONObject response = new JSONObject();
         boolean shutdown = "shutdown".equals(request.optString("op", ""));
         try {
-            if (shutdown) {
+            if ("notification_sms_mode".equals(request.optString("op", ""))) {
+                if (!smsOwner || request.length() != 3 || !(request.opt("allow_confirmed") instanceof Boolean confirmed))
+                    throw new IllegalArgumentException("invalid request");
+                // Keep the sequential PCM supervisor available during appops.
+                smsWorker.execute(() -> {
+                    try (client) {
+                        writer.write(new JSONObject().put("result",
+                                Integer.toString(service.notificationSmsMode(confirmed))).toString());
+                        writer.newLine();
+                        writer.flush();
+                    } catch (Exception ignored) {
+                        // A closed socket signals unavailable. Never retry a write.
+                    }
+                });
+                return Result.ASYNC;
+            } else if (shutdown) {
                 service.shutdown();
                 response.put("result", "stopped");
             } else response.put("result", transact(service, request));
@@ -100,7 +141,7 @@ public final class RootBridgeMain {
         writer.write(response.toString());
         writer.newLine();
         writer.flush();
-        return !shutdown;
+        return shutdown ? Result.STOP : Result.NEXT;
     }
 
     private static boolean ownerAlive(int pid, String start, String leasePath) {

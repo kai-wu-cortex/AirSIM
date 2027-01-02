@@ -35,15 +35,29 @@ final class PrivateRelaySetup {
 
     static synchronized JSONObject dispatch(Context context, String agentID, String pairing, byte[] secret,
                                             JSONObject envelope, Endpoint endpoint) throws Exception {
-        if (RelayEgressGate.shared.isBlocked() || !VoWLANPairingStore.isPaired(context, pairing))
+        var admission = RelayEgressGate.shared.generation();
+        if (!admission.isCurrent() || !VoWLANPairingStore.isPaired(context, pairing))
             throw new IllegalStateException();
         JSONObject command = PrivateRelayWire.open(secret, false, envelope);
         String op = PrivateRelayWire.validateCommand(command, agentID);
         StandaloneAgentStore store = new StandaloneAgentStore(context);
-        JSONObject previous = store.registration();
-        if (previous != null && previous.optBoolean("local_mode", false)) throw new IllegalStateException();
         String request = command.getString("request_id");
         JSONObject reply = new JSONObject().put("request_id", request).put("op", op).put("agent_id", agentID);
+        if ("sync_sms".equals(op)) {
+            if (endpoint.busy()) throw new IllegalStateException();
+            String encoded = command.getString("e2e_key");
+            byte[] key = E2EPairingKey.take(command, true);
+            if (key == null) throw new GeneralSecurityException();
+            try {
+                if (!java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(key).equals(encoded))
+                    throw new GeneralSecurityException();
+                String kid = store.syncSMSKey(pairing, command, key, admission);
+                return PrivateRelayWire.seal(secret, true, reply.put("configured", true).put("sms_key_id", kid)
+                        .put("device_id", command.getString("device_id")).put("relay_url", command.getString("relay_url")));
+            } finally { Arrays.fill(key, (byte) 0); }
+        }
+        JSONObject previous = store.registration();
+        if (previous != null && previous.optBoolean("local_mode", false)) throw new IllegalStateException();
         if ("probe".equals(op)) return PrivateRelayWire.seal(secret, true, reply);
 
         if (endpoint.busy()) throw new IllegalStateException();

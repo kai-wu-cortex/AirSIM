@@ -2,7 +2,7 @@
 
 在 Android 和 iPhone 上使用带有靠近配对的 AirSIM 版本，开启蓝牙，两端接入同一 Wi-Fi 或让 iPhone 加入安卓热点。两台设备都要停留在配对页面。
 
-若已部署 [Docker 自建 Relay](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)，可先在 iPhone「云端 Relay」扫码并选「确认配置，稍后添加设备」。下面的步骤验证附近的安卓手机，完成后请在配对结果里核对云端与短信加密状态。仅需本地功能时无需扫码。
+若已部署 [Docker 自建 Relay](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)，可先在 iPhone「云端 Relay」打开「使用自建 Relay」后扫码并选「确认配置，稍后添加设备」。下面的步骤验证附近的安卓手机，完成后请在配对结果里核对云端与短信加密状态。仅需本地功能时无需扫码。
 
 1. 安卓打开「一次性配对」，按需允许「附近设备」。在「靠近配对」下查看本次临时编号，例如 #ABCD。
 2. iPhone 进入「设置 → 连接与设备 → 添加设备 → 自动发现配对」。按需允许蓝牙和本地网络。靠近安卓后，点选同一编号。

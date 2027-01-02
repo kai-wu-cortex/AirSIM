@@ -7,7 +7,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.UUID;
 
 /** Private persistent state for the Agent embedded in the standalone APK. */
 final class StandaloneAgentStore {
@@ -212,9 +218,58 @@ final class StandaloneAgentStore {
                 result.put("device_id", registration.optString("device_id", ""));
                 result.put("environment", registration.optString("environment", ""));
                 result.put("relay_url", registration.optString("relay_url", ""));
+                if (canSyncSMS(registration)) {
+                    byte[] key = null;
+                    try {
+                        key = E2EKeyStore.forRegistration(context, registration);
+                        if (key != null) result.put("sms_key_id", E2ESMSCrypto.keys(key).kid())
+                                .put("android_agent_id", registration.getString("android_agent_id"));
+                    } catch (GeneralSecurityException | RuntimeException unavailable) {
+                        // Missing, pending or corrupt keys are never eligible for automatic replacement.
+                    } finally { if (key != null) Arrays.fill(key, (byte) 0); }
+                }
             }
             return result;
         }
+    }
+
+    private static boolean canSyncSMS(JSONObject registration) {
+        return configured(registration) && cloudEnabled(registration) && !registration.has("relay_mode")
+                && !registration.optString("android_agent_id", "").isBlank();
+    }
+
+    /** A sealed refresh only repairs an existing key. Never normalize, save or switch a registration here. */
+    String syncSMSKey(String pairing, JSONObject command, byte[] proposed, RelayEgressGate.Generation admission)
+            throws Exception {
+        synchronized (CONNECTION_LOCK) {
+            JSONObject current = new JSONObject(preferences.getString(REGISTRATION, ""));
+            String deviceID = command.getString("device_id");
+            String relayURL = command.getString("relay_url");
+            String secret = command.getString("device_secret");
+            if (!canSyncSMS(current) || !current.getString("android_agent_id").equals(command.getString("agent_id"))
+                    || !current.getString("device_id").equals(deviceID) || !current.getString("relay_url").equals(relayURL)
+                    || !MessageDigest.isEqual(current.getString("device_secret").getBytes(StandardCharsets.UTF_8),
+                            secret.getBytes(StandardCharsets.UTF_8)) || !deviceID.equals(iphoneDeviceID(secret)))
+                throw new GeneralSecurityException();
+            synchronized (VoWLANPairingStore.class) {
+                var active = VoWLANPairingStore.records(context);
+                if (active.stream().noneMatch(record -> record.id().equals(pairing))) throw new GeneralSecurityException();
+                synchronized (RelayEgressGate.shared) {
+                    if (!admission.isCurrent()) throw new GeneralSecurityException();
+                    return E2EKeyStore.sync(context, deviceID, relayURL, pairing,
+                            active.size() == 1, command.getString("expected_kid"), proposed);
+                }
+            }
+        }
+    }
+
+    // Mirrors iOS PushDeviceIdentity. An ordinary push-token refresh alone cannot vouch for the owner.
+    private static String iphoneDeviceID(String secret) throws GeneralSecurityException {
+        byte[] bytes = MessageDigest.getInstance("SHA-256").digest(secret.getBytes(StandardCharsets.UTF_8));
+        bytes[6] = (byte) ((bytes[6] & 0x0f) | 0x40);
+        bytes[8] = (byte) ((bytes[8] & 0x3f) | 0x80);
+        ByteBuffer id = ByteBuffer.wrap(bytes);
+        return new UUID(id.getLong(), id.getLong()).toString();
     }
 
     /** The current cloud registration's E2E SMS key, or null (AVF, local mode, or no key yet). */

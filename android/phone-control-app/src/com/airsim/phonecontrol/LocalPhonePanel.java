@@ -22,6 +22,8 @@ final class LocalPhonePanel {
   private final Handler handler = new Handler(Looper.getMainLooper());
   private final LinearLayout root, list;
   private final ScrollView view;
+  private XiaomiSmsNotice xiaomiSms;
+  private LinearLayout smsReadNotice;
   private final ContentObserver observer =
       new ContentObserver(handler) {
         @Override
@@ -314,7 +316,12 @@ final class LocalPhonePanel {
             } else DefaultSMSRole.request(activity);
             return true;
           });
-      menu.getMenu().add("刷新本机短信").setOnMenuItemClickListener(item -> { refresh(); return true; });
+      if (xiaomiSms.applicable())
+        menu.getMenu().add("小米通知类短信权限").setOnMenuItemClickListener(item -> {
+          xiaomiSms.openSettings();
+          return true;
+        });
+      menu.getMenu().add("刷新本机短信").setOnMenuItemClickListener(item -> { refreshAccess(); return true; });
       menu.show();
     });
     heading.addView(options);
@@ -332,6 +339,11 @@ final class LocalPhonePanel {
 
           public void afterTextChanged(android.text.Editable e) {}
         });
+    xiaomiSms = new XiaomiSmsNotice(activity, this::refresh);
+    root.addView(xiaomiSms, LocalPhoneUI.top(activity, 12));
+    smsReadNotice = LocalPhoneUI.column(activity);
+    smsReadNotice.setVisibility(View.GONE);
+    root.addView(smsReadNotice, LocalPhoneUI.top(activity, 12));
     root.addView(list, LocalPhoneUI.top(activity, 12));
     root.setPadding(dp(16), 0, dp(16), dp(96));
     FrameLayout frame = new FrameLayout(activity);
@@ -368,6 +380,11 @@ final class LocalPhonePanel {
     }
     handler.removeCallbacks(tick);
     handler.post(tick);
+    refreshAccess();
+  }
+
+  void refreshAccess() {
+    if (xiaomiSms != null) xiaomiSms.refresh();
     refresh();
   }
 
@@ -455,25 +472,33 @@ final class LocalPhonePanel {
     if (closed) return;
     int token = ++generation;
     String permission = sms ? Manifest.permission.READ_SMS : Manifest.permission.READ_CALL_LOG;
-    if (activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+    boolean canRead = activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    if (!canRead) {
       clearHistory();
       list.removeAllViews();
       TextView grant = LocalPhoneUI.button(activity, sms ? "授权读取本机短信" : "授权读取通话记录", false);
       grant.setOnClickListener(
           v -> activity.requestPermissions(new String[] {permission}, READ_PERMISSION));
-      list.addView(grant);
-      if (sms)
-        list.addView(
-            LocalPhoneUI.text(activity, "可先写短信；读取授权不会改变默认短信应用。", 14, LocalPhoneUI.muted(activity)),
-            LocalPhoneUI.top(activity, 8));
-      return;
+      if (!sms) {
+        list.addView(grant);
+        return;
+      }
+      smsReadNotice.removeAllViews();
+      smsReadNotice.addView(grant);
+      smsReadNotice.addView(
+          LocalPhoneUI.text(activity, "仅显示 AirSIM 本地记录。授权读取不会改变默认短信应用。", 14, LocalPhoneUI.muted(activity)),
+          LocalPhoneUI.top(activity, 8));
+      smsReadNotice.setVisibility(View.VISIBLE);
+    } else if (sms) {
+      smsReadNotice.setVisibility(View.GONE);
     }
     READS.execute(
         () -> {
           if (token != generation) return;
           try {
-            Object rows =
-                sms ? LocalPhoneData.messages(activity) : LocalPhoneData.recents(activity);
+            Object rows = sms
+                ? (canRead ? LocalPhoneData.messages(activity) : new LocalPhoneStore(activity).localHistory())
+                : LocalPhoneData.recents(activity);
             Map<String, String> names = new HashMap<>();
             Map<Integer, String> slots = new HashMap<>();
             if (sms) {
@@ -493,17 +518,22 @@ final class LocalPhonePanel {
                   render(rows);
                 });
           } catch (RuntimeException e) {
+            var local = sms ? new LocalPhoneStore(activity).localHistory() : null;
             activity.runOnUiThread(
                 () -> {
-                  if (closed || token != generation) return;
+                  if (closed || token != generation || activity.isDestroyed()) return;
                   clearHistory();
-                  list.removeAllViews();
-                  list.addView(
+                  LinearLayout notice = sms ? smsReadNotice : list;
+                  notice.removeAllViews();
+                  notice.setVisibility(View.VISIBLE);
+                  notice.addView(
                       LocalPhoneUI.text(
-                          activity, "暂时无法读取，请检查系统权限后重试。", 15, LocalPhoneUI.muted(activity)));
+                          activity, sms ? "暂时无法读取系统短信，仅显示 AirSIM 本地记录。" : "暂时无法读取，请检查系统权限后重试。",
+                          15, LocalPhoneUI.muted(activity)));
                   TextView retry = LocalPhoneUI.button(activity, "重试", false);
-                  retry.setOnClickListener(v -> refresh());
-                  list.addView(retry);
+                  retry.setOnClickListener(v -> refreshAccess());
+                  notice.addView(retry);
+                  if (sms) render(local);
                 });
           }
         });
@@ -683,7 +713,7 @@ final class LocalPhonePanel {
         list.addView(cell, -1, -2);
       }
     }
-    if (list.getChildCount() == 0) {
+    if (list.getChildCount() == 0 && !(sms && smsReadNotice.getVisibility() == View.VISIBLE && query.isEmpty())) {
       LinearLayout empty = LocalPhoneUI.card(activity);
       empty.setGravity(Gravity.CENTER);
       empty.setPadding(dp(24), dp(40), dp(24), dp(40));

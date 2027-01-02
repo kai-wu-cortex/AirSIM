@@ -1,6 +1,6 @@
 # 试验性：NAS / 软路由自建域名 TLS 直连
 
-**先确认地址连到哪里**　本文的域名指向一台安卓上的 VoWLAN 网关，iPhone 从「添加设备」进入公网域名配对。若域名指向 Docker 中继，请转到[自建 Relay 指南](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)，在「云端 Relay」扫码。直连入口不能提供中继收件箱或官方唤醒。
+**先确认地址连到哪里**　本文的域名指向一台安卓上的 VoWLAN 网关，iPhone 从「添加设备」进入公网域名配对。若域名指向 Docker 中继，请转到[自建 Relay 指南](../push-relay-worker/self-hosted/PRIVATE-RELAY.md)，在「云端 Relay」打开「使用自建 Relay」后扫码。直连入口不能提供中继收件箱或官方唤醒。
 
 > 本功能为试验性功能，包含公网域名首次配对与 TLS 直连。自动化测试已通过，真实公网配对及双向音频仍待真机验收。
 

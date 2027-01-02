@@ -62,7 +62,19 @@ public final class LocalPhoneTests {
         store.draft("+8613800138000","draft survives reopen");
         check(new LocalPhoneStore(context.reopen()).draft("13800138000").equals("draft survives reopen"),"durable normalized draft");
         store.link(id,"sms-991");check(new LocalPhoneStore(context.reopen()).links().get(id).equals("sms-991"),"exact provider link survives restart");
+        check(store.localHistory().stream().anyMatch(m->m.id().equals(id)&&m.state().equals("sent")),
+                "a filtered provider must not hide a confirmed local send");
+        check(store.localHistory().stream().anyMatch(m->m.type()==3),"draft remains visible without provider access");
+        var restored=message("sms-991","13800138000","hello",now,2,true,1,"delivered");
+        check(store.visibleHistory(List.of(restored)).stream().noneMatch(m->m.id().equals(id)),
+                "restoring provider access must not show a duplicate local copy");
         store.hide(id);check(new LocalPhoneStore(context.reopen()).hidden().contains(id),"deletion tombstone survives restart");
+        check(store.localHistory().stream().noneMatch(m->m.id().equals(id)),"local fallback respects hidden messages");
+        String linked=store.reserve("10000","linked","",1,now);
+        store.link(linked,"sms-992");
+        store.hide("sms-992");
+        check(store.localHistory().stream().noneMatch(m->m.id().equals(linked)),
+                "provider tombstone still applies to its linked row when access is lost");
         String pending=store.reserve("10002","keep reservation","",-1,now);store.hide(pending);
         try{store.reserve("10002","keep reservation","",-1,now+1);throw new AssertionError("deleting pending bypasses reservation");}catch(IllegalStateException expected){checks++;}
         store.state(pending,"failed");store.reserve("10002","keep reservation","",-1,now+2);checks++;

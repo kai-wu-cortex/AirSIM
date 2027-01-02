@@ -63,8 +63,18 @@ final class PrivateRelayWire {
         if (!command.getString("request_id").matches("[a-f0-9]{32}")) throw new GeneralSecurityException();
         String op = command.getString("op");
         if ("probe".equals(op)) return op;
-        if (!agentID.equals(command.getString("agent_id")) ||
-                !("apply".equals(op) || "restore".equals(op) || "check_replace".equals(op) || "replace".equals(op)))
+        if (!agentID.equals(command.getString("agent_id"))) throw new GeneralSecurityException("wrong target");
+        if ("sync_sms".equals(op)) {
+            // Ordinary push identities use an iPhone UUID, unlike private Relay profiles.
+            if (command.length() != 8) throw new GeneralSecurityException();
+            for (String field : new String[]{"op", "request_id", "agent_id", "device_id", "device_secret",
+                    "relay_url", "expected_kid", "e2e_key"}) {
+                if (!(command.opt(field) instanceof String)) throw new GeneralSecurityException();
+            }
+            if (!command.getString("expected_kid").matches("[0-9a-f]{8}")) throw new GeneralSecurityException();
+            return op;
+        }
+        if (!("apply".equals(op) || "restore".equals(op) || "check_replace".equals(op) || "replace".equals(op)))
             throw new GeneralSecurityException("wrong target");
         if (!command.getString("device_id").matches("[a-f0-9]{32}")) throw new GeneralSecurityException();
         if ("replace".equals(op)) {

@@ -130,6 +130,30 @@ final class SMSNotificationReadTests: XCTestCase {
         }
     }
 
+    func testOfflineRecoveryAfterUnlockOnlyIngestsMissingVerifiedDeliveries() throws {
+        let push = try E2ESMSFixture.push()
+        let store = E2ESMSFixture.store()
+        let message = try IncomingRemoteSMS(userInfo: push, keyStore: store).message
+        var forged = push
+        forged["delivery_id"] = "altered"
+        forged["content"] = "untrusted"
+        let truncated = try E2ESMSFixture.sealedPush(
+            #"{"sender":"10086","content":"partial","timestamp":"2026-11-03T08:00:00Z","truncated":true}"#)
+        let payloads = [forged, truncated, E2ESMSFixture.plaintextPush(agentID: nil), push, push]
+        func recover(_ keys: MemoryE2EKeyStore, stored: [SMSMessage] = [], allowed: Bool = true) -> [SMSMessage] {
+            IncomingSMSNotificationTarget.missingEncryptedMessages(payloads, stored: stored, keyStore: keys) {
+                allowed && $0 == "android-A"
+            }
+        }
+        XCTAssertTrue(recover(MemoryE2EKeyStore(failure: .locked)).isEmpty)
+        XCTAssertTrue(recover(store, allowed: false).isEmpty)
+        XCTAssertEqual(recover(store), [message])
+        XCTAssertTrue(recover(store, stored: [message]).isEmpty)
+        var another = message
+        another.sourceAgentID = "android-B"
+        XCTAssertEqual(recover(store, stored: [another]), [message])
+    }
+
     func testUntrustedCloudPushCannotUseLocalReferenceOrPlaintextFallback() throws {
         let stored = localMessage()
         var forged = E2ESMSFixture.plaintextPush(agentID: "android-A")
@@ -401,6 +425,172 @@ final class E2ESMSAppTests: XCTestCase {
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: Any])
             XCTAssertNil(object["e2e_key"])
         }
+    }
+
+    func testSameAddressAfterNetworkChangeRechecksSuccessButKeepsFailureBackoff() {
+        var ledger = PushRegistrationLedger<String>()
+        let now = Date()
+        ledger.record("a", fingerprint: "x", succeeded: true, now: now)
+        ledger.record("b", fingerprint: "x", succeeded: false, now: now)
+        XCTAssertFalse(ledger.needsRegistration("a", fingerprint: "x"))
+        ledger.invalidateSuccessfulRoutes()
+        XCTAssertTrue(ledger.shouldAttempt("a", fingerprint: "x", now: now))
+        XCTAssertFalse(ledger.shouldAttempt("b", fingerprint: "x", now: now))
+    }
+
+    private var registration: AgentPushRegistration {
+        AgentPushRegistration(cloudModeEnabled: true, deviceID: "iphone-air", deviceSecret: "fixture-secret",
+            token: "voip", alertToken: "alert", watchVoIPToken: "", watchBundleID: "",
+            liveActivityPushToStartToken: "", bundleID: "com.example.airsim", environment: "sandbox",
+            relayURL: "https://relay.example/path/")
+    }
+
+    private func status(_ changes: [String: Any] = [:]) throws -> AgentPushStatus {
+        var data: [String: Any] = ["configured": true, "cloud_enabled": true, "local_mode": false,
+            "call_push_ready": true, "message_push_ready": true, "android_agent_id": "android-A",
+            "relay_url": "https://relay.example/path", "device_id": "iphone-air", "sms_key_id": "abcd1234"]
+        data.merge(changes) { _, new in new }
+        return try JSONDecoder().decode(AgentPushStatus.self, from: JSONSerialization.data(withJSONObject: data))
+    }
+
+    @MainActor
+    private func sync(_ peer: SMSKeySyncPeer, _ store: MemoryE2EKeyStore, changes: [String: Any] = [:],
+                      matchingCredential: Bool = true, isCurrent: () -> Bool = { true }) async throws -> String? {
+        let credential = try VoWLANCredential(secret: SMSKeySyncPeer.secret)
+        let other = try VoWLANCredential(secret: Data(repeating: 9, count: 32))
+        let endpoint = try VoWLANEndpoint(host: "10.0.0.1", controlPort: 39000, pcmPort: 39001)
+        let api = AirSIMAPI(route: .vowlan(endpoint: endpoint, credential: credential), transport: peer)
+        return try await StandardSMSKeySync.reconcile(status: status(changes), registration: registration,
+            api: api, store: store, pairedCredential: { id in
+                // A second legacy record may share the secret, never the verified route.
+                guard id == "android-A" || id == "android-B" else { return nil }
+                return matchingCredential ? credential : other
+            }, isCurrent: { id in id == "android-A" && isCurrent() })
+    }
+
+    @MainActor
+    func testSMSKeySyncSkipsUnrelatedUnpairedLegacyAndCurrentKeys() async throws {
+        let peer = SMSKeySyncPeer()
+        let stored = E2ESMSFixture.store()
+        let matchingID = E2ESMS.kid(of: E2ESMSFixture.key)
+        XCTAssertTrue(try status(["device_id": "other"]).protectsOtherRecipient(from: registration))
+        XCTAssertFalse(try status(["device_id": NSNull()]).protectsOtherRecipient(from: registration))
+        XCTAssertFalse(try status().protectsOtherRecipient(from: registration))
+        let changes: [[String: Any]] = [["device_id": "other"], ["android_agent_id": "android-B"],
+            ["relay_url": "https://relay.example/other"], ["relay_mode": "private_v1"],
+            ["local_mode": true], ["configured": false], ["cloud_enabled": false],
+            ["sms_key_id": NSNull()], ["sms_key_id": "ABCD1234"], ["sms_key_id": matchingID]]
+        for change in changes {
+            let result = try await sync(peer, stored, changes: change)
+            XCTAssertNil(result)
+        }
+        _ = try await sync(peer, stored, matchingCredential: false)
+        _ = try await sync(peer, stored, isCurrent: { false })
+        _ = try await sync(peer, MemoryE2EKeyStore(["android-A": .init(key: Data(0..<32), deviceID: "other")]))
+        for error in [E2EKeyStoreError.locked, .unavailable, .unconfigured] {
+            do { _ = try await sync(peer, MemoryE2EKeyStore(failure: error)); XCTFail("expected store failure") }
+            catch let actual as E2EKeyStoreError { XCTAssertEqual(actual, error) }
+        }
+        let requests = await peer.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    @MainActor
+    func testSMSKeySyncResendsExistingKeyOnlyInsidePairedBox() async throws {
+        let peer = SMSKeySyncPeer()
+        let stored = E2ESMSFixture.store()
+        let previous = stored.all
+        let result = try await sync(peer, stored)
+        XCTAssertEqual(result, "android-A")
+        let requests = await peer.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.first?.key == previous["android-A"]?.key)
+        XCTAssertTrue(stored.all == previous)
+    }
+
+    @MainActor
+    func testSMSKeySyncRetriesLostReceiptWithSameCandidateAndFreshRequest() async throws {
+        let stored = MemoryE2EKeyStore()
+        let peer = SMSKeySyncPeer(drops: 1) { XCTAssertTrue(stored.all.isEmpty) }
+        let result = try await sync(peer, stored)
+        XCTAssertEqual(result, "android-A")
+        let requests = await peer.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertNotEqual(requests.first?.id, requests.last?.id)
+        XCTAssertTrue(requests.first?.key == requests.last?.key)
+        let saved = try XCTUnwrap(stored.all["android-A"])
+        XCTAssertTrue(saved.key == requests.first?.key)
+        XCTAssertEqual(saved.deviceID, registration.deviceID)
+    }
+
+    @MainActor
+    func testSMSKeySyncNeverCommitsUnconfirmedOrStaleCandidate() async throws {
+        for field in ["request_id", "op", "agent_id", "device_id", "relay_url", "sms_key_id", "configured", "box"] {
+            let peer = SMSKeySyncPeer(invalid: field)
+            let store = MemoryE2EKeyStore()
+            do { _ = try await sync(peer, store); XCTFail("accepted invalid " + field) } catch {}
+            let requests = await peer.requests
+            XCTAssertEqual(requests.count, 1)
+            XCTAssertTrue(store.all.isEmpty)
+        }
+        let empty = MemoryE2EKeyStore()
+        let missing = SMSKeySyncPeer(drops: 3)
+        do { _ = try await sync(missing, empty); XCTFail("missing receipt accepted") }
+        catch SMSKeySyncError.noResponse {}
+        let attempts = await missing.requests
+        XCTAssertEqual(attempts.count, 2)
+        var current = true
+        let stale = SMSKeySyncPeer { current = false }
+        _ = try await sync(stale, empty, isCurrent: { current })
+        XCTAssertFalse(current)
+        XCTAssertTrue(empty.all.isEmpty)
+        let replacement = E2EKeyRecord(key: Data(0..<32), deviceID: "iphone-air")
+        let rotating = SMSKeySyncPeer { try empty.save(replacement, agentID: "android-A") }
+        _ = try await sync(rotating, empty)
+        XCTAssertTrue(empty.all["android-A"] == replacement)
+    }
+}
+
+private actor SMSKeySyncPeer: AirSIMHTTPTransport {
+    static let secret = Data(repeating: 7, count: 32)
+    private(set) var requests: [(id: String, key: Data)] = []
+    private let invalid: String?
+    private let drops: Int
+    private let applied: @MainActor @Sendable () throws -> Void
+
+    init(invalid: String? = nil, drops: Int = 0, applied: @escaping @MainActor @Sendable () throws -> Void = {}) {
+        self.invalid = invalid
+        self.drops = drops
+        self.applied = applied
+    }
+
+    func send(_ request: URLRequest, uploadFileURL: URL?) async throws -> WiredHTTPResponse {
+        XCTAssertEqual(request.url?.path, "/api/push/private")
+        XCTAssertEqual(request.httpMethod, "POST")
+        let body = try XCTUnwrap(request.httpBody)
+        let outer = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(outer.keys), ["v", "box"])
+        let command = try JSONDecoder().decode(PrivateRelayBox.self, from: body).open(secret: Self.secret, reply: false)
+        XCTAssertEqual(command["op"] as? String, "sync_sms")
+        XCTAssertEqual(command["agent_id"] as? String, "android-A")
+        XCTAssertEqual(command["device_id"] as? String, "iphone-air")
+        XCTAssertTrue(command["device_secret"] as? String == "fixture-secret")
+        XCTAssertEqual(command["relay_url"] as? String, "https://relay.example/path")
+        XCTAssertEqual(command["expected_kid"] as? String, "abcd1234")
+        let id = try XCTUnwrap(command["request_id"] as? String)
+        XCTAssertTrue(PrivateRelayFormat.hex(id, count: 32))
+        let key = try XCTUnwrap(E2ESMS.data(base64URL: command["e2e_key"] as? String ?? ""))
+        XCTAssertEqual(key.count, 32)
+        requests.append((id, key))
+        try await applied()
+        if requests.count <= drops { throw URLError(.networkConnectionLost) }
+        var output: [String: Any] = ["op": "sync_sms", "agent_id": "android-A", "device_id": "iphone-air",
+            "request_id": id, "relay_url": "https://relay.example/path", "configured": true,
+            "sms_key_id": E2ESMS.kid(of: SymmetricKey(data: key))]
+        if let invalid { output[invalid] = "unexpected" }
+        let reply = try PrivateRelayBox.seal(JSONSerialization.data(withJSONObject: output),
+            secret: invalid == "box" ? Data(0..<32) : Self.secret, reply: true)
+        return WiredHTTPResponse(statusCode: 200, body: try JSONEncoder().encode(reply))
     }
 }
 

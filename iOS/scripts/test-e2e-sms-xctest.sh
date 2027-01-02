@@ -22,12 +22,19 @@ for name in ('E2ESMSTests.swift','E2ESMSKeyContinuityTests.swift'):
 models=(root/'AirSIM/APIModels.swift').read_text()
 push=(root/'AirSIM/VoIPPushController.swift').read_text()
 ble=(root/'AirSIM/VoBLECentralController.swift').read_text()
+standby=(root/'AirSIM/BackgroundStandbyController.swift').read_text()
 (source/'Transports.swift').write_text('import Foundation\n'+
     models[models.index('enum SMSDirection:'):models.index('struct SMSStatus:')]+
+    push[push.index('struct PushRegistrationLedger<'):push.index('enum PushDiagnostics {')]+
     push[push.index('enum RemoteSMSPushError:'):push.index('@MainActor\nfinal class VoIPPushController')]+
-    ble[ble.index('struct VoBLEAndroidSMS:'):ble.index('enum VoBLECentralError:')])
+    ble[ble.index('struct VoBLEAndroidSMS:'):ble.index('enum VoBLECentralError:')]+
+    '\nstruct IncomingSMSNotificationTarget {\n'+
+    standby[standby.index('    static func missingEncryptedMessages('):standby.index('    static func resolve(userInfo:')]+
+    '}\n')
 app=(root/'AirSIMTests/E2ESMSAppTests.swift').read_text()
 (tests/'TransportTests.swift').write_text('import XCTest\n@testable import SMSCore\nfinal class TransportTests: XCTestCase {\n'+
+    app[app.index('    func testOfflineRecoveryAfterUnlock'):app.index('    func testUntrustedCloudPush')]+
+    app[app.index('    func testSameAddressAfterNetworkChange'):app.index('    private var registration: AgentPushRegistration')]+
     app[app.index('    func testPushDecryptsVector()'):app.index('    func testRegistrationNeverEncodesE2EKey()')]+'}\n')
 PY
 swift test --package-path "$OUT"

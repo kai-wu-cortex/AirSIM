@@ -24,6 +24,7 @@ struct PrivateRelayChecks {
                 precondition(request.value(forHTTPHeaderField: "Authorization") == nil && url.query == nil)
                 let wake = url.path == "/v1/wake/healthz"
                 precondition(url.absoluteString == origin + (wake ? "/v1/wake/healthz" : "/healthz"))
+                precondition(request.timeoutInterval == (wake ? 12 : 5))
                 if !wake { precondition(expectFallback || wakeStatus == 200) }
                 let code = wake ? wakeStatus : 200
                 let name = wake && code == 200 ? "airsim-wake" : service
@@ -49,7 +50,14 @@ struct PrivateRelayChecks {
             let outage = try await mock(code, "airsim-wake").wakeHealth(pinned: origin)
             precondition(outage == .unavailable)
         }
-        print("Shared origin checks passed: ordinary Relay, private QR, wake namespace, legacy fallback, outage")
+        let slow = PrivateRelayClient { request in
+            precondition(request.url?.absoluteString == origin + "/v1/wake/healthz")
+            precondition(request.httpMethod == "GET" && request.timeoutInterval == 12)
+            throw URLError(.timedOut)
+        }
+        let timeout = try await slow.wakeHealth(pinned: origin)
+        precondition(timeout == .timedOut && timeout.detail.contains("超时"))
+        print("Shared origin checks passed: ordinary Relay, private QR, wake namespace, legacy fallback, timeout, outage")
     }
 
     static func main() async throws {
@@ -57,13 +65,13 @@ struct PrivateRelayChecks {
         // The clipboard template must work before pairing and contain only public examples.
         let bundle = "org.example.airsim"
         let prompt = PrivateRelayDeploymentPrompt.make(bundleID: bundle)!
-        for fragment in ["直接部署", "--branch v0.9.13 https://github.com/kai-wu-cortex/AirSIM",
+        for fragment in ["直接部署", "--branch v0.9.14 https://github.com/kai-wu-cortex/AirSIM",
                          "push-relay-worker/self-hosted", "PRIVATE-RELAY.md", "Docker Engine", "Compose v2",
                          "ALLOWED_BUNDLE_ID=org.example.airsim ./start.sh \"$HOST\" >/dev/null",
                          "./start.sh --external", "./start.sh status", "/healthz", "WSS", "private_bundle_id",
                          "private_relay", "agent_command_routing", "wake_gateway", "./start.sh pair", "5 分钟",
                          "默认不配置官方唤醒", "生产", "持久卷", "匹配且健康就复用", "未实测项", "私密终端",
-                         "设置 → 设备 → 云端 Relay → 服务器配置", "更换自建 Relay", "非交互", "私钥"] {
+                         "设置 → 设备 → 云端 Relay → 使用自建 Relay → 服务器配置", "更换自建 Relay", "非交互", "私钥"] {
             precondition(prompt.contains(fragment), "Missing deployment step: " + fragment)
         }
         for forbidden in ["airsim://", "device_secret", "Bearer ", "BEGIN PRIVATE KEY",
@@ -80,7 +88,12 @@ struct PrivateRelayChecks {
         precondition(pin == "https://custom.example:9443")
         precondition(PrivateRelayFormat.diagnosticAddress("https://192.0.2.15:18443") == "192.0.2.15:18443")
         precondition(PrivateRelayFormat.diagnosticAddress("https://192.0.2.15:18444") == "192.0.2.15:18444")
-        precondition(PrivateRelayFormat.diagnosticAddress("https://wake.example/api?key=secret") == "wake.example:443")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://wake.example/api?key=secret") == "wake.example")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://wake.example:443/") == "wake.example")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://192.0.2.15:443") == "192.0.2.15")
+        precondition(PrivateRelayFormat.diagnosticAddress("https://[2001:db8::1]:9443") == "[2001:db8::1]:9443")
+        precondition(PrivateRelayFormat.diagnosticAddress("http://relay.example:80") == "relay.example")
+        precondition(PrivateRelayFormat.diagnosticAddress("http://relay.example:443") == "relay.example:443")
         precondition(PrivateRelayFormat.diagnosticAddress("https://user:pass@wake.example") == nil)
         precondition(PrivateRelayFormat.diagnosticAddress("") == nil)
         precondition(PrivateRelayFormat.enteredGateway("Wake.Example:443/") == "https://wake.example")

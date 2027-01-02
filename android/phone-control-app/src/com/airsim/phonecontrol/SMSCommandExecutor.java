@@ -105,7 +105,10 @@ public final class SMSCommandExecutor {
             SmsSendConfirmationGate.arm(SENT_TIMEOUT_MS + 15_000L);
             RootSender root = rootSender;
             if (root != null) {
-                String result = root.send(destination, command.message, subscriptionID);
+                // RootSmsSender only accepts UID 0. Skip even the su launch on
+                // Android 10; an adb-backed Shizuku sender may still be usable.
+                String result = SMSPrivilegedResult.preDispatchFailure(Build.VERSION.SDK_INT, 0);
+                if (result == null) result = root.send(destination, command.message, subscriptionID);
                 if (result != null && result.startsWith("ok:")) {
                     SmsSendConfirmationGate.disarm();
                     int segments = segments(result);

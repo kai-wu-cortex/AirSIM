@@ -5,11 +5,24 @@ import UIKit
 /// needs to travel between the endpoints. Page selection stays instantaneous.
 struct PhoneTabExchange {
     static let duration: TimeInterval = 0.34
+    static let presentationTimeout: TimeInterval = 1
+    // On the open Duo the system centers the same two capsules in a wider
+    // window. The side rail is independent of the horizontal size class.
+    static let bottomBarMaximumWidth: CGFloat = 400
+    static let bottomBarMargin: CGFloat = 20
+
+    static func bottomBarWidth(in width: CGFloat) -> CGFloat {
+        min(bottomBarMaximumWidth, max(0, width - 2 * bottomBarMargin))
+    }
+
+    static func stackedLabels(verticalBars: Bool, compactHeight: Bool) -> Bool {
+        !verticalBars && !compactHeight
+    }
     let id = UUID()
     let destination: PhoneTab
     let communicationTab: PhoneTab
     private let origin: Sample
-    private var startedAt: Date?
+    private(set) var startedAt: Date?
 
     init?(from: PhoneTab, to: PhoneTab, previous: Self? = nil, now: Date = Date()) {
         guard from.isProminent != to.isProminent else { return nil }
@@ -84,6 +97,21 @@ struct PhoneTabExchange {
             let t = min(1, max(0, (fraction - 0.19) / 0.62))
             return t * t * (3 - 2 * t)
         }
+
+        // Unlike the bottom bar, the five side buttons share one surface at
+        // rest. The seam opens during the exchange and closes at either end.
+        func railSeam(in size: CGSize) -> (center: CGFloat, gap: CGFloat) {
+            let gap = min(8, size.width / 6) * 4 * fraction * (1 - fraction)
+            return (size.height * (1 - fraction), gap)
+        }
+
+        // The symbols change in a wave, but there is only one selection lens.
+        // Driving each slot independently could light two buttons or none.
+        func railSelection(from: CGRect, to: CGRect) -> CGRect {
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * fraction }
+            return CGRect(x: mix(from.minX, to.minX), y: mix(from.minY, to.minY),
+                          width: mix(from.width, to.width), height: mix(from.height, to.height))
+        }
     }
 }
 
@@ -91,29 +119,101 @@ struct PhoneTabExchange {
 @available(iOS 27, *)
 struct PhoneTabExchangeView: View {
     let exchange: PhoneTabExchange
+    let vertical: Bool
     let section: AirSIMSettingsTab
     let accent: Color
     let badge: (PhoneTab) -> String?
+    let onRailPresented: () -> Void
+    let onRailUnavailable: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        if vertical {
+            SideTabExchange(onUnavailable: onRailUnavailable) { size, items in
+                TimelineView(.animation) { clock in
+                    rail(frame: exchange.sample(at: clock.date), size: size, items: items)
+                        .onChange(of: clock.date) {
+                            if exchange.startedAt == nil { onRailPresented() }
+                        }
+                }
+            }
+            .ignoresSafeArea(.container)
+        } else {
+            bottomBar
+        }
+    }
+
+    private var bottomBar: some View {
         GeometryReader { proxy in
+            let width = PhoneTabExchange.bottomBarWidth(in: proxy.size.width)
             TimelineView(.animation) { clock in
                 let frame = exchange.sample(at: clock.date)
                 GlassEffectContainer(spacing: 1) {
                     HStack(spacing: frame.gap) {
-                        surface(leading: true, frame: frame, width: proxy.size.width)
-                        surface(leading: false, frame: frame, width: proxy.size.width)
+                        surface(leading: true, frame: frame, width: width)
+                        surface(leading: false, frame: frame, width: width)
                     }
                 }
                 .frame(height: PhoneTabExchange.Sample.diameter)
                 .transaction { $0.animation = nil }
             }
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
-        .padding(.horizontal, 20)
         .padding(.bottom, 21)
         .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    private func rail(frame: PhoneTabExchange.Sample, size: CGSize, items: [CGRect]) -> some View {
+        let seam = frame.railSeam(in: size)
+        let primary = PhoneTab.allCases
+        let settings = AirSIMSettingsTab.allCases
+        let start = primary.firstIndex(of: exchange.communicationTab) ?? 0
+        let end = settings.firstIndex(of: section) ?? 0
+        let lens = frame.railSelection(from: items[start], to: items[end])
+        return ZStack {
+            GlassEffectContainer(spacing: 10) {
+                ZStack {
+                    ForEach([true, false], id: \.self) { top in
+                        let length = top ? seam.center : size.height - seam.center
+                        // Nest the departing circle inside the longer capsule
+                        // at rest. Never flatten it into a horizontal sliver.
+                        Color.clear
+                            .frame(width: size.width, height: max(size.width, length - seam.gap / 2))
+                            .glassEffect(.regular, in: Capsule())
+                            .scaleEffect(x: frame.height(leading: top) / PhoneTabExchange.Sample.diameter,
+                                         y: 1)
+                            .frame(height: size.height, alignment: top ? .top : .bottom)
+                    }
+                }
+            }
+            Capsule().fill(.black.opacity(colorScheme == .dark ? 0.55 : 0.08))
+                .frame(width: lens.width, height: lens.height)
+                .position(x: lens.midX, y: lens.midY)
+            // Keep the symbols upright. Each slot exchanges its contents as the
+            // seam passes, with Home and Settings at the two stationary ends.
+            ForEach(primary.indices, id: \.self) { index in
+                let rect = items[index]
+                let progress = min(1, max(0, frame.fraction * CGFloat(items.count) - CGFloat(items.count - 1 - index)))
+                let tab = primary[index]
+                let setting = settings[index]
+                let selected = (progress < 0.5 ? index == start : index == end)
+                    && abs(rect.midY - lens.midY) < rect.height / 2
+                let symbol = progress < 0.5 ? tab.tabImage(selected: selected) : setting.tabImage(selected: selected)
+                Image(uiImage: symbol)
+                    .foregroundStyle(selected ? accent : Color.primary)
+                    .frame(width: rect.width, height: rect.height)
+                    .overlay(alignment: .topTrailing) {
+                        if progress < 0.5, let count = badge(tab) {
+                            badgeView(count).offset(x: 4, y: 2)
+                        }
+                    }
+                    .scaleEffect(0.72 + 0.56 * abs(progress - 0.5))
+                    .opacity(min(1, abs(progress - 0.5) * 3))
+                    .position(x: rect.midX, y: rect.midY)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .transaction { $0.animation = nil }
     }
 
     private func surface(leading: Bool, frame: PhoneTabExchange.Sample, width: CGFloat) -> some View {
@@ -170,14 +270,7 @@ struct PhoneTabExchangeView: View {
                 .frame(height: 26)
                 .overlay(alignment: .topTrailing) {
                     if let count {
-                        Text(verbatim: count)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(.red, in: Capsule())
-                            .fixedSize()
-                            .offset(x: 14, y: -6)
+                        badgeView(count).offset(x: 14, y: -6)
                     }
                 }
             Text(verbatim: title)
@@ -192,6 +285,144 @@ struct PhoneTabExchangeView: View {
                 Capsule().fill(.black.opacity(colorScheme == .dark ? 0.55 : 0.08))
                     .padding(.horizontal, -4)
             }
+        }
+    }
+
+    private func badgeView(_ count: String) -> some View {
+        Text(verbatim: count)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 4)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(.red, in: Capsule())
+            .fixedSize()
+    }
+}
+
+// A vertical UITabBar spans the full edge, but UIKit hosts its visible buttons
+// separately. Only cover a verified group of five native tab controls. If the
+// rail can't be measured, keep the system's immediate switch.
+@available(iOS 27, *)
+private struct SideTabExchange<Content: View>: UIViewControllerRepresentable {
+    let onUnavailable: () -> Void
+    let content: (CGSize, [CGRect]) -> Content
+
+    func makeUIViewController(context: Context) -> Overlay {
+        let overlay = Overlay()
+        overlay.view.backgroundColor = .clear
+        overlay.view.isUserInteractionEnabled = false
+        overlay.view.accessibilityElementsHidden = true
+        return overlay
+    }
+
+    func updateUIViewController(_ controller: Overlay, context: Context) {
+        controller.content = content
+        controller.onUnavailable = onUnavailable
+        controller.view.setNeedsLayout()
+    }
+
+    static func dismantleUIViewController(_ controller: Overlay, coordinator: ()) {
+        controller.content = nil
+        controller.onUnavailable = nil
+        controller.restore()
+    }
+
+    final class Overlay: UIViewController {
+        private let key = "AirSIM.sideExchange." + UUID().uuidString
+        private weak var covered: UIView?
+        private var artwork: UIHostingController<Content>?
+        private var renderedSize: CGSize?
+        private var renderedItems: [CGRect] = []
+        private var retries = 2
+        private var retryPending = false
+        var onUnavailable: (() -> Void)?
+        var content: ((CGSize, [CGRect]) -> Content)? {
+            didSet { renderedSize = nil }
+        }
+
+        private func rail(in window: UIWindow, x: CGFloat, width: CGFloat) -> (UIView, [CGRect])? {
+            // The initially hit view may be an icon, the selection lens, or
+            // the button. Only consider groups entirely inside the side inset.
+            let bottom = window.bounds.maxY - max(window.safeAreaInsets.bottom, 44)
+            for offset: CGFloat in [0, 64, 128] {
+                var target = window.hitTest(CGPoint(x: x, y: bottom - offset), with: nil)
+                while let view = target, !(view is UIControl) { target = view.superview }
+                guard let group = target?.superview,
+                      group.bounds.width <= width, group.bounds.height > 3 * group.bounds.width,
+                      abs(group.convert(group.bounds, to: window).midX - x) + group.bounds.width / 2 <= width / 2
+                else { continue }
+                let items = group.subviews.compactMap { $0 as? UIControl }.map(\.frame).sorted { $0.midY < $1.midY }
+                guard items.count == PhoneTab.allCases.count, items.count == AirSIMSettingsTab.allCases.count,
+                      items.allSatisfy({ group.bounds.contains($0) && $0.width >= 44 && $0.height >= 44 }),
+                      zip(items, items.dropFirst()).allSatisfy({ $1.midY - $0.midY >= 44 }) else { continue }
+                return (group, items)
+            }
+            return nil
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            guard let window = view.window, let content else { return }
+            let safe = window.safeAreaInsets
+            let edgeWidth = max(safe.left, safe.right)
+            let onRight = safe.right > safe.left
+            let x = onRight ? window.bounds.maxX - edgeWidth / 2 : edgeWidth / 2
+            guard edgeWidth > 0, let (group, items) = rail(in: window, x: x, width: edgeWidth) else {
+                restore()
+                guard !retryPending else { return }
+                retryPending = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                    guard let self else { return }
+                    self.retryPending = false
+                    guard self.covered == nil, self.content != nil else { return }
+                    guard self.retries > 0 else { self.onUnavailable?(); return }
+                    self.retries -= 1
+                    self.view.setNeedsLayout()
+                }
+                return
+            }
+            let rect = group.convert(group.bounds, to: view)
+            var surface = group
+            while let parent = surface.superview, parent.bounds.size == group.bounds.size {
+                surface = parent
+            }
+            // The measured native frame already lies inside the system rail.
+            // Applying the window's safe area again shifts the 48pt artwork
+            // inward by half its width and changes its vertical center.
+            if renderedSize != rect.size || renderedItems != items {
+                renderedSize = rect.size
+                renderedItems = items
+                let root = content(rect.size, items)
+                if let artwork {
+                    artwork.rootView = root
+                } else {
+                    let host = UIHostingController(rootView: root)
+                    host.safeAreaRegions = []
+                    host.view.backgroundColor = .clear
+                    addChild(host)
+                    view.addSubview(host.view)
+                    host.didMove(toParent: self)
+                    artwork = host
+                }
+            }
+            UIView.performWithoutAnimation {
+                artwork?.view.frame = rect
+                artwork?.view.isHidden = false
+            }
+            guard surface !== covered else { return }
+            covered?.layer.removeAnimation(forKey: key)
+            let hold = CABasicAnimation(keyPath: "transform.translation.x")
+            hold.fromValue = onRight ? 2 * edgeWidth : -2 * edgeWidth
+            hold.toValue = hold.fromValue
+            hold.duration = PhoneTabExchange.presentationTimeout + PhoneTabExchange.duration + 0.25
+            surface.layer.add(hold, forKey: key)
+            covered = surface
+        }
+
+        func restore() {
+            covered?.layer.removeAnimation(forKey: key)
+            covered = nil
+            artwork?.view.isHidden = true
         }
     }
 }

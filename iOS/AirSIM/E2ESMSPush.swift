@@ -4,6 +4,9 @@ import Foundation
 /// Classifies an `incoming_sms` push against the stored E2E SMS keys (issue #24). The app decides
 /// what to save from the outcome and the Notification Service Extension what to show.
 enum E2ESMSPush {
+    /// Presentation hint only. Never use it to accept content or identify a delivery.
+    static let deferredPreviewKey = "airsim_sms_preview_deferred"
+
     enum Outcome: Equatable {
         case notSMS
         /// A plaintext push from an agent without a key: handled exactly as before.
@@ -15,11 +18,18 @@ enum E2ESMSPush {
         /// A plaintext push naming an agent whose SMS arrive encrypted: forged or replayed by
         /// whoever can send APNs pushes, so it is neither stored nor shown as an SMS.
         case unencryptedFromEncryptedAgent
+
+        var readable: Bool {
+            switch self {
+            case .decrypted, .plaintext: return true
+            default: return false
+            }
+        }
     }
 
     struct Notification: Equatable {
         let title: String
-        /// nil keeps the subtitle the push arrived with.
+        /// nil clears the subtitle on a failed preview.
         var subtitle: String? = nil
         let body: String
         /// nil keeps the thread the push arrived with.
@@ -27,6 +37,23 @@ enum E2ESMSPush {
     }
 
     static func open(_ userInfo: [AnyHashable: Any], store: any E2EKeyStoring) -> Outcome {
+        var retry = false
+        return open(userInfo, store: store, retry: &retry)
+    }
+
+    /// A push can race a Keychain update by the host app. Give the extension one
+    /// bounded, local retry. Never wait for a network path or retry invalid data.
+    static func openForNotification(_ userInfo: [AnyHashable: Any], store: any E2EKeyStoring,
+                                    completion: @escaping (Outcome) -> Void) {
+        var retry = false
+        let first = open(userInfo, store: store, retry: &retry)
+        guard retry else { return completion(first) }
+        let retryOnce = DispatchWorkItem { completion(open(userInfo, store: store)) }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35, execute: retryOnce)
+    }
+
+    private static func open(_ userInfo: [AnyHashable: Any], store: any E2EKeyStoring,
+                             retry: inout Bool) -> Outcome {
         guard userInfo["event"] as? String == "incoming_sms" else { return .notSMS }
         let agentID = nonEmpty(userInfo["agent_id"])
         guard userInfo.keys.contains("e2e") else {
@@ -49,13 +76,27 @@ enum E2ESMSPush {
         do {
             records = try store.decryptionRecords(agentID: agentID)
         } catch E2EKeyStoreError.locked {
+            retry = true
             return .locked(encrypted: true)
+        } catch E2EKeyStoreError.unavailable {
+            retry = true
+            return .undecryptable
         } catch {
             return .undecryptable
         }
+        retry = true
         for record in records {
-            if let sms = try? E2ESMS.open(envelope, key: SymmetricKey(data: record.key), deviceID: record.deviceID,
-                                         agentID: agentID, deliveryID: deliveryID) { return .decrypted(sms) }
+            do {
+                let sms = try E2ESMS.open(envelope, key: SymmetricKey(data: record.key), deviceID: record.deviceID,
+                                          agentID: agentID, deliveryID: deliveryID)
+                retry = false
+                return .decrypted(sms)
+            } catch E2ESMS.Failure.keyMismatch {
+                continue
+            } catch {
+                // A matching key with invalid authentication is not a Keychain race.
+                retry = false
+            }
         }
         return .undecryptable
     }
@@ -67,7 +108,7 @@ enum E2ESMSPush {
             return Notification(title: sender, subtitle: simSlot(sms.simSlot).map { "接收于 \($0)" } ?? "SIM 未知",
                                 body: SMSCarrierDelivery.unpadded(sms.content), threadIdentifier: thread(for: sender))
         case .undecryptable:
-            return Notification(title: "AirSIM", body: "这条加密短信暂时无法解密。请更新两端后，在同一 Wi-Fi 下重新配对，并关闭「仅本次配对不写入云端」。",
+            return Notification(title: "AirSIM", body: "暂时无法显示短信预览，请打开 AirSIM 查看。",
                                 threadIdentifier: nil)
         case .locked(encrypted: true):
             return Notification(title: "AirSIM", body: "解锁 iPhone 后，在 AirSIM 中查看这条短信", threadIdentifier: nil)
@@ -141,6 +182,15 @@ enum SMSAlertFreshness {
 /// Shared by the app and Notification Service Extension. Do not deduplicate by
 /// sender/body: two real messages can contain identical text or verification codes.
 enum SMSNotificationIdentity {
+    /// A failed remote payload cannot claim a local fallback through a legacy
+    /// wildcard. Both components must be present, and match exactly.
+    static func sameDelivery(_ info: [AnyHashable: Any], _ other: [AnyHashable: Any]) -> Bool {
+        guard info["event"] as? String == "incoming_sms", other["event"] as? String == "incoming_sms",
+              let agent = info["agent_id"] as? String, !agent.isEmpty,
+              let delivery = info["delivery_id"] as? String, !delivery.isEmpty else { return false }
+        return agent == other["agent_id"] as? String && delivery == other["delivery_id"] as? String
+    }
+
     static func matches(_ info: [AnyHashable: Any], other: [AnyHashable: Any], identifier: String) -> Bool {
         guard info["event"] as? String == "incoming_sms",
               let delivery = info["delivery_id"] as? String, !delivery.isEmpty else { return false }

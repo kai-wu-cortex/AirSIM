@@ -36,16 +36,16 @@ enum PrivateRelayDeploymentPrompt {
             "公网 TCP 80、443 可用时由 Caddy 自动签证书。已有 HTTPS 反代时改用 ./start.sh --external。"
         let destination = host.isEmpty ? "\"$HOST\"" : host
         return """
-        请在我已授权的服务器上直接部署 AirSIM 扫码版自建 Relay，自动执行到验收并交付扫码入口。仅遇缺少权限、目标不明或服务冲突时一次问清。勿索取密码、私钥或配对码。
+        请在我授权的服务器直接部署 AirSIM 扫码版自建 Relay，验收并交付扫码入口。仅遇缺少权限、目标不明或服务冲突时一次问清。勿索取密码、私钥或配对码。
 
         1. \(target)检查 DNS、端口、磁盘、Git、Docker Engine 和 Compose v2，按授权补齐。保留生产服务和持久卷，隔离目录、AIRSIM_PRIVATE_PROJECT 和端口。已有实例核对 .private-relay.env 和 ./start.sh status，匹配且健康就复用。未经允许不覆盖配置、不改防火墙。
         2. 缺少源码时在新目录执行
-        git clone --depth 1 --branch v0.9.13 https://github.com/kai-wu-cortex/AirSIM.git AirSIM-0.9.13
-        cd AirSIM-0.9.13/push-relay-worker/self-hosted
+        git clone --depth 1 --branch v0.9.14 https://github.com/kai-wu-cortex/AirSIM.git AirSIM-0.9.14
+        cd AirSIM-0.9.14/push-relay-worker/self-hosted
         3. 核对 PRIVATE-RELAY.md 和 start.sh。\(mode)反代仅转发 /healthz、/v1/*、/v2/* 到 127.0.0.1:8787，支持 WebSocket 和长轮询。\(wake)首次部署用非交互命令
         ALLOWED_BUNDLE_ID=\(bundleID) ./start.sh \(external ? "--external " : "")\(destination)\(suffix) >/dev/null
-        4. 用 ./start.sh status 检查容器，外网验证 HTTPS、WSS 和 /healthz。核对 ok、service、origin、private_bundle_id、wake_gateway 及 private_relay、e2e_sms、agent_command_routing 三项能力。按授权修复并复测，未实测项标明待验证。
-        5. 在我的私密终端用 ./start.sh pair 显示二维码。无法私密展示就给一条含目录及项目名的扫码命令。勿将二维码、邀请链接或令牌写入对话、日志或公网。引导我 5 分钟内用 iPhone「设置 → 设备 → 云端 Relay → 服务器配置」扫码，同一 Wi-Fi 同步安卓。迁移先补收短信，点「更换自建 Relay」，中断可退回。\(enable)简报地址、验收结果、回退方法和通话短信测试步骤。
+        4. 用 ./start.sh status 检查容器，外网验证 HTTPS、WSS 和 /healthz。核对 ok、service、origin、private_bundle_id、wake_gateway 及 private_relay、e2e_sms、agent_command_routing 三项能力。按授权修复复测，标注未实测项。
+        5. 仅在私密终端运行 ./start.sh pair 显示二维码，否则提供含目录和项目名的命令。勿将二维码、邀请链接或令牌写入对话、日志或公网。引导我 5 分钟内用 iPhone「设置 → 设备 → 云端 Relay → 使用自建 Relay → 服务器配置」扫码，同一 Wi-Fi 同步安卓。迁移先补收短信，点「更换自建 Relay」，中断可退回。\(enable)简报地址、验收结果、回退方法和通话短信测试步骤。
         """
     }
 }

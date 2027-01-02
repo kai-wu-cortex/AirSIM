@@ -92,7 +92,7 @@ systemctl status airsim-relay-https airsim-relay-cert-renew.timer
 
 ## 切换使用
 
-使用自己的完整 HTTPS 地址。若先前使用扫码版，请在 iPhone 和相关安卓同网时先执行「恢复原来的 Relay」，确认恢复后再修改完整版地址。两种部署之间不会自动迁移短信队列。
+使用自己的完整 HTTPS 地址。若先前使用扫码版，请在 iPhone 和相关安卓同网时先关闭「使用自建 Relay」并确认「切回普通 Relay」，确认恢复后再修改完整版地址。两种部署之间不会自动迁移短信队列。
 
 在 iPhone 设置的“云端 Relay”中填写新 URL，点击“保存 Relay 地址”。此设置需要云端运行策略允许；纯本地模式不注册云端。让 iPhone 与安卓/网关建立可用本地连接，以便现有同步注册流程把新 Relay 配置同步给 Agent。然后确认 Agent 使用的也是新 URL，运行云端自检，并检查新 Dashboard 出现对应设备和新鲜心跳。
 

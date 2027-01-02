@@ -222,7 +222,7 @@ private enum Highlight: String, Identifiable, CaseIterable {
         switch (self, english) {
         case (.relay, false):
             return ("扫码连接自建 Relay", "复制提示词部署，再扫码连接。",
-                    "在「设置 → 设备 → 云端 Relay」复制提示词，交给能操作服务器的 AI。部署完成后，用 iPhone 扫码，再让两台手机连上同一 Wi-Fi，同步配置。")
+                    "进入「设置 → 设备 → 云端 Relay」，打开「使用自建 Relay」。复制提示词，交给能操作服务器的 AI。部署后让两台手机连上同一 Wi-Fi，用 iPhone 扫码并确认同步。")
         case (.checks, false):
             return ("中继与唤醒分开自检", "分别查看安卓心跳和 iPhone 推送状态。",
                     "在「云端 Relay → 云端连接自检」选择单独检查或一起运行。两项可以使用不同的服务器，唤醒网关需与自建 Relay 的配置一致。")
@@ -234,7 +234,7 @@ private enum Highlight: String, Identifiable, CaseIterable {
                     "在「快捷指令 → 自动化」中设置每天定时运行 AirSIM 的「开启灵动岛」，建议在 0、6、12、18 点各运行一次，选择「立即运行」。无需先关闭，能否显示取决于系统状态。")
         case (.relay, true):
             return ("Pair with your own Relay", "Copy the setup prompt, then scan to connect.",
-                    "In Settings → Devices → Cloud Relay, copy the prompt for an AI with access to your server. Scan the resulting QR code, then sync Android on the same Wi-Fi.")
+                    "In Settings → Devices → Cloud Relay, turn on Use Self-Hosted Relay. Copy the prompt for an AI with access to your server. Connect both phones to the same Wi-Fi, then scan the QR code with your iPhone and confirm.")
         case (.checks, true):
             return ("Check each service", "Check the Android heartbeat and push readiness separately.",
                     "Open Cloud Relay → Cloud diagnostics to test one or both services. Relay and wake can use different hosts. The wake address must match your Relay’s configuration.")

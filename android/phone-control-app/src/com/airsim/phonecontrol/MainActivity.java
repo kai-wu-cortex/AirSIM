@@ -270,7 +270,7 @@ public final class MainActivity extends Activity {
             refreshNearbyPairing();
             return;
         }
-        if (requestCode == LocalPhonePanel.READ_PERMISSION && localPhonePanel != null) localPhonePanel.refresh();
+        if (requestCode == LocalPhonePanel.READ_PERMISSION && localPhonePanel != null) localPhonePanel.refreshAccess();
 		if (requestCode == 101 && !localPhonePage()) requestOptionalSMSPermission();
 		if (requestCode == 101 && hasVoBLEPermissions()) {
 			com.airsim.phonecontrol.voble.VoBLEGatewayService.start(this);
@@ -939,10 +939,12 @@ public final class MainActivity extends Activity {
 		smsCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 		boolean inboxGranted = checkSelfPermission(Manifest.permission.READ_SMS)
 				== PackageManager.PERMISSION_GRANTED;
-		smsCard.addView(label(inboxGranted ? "已授权 · 仅扫描新收到的短信"
+		smsCard.addView(label(inboxGranted ? "读取短信已授权 · 仅扫描新收到的短信"
 				: "未授权 · 继续使用短信广播接收", 14, TEXT, Gravity.START));
 		smsCard.addView(description("可选权限；用于广播未送达时补取新短信，不导入历史短信。"), matchWithTop(6));
-		if (!inboxGranted) {
+		if (inboxGranted) {
+			smsCard.addView(new XiaomiSmsNotice(this, null), matchWithTop(12));
+		} else {
 			TextView permissionAction = secondaryButton("在系统设置中授权读取短信");
 			permissionAction.setOnClickListener(ignored -> startActivity(new Intent(
 					Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

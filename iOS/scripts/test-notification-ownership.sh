@@ -10,6 +10,8 @@ root, out = map(Path, sys.argv[1:])
 s = (root/'AirSIM/BackgroundStandbyController.swift').read_text()
 production = s[s.index('@MainActor\nfinal class SMSNotificationCoordinator'):]
 fixture = (root/'NotificationOwnershipSmoke/main.swift').read_text()
+sms = (root/'AirSIMTests/E2ESMSTests.swift').read_text()
+fixture += '\n' + sms[sms.index('enum E2ESMSFixture {'):]
 extension = (root/'AirSIMNotificationService/NotificationService.swift').read_text().replace('import UserNotifications', '')
 (out/'main.swift').write_text(fixture
     .replace('// PRODUCTION_EXTENSION', extension).replace('// PRODUCTION_NOTIFIERS', production))

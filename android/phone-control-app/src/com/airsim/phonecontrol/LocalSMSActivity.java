@@ -356,7 +356,7 @@ public final class LocalSMSActivity extends Activity {
                       .equals(LocalPhonePresentation.peer(selectedPeer))) selected.add(message);
           } catch (RuntimeException e) {
             failure = "系统暂未允许读取短信历史，请检查应用权限";
-            for (var message : store.outgoing())
+            for (var message : store.localHistory())
               if (message.type() != 3
                   && LocalPhonePresentation.peer(message.address())
                       .equals(LocalPhonePresentation.peer(selectedPeer))) selected.add(message);

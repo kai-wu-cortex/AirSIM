@@ -102,6 +102,18 @@ enum SystemCallingIntent {
     }
 }
 
+extension EnvironmentValues {
+    /// A folded display can have the same size classes as a phone with a
+    /// bottom bar. Read the current window's bar placement, including changes
+    /// while a settings navigation stack is already open.
+    var phoneHasVerticalBars: Bool {
+#if compiler(>=6.4.1)
+        if #available(iOS 27.1, *) { return toolbarVerticalEdge != nil }
+#endif
+        return false
+    }
+}
+
 enum PhoneTab: String, CaseIterable, Identifiable {
     case dial = "拨号"
     case recents = "最近通话"
@@ -282,6 +294,7 @@ private struct CarrierInterruptionBanner: View {
 /// 五个主要目的地使用系统 TabView；iOS 26 原生标签栏负责 Liquid Glass、
 /// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
+    @Environment(\.phoneHasVerticalBars) private var verticalBars
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @EnvironmentObject private var model: AppModel
@@ -296,6 +309,7 @@ struct RootView: View {
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.dial.rawValue
     @AppStorage("airsim.settings.return-tab") private var settingsReturnTab = PhoneTab.dial
     @State private var settingsSection = AirSIMSettingsTab.devices
+    @State private var settingsPaths: [AirSIMSettingsTab: [AirSIMSettingsPage]] = [:]
     @State private var tabExchange: PhoneTabExchange?
     @State private var toolbarMotion: InboxToolbarMotion?
     @State private var showingRecentsDetail = false
@@ -303,6 +317,10 @@ struct RootView: View {
     @State private var dialRequestInFlight = false
     @State private var pendingSMSRecipient: String?
     @State private var messageListState = SMSConversationListState()
+    // Expanded portrait can enter Messages showing only the empty detail.
+    // Start with the list and keep subsequent sidebar choices for this window.
+    @State private var messageColumns: NavigationSplitViewVisibility =
+        UIDevice.current.userInterfaceIdiom == .phone ? .all : .automatic
     @State private var selectedConversation: SMSConversationKey?
     @State private var showingConversation = false
     @State private var smsReturnMotion = SMSReturnMotion()
@@ -485,9 +503,22 @@ struct RootView: View {
         case .messages: messagesTab
         case .contacts: ContactsView(onCall: dial, onMessage: composeMessage)
         case .settings:
-            AirSIMSettingsView(section: $settingsSection) {
-                selectFromBar(settingsReturnTab.communicationDestination)
+            if usesSettingsTabs {
+                // Keep a valid selection in the inactive controller even on
+                // cold launch. Its sibling owns the visible settings controls.
+                Color.clear.toolbar(.hidden, for: .tabBar)
+            } else {
+                settingsScreen
             }
+        }
+    }
+
+    private var usesSettingsTabs: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+    private var showsSettingsGroup: Bool { usesSettingsTabs && selectedTab == .settings }
+
+    private var settingsScreen: some View {
+        AirSIMSettingsView(section: $settingsSection, paths: $settingsPaths) {
+            selectFromBar(settingsReturnTab.communicationDestination)
         }
     }
 
@@ -520,39 +551,25 @@ struct RootView: View {
     private var tabNavigation: some View {
 #if compiler(>=6.4)
         if #available(iOS 27.0, *) {
-            let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-            let stackedLabels = horizontalSizeClass == .compact && verticalSizeClass != .compact
+            let separateSettings = !verticalBars && usesSettingsTabs
+            let stackedLabels = PhoneTabExchange.stackedLabels(verticalBars: verticalBars,
+                                                               compactHeight: verticalSizeClass == .compact)
             TabView(selection: selectedTabBinding) {
                 ForEach(PhoneTab.allCases) { tab in
-                    let prominent = isPhone && tab.isProminent
+                    let prominent = separateSettings && tab.isProminent
                     Tab(value: tab, role: prominent ? .prominent : nil) {
                         tabScreen(tab)
                             .background { PhoneTabBarHandoff() }
                     } label: {
                         tabLabel(tab, circular: prominent && stackedLabels)
                     }
-                    .badge(tabBadge(tab))
+                    // Reapply badges after UIKit restores the vertical items,
+                    // otherwise it can attach unread SMS to the first button.
+                    .badge(verticalBars && (showsSettingsGroup || visibleExchange?.startedAt != nil) ? nil : tabBadge(tab))
+                    // UIKit rejects a restored selection if all tabs are
+                    // hidden. The Settings placeholder hides its own bar.
+                    .hidden(showsSettingsGroup && tab != .settings)
                 }
-            }
-            .environment(\.phoneTabExchangeID, visibleExchange?.id)
-            .overlay {
-                if let exchange = visibleExchange {
-                    PhoneTabExchangeView(exchange: exchange, section: settingsSection,
-                                         accent: settings.theme.accent, badge: tabBadgeText)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                        .task(id: exchange.id) {
-                            // Start on presentation, after a cold settings stack has been built.
-                            guard tabExchange?.id == exchange.id else { return }
-                            tabExchange?.start()
-                            do { try await Task.sleep(for: .seconds(PhoneTabExchange.duration)) }
-                            catch { return }
-                            if tabExchange?.id == exchange.id { tabExchange = nil }
-                        }
-                }
-            }
-            .onChange(of: permitsTabExchange) { _, enabled in
-                if !enabled { tabExchange = nil }
             }
         } else {
             standardTabs
@@ -562,9 +579,59 @@ struct RootView: View {
 #endif
     }
 
+    private var tabGroups: some View {
+        // Nested TabViews compete for the same system rail. Keep the two groups
+        // at one level even when a fold moves the tabs from the edge to the
+        // bottom. The active settings form then retains its draft and sheets.
+        ZStack {
+            tabNavigation
+                .phoneTabBarAlwaysExpanded()
+                .opacity(showsSettingsGroup ? 0 : 1)
+                .allowsHitTesting(!showsSettingsGroup)
+                .accessibilityHidden(showsSettingsGroup)
+            if showsSettingsGroup {
+                settingsScreen
+            }
+        }
+    }
+
     private var phoneTabs: some View {
-        tabNavigation
-            .phoneTabBarAlwaysExpanded()
+        tabGroups
+#if compiler(>=6.4)
+            // Duo places the visible controls outside UITabBar. Only hand a
+            // horizontal exchange to the bottom-bar presentation cover.
+            .environment(\.phoneTabExchangeID, verticalBars ? nil : visibleExchange?.id)
+            .overlay {
+                if #available(iOS 27.0, *), let exchange = visibleExchange {
+                    PhoneTabExchangeView(exchange: exchange, vertical: verticalBars, section: settingsSection,
+                                         accent: settings.theme.accent, badge: tabBadgeText) {
+                        // A cold settings stack can take longer to lay out than
+                        // the spring itself. Wait for the rail's first frame.
+                        if tabExchange?.id == exchange.id { tabExchange?.start() }
+                    } onRailUnavailable: {
+                        if tabExchange?.id == exchange.id { tabExchange = nil }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .task {
+                        if !verticalBars, tabExchange?.id == exchange.id { tabExchange?.start() }
+                    }
+                    .task(id: exchange.startedAt) {
+                        // If UIKit never exposes a rail, leave its buttons alone.
+                        let timeout = exchange.startedAt == nil
+                            ? PhoneTabExchange.presentationTimeout : PhoneTabExchange.duration
+                        do { try await Task.sleep(for: .seconds(timeout)) }
+                        catch { return }
+                        if tabExchange?.id == exchange.id { tabExchange = nil }
+                    }
+                    .id(exchange.id)
+                }
+            }
+            .onChange(of: permitsTabExchange) { enabled in
+                if !enabled { tabExchange = nil }
+            }
+            .onChange(of: verticalBars) { _ in tabExchange = nil }
+#endif
             .phoneTabSelectionFeedback(selectedTabRawValue)
             .task(id: toolbarMotion?.id) {
                 // Tear down the frame clock even when a sheet covers the toolbar.
@@ -577,7 +644,7 @@ struct RootView: View {
     @ViewBuilder
     private var messagesTab: some View {
         if #available(iOS 17.0, *), usesSplitMessages {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $messageColumns) {
                 messagesList.navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
             } detail: {
                 if let key = selectedConversation, showingConversation {
@@ -652,17 +719,20 @@ struct RootView: View {
         Binding(get: { selectedTab }, set: selectFromBar)
     }
 
+    private var permitsTabMotion: Bool {
+        !reduceMotion && !reduceTransparency && contrast == .standard && scenePhase == .active && !callOverlayVisible
+    }
+
     private var permitsBarMotion: Bool {
-        !reduceMotion && !reduceTransparency && contrast == .standard && scenePhase == .active &&
-        !showingRecentsDetail && !showingConversation && !messageListState.editMode.isEditing &&
-        !callOverlayVisible
+        permitsTabMotion && !showingRecentsDetail && !showingConversation && !messageListState.editMode.isEditing
     }
 
     private var permitsTabExchange: Bool {
 #if compiler(>=6.4)
         if #available(iOS 27, *) {
-            return permitsBarMotion && UIDevice.current.userInterfaceIdiom == .phone &&
-                horizontalSizeClass == .compact && verticalSizeClass == .regular
+            // Split-view selections and detail state in an inactive tab do
+            // not hide the native bar. Only its own layout governs the handoff.
+            return permitsTabMotion && usesSettingsTabs && (verticalBars || verticalSizeClass == .regular)
         }
 #endif
         return false

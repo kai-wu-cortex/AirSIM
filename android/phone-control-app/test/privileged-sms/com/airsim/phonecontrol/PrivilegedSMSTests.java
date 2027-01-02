@@ -102,6 +102,26 @@ public final class PrivilegedSMSTests {
         Method confirmed = ShizukuBridgeUserService.class.getDeclaredMethod("sendSms",
                 String.class, String.class, int.class, java.util.ArrayList.class);
         confirmed.setAccessible(true);
+        reset(29);
+        Process.uid = 0; // Sui or Shizuku started by root, not adb shell.
+        String blocked = "error:prepare:android10_uid0";
+        equal(blocked, preflight.invoke(preflightService), "preflight must not advertise UID 0 as ready");
+        equal(blocked, send("test", 7), "legacy Binder send is blocked before dispatch");
+        for (int parts : new int[]{1, 2}) {
+            SmsManager.parts = parts;
+            var callbacks = new java.util.ArrayList<android.app.PendingIntent>();
+            for (int i = 0; i < parts; i++) callbacks.add(new android.app.PendingIntent());
+            equal(blocked, confirmed.invoke(preflightService, "test-destination", "test", 7, callbacks),
+                    "Android 10 UID 0 must defer to the app before submission");
+            equal(0, SmsManager.sends, "no privileged dispatch");
+            equal(0, Binder.clears, "no telephony setup for a blocked sender");
+            cases++;
+        }
+        reset(30);
+        Process.uid = 0;
+        equal("ok:1", send("test", 7), "Android 11 root path unchanged");
+        equal(1, SmsManager.sends, "Android 11 sends only once");
+        cases++;
         for (int parts : new int[]{1, 2}) {
             reset(31);
             SmsManager.parts = parts;

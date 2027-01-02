@@ -99,6 +99,12 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         return transact(PrivilegedBridgeProtocol.TRANSACTION_SMS_PREFLIGHT, false, false);
     }
 
+    boolean isAlive() { return binder.isBinderAlive(); }
+
+    String notificationSmsMode(boolean allowConfirmed) throws RemoteException {
+        return transact(PrivilegedBridgeProtocol.TRANSACTION_NOTIFICATION_SMS_MODE, true, allowConfirmed);
+    }
+
     int resolveSmsSubscription(String key) throws RemoteException {
         Parcel data = Parcel.obtain(), reply = Parcel.obtain();
         try {

@@ -41,7 +41,10 @@ final class UNUserNotificationCenter {
         if deferDelivery { pendingDelivery = completionHandler }
         else { completionHandler(delivered) }
     }
-    func add(_ request: UNNotificationRequest) { requests.append(request) }
+    func add(_ request: UNNotificationRequest, withCompletionHandler done: ((Error?) -> Void)? = nil) {
+        requests.append(request)
+        done?(nil)
+    }
     func removeDeliveredNotifications(withIdentifiers ids: [String]) { removed += ids }
     func removePendingNotificationRequests(withIdentifiers ids: [String]) { removed += ids }
 }
@@ -184,8 +187,10 @@ enum IncomingSMSNotificationTarget {
         center.deferDelivery = true
         timeout.didReceive(.init(identifier: "timeout", content: unrelated, trigger: nil)) { _ in completions += 1 }
         timeout.serviceExtensionTimeWillExpire()
-        center.pendingDelivery?([])
+        center.pendingDelivery?([.init(request: .init(identifier: "keep-after-timeout", content: unrelated,
+                                                    trigger: UNPushNotificationTrigger()))])
         check(completions == 3, "extension timeout and late callback complete only once")
+        check(!center.removed.contains("keep-after-timeout"), "expired extension cannot remove a previous alert")
         center.deferDelivery = false
         center.delivered = []
         CloudSignalingPreference.enabled = false
@@ -295,6 +300,67 @@ enum IncomingSMSNotificationTarget {
         }
         check(center.requests.count == previousCount + 2,
               "two subscriptions with missing slot labels cannot suppress each other's alerts")
+
+        // Local first, then an unreadable cloud retry. A different agent's
+        // message has the same delivery ID but never supplies this preview.
+        func unreadable(_ agent: String, _ id: String) -> UNMutableNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.userInfo = ["event": "incoming_sms", "agent_id": agent, "delivery_id": id,
+                                "e2e": ["v": 1], "content": "unverified"]
+            content.sound = .default
+            return content
+        }
+        let lan = SMSMessage(id: "lan-a", sourceAgentID: "A", deliveryID: "lan-first", content: "local copy")
+        n.notify(message: lan, displayName: "Number", appIsActive: false)
+        let prior = center.requests.last!
+        center.delivered = [.init(request: prior)]
+        let another = unreadable("B", "lan-first")
+        receive(another)
+        check(another.body != lan.content && !center.removed.contains(prior.identifier), "isolate devices")
+        let failedRetry = unreadable("A", "lan-first")
+        receive(failedRetry)
+        check(failedRetry.body == lan.content && failedRetry.title == "Number" && failedRetry.sound == nil
+              && failedRetry.interruptionLevel == .passive && center.removed.contains(prior.identifier),
+              "late failed push retains the exact local preview without another alert")
+        check(failedRetry.userInfo["e2e"] != nil, "the replacement cannot pass as a trusted local reference")
+        check(failedRetry.userInfo[E2ESMSPush.deferredPreviewKey] == nil, "readable preview needs no more repairs")
+
+        // Cloud first, then a verified copy from the local gateway.
+        VoIPPushController.shared.ready = true
+        let failed = unreadable("A", "cloud-first")
+        receive(failed)
+        check(failed.userInfo[E2ESMSPush.deferredPreviewKey] as? Bool == true, "defer only the unreadable preview")
+        let priorCount = center.requests.count
+        center.delivered = [delivered(failed, "failed-preview")]
+        n.notify(message: .init(id: "lan-b", sourceAgentID: "A", deliveryID: "cloud-first", content: "verified"),
+                 displayName: "Number", appIsActive: false)
+        try? await Task.sleep(nanoseconds: 2_300_000_000)
+        check(center.requests.count == priorCount + 1 && center.requests.last?.content.body == "verified"
+              && center.requests.last?.content.sound == nil && center.removed.contains("failed-preview"),
+              "an unreadable preview does not suppress a subsequent authentic local SMS")
+        // No gateway or network available after first unlock. The app already
+        // has the SMS, but only a verified envelope may refresh the alert.
+        let deferred = UNMutableNotificationContent()
+        deferred.userInfo = try! E2ESMSFixture.push()
+        deferred.userInfo[E2ESMSPush.deferredPreviewKey] = true
+        let request = delivered(deferred, "deferred").request
+        let known = SMSMessage(id: "stored", sourceAgentID: "android-A", deliveryID: E2ESMSFixture.delivery,
+                               content: E2ESMSFixture.plaintext.content)
+        let initial = center.requests.count
+        let keys = E2ESMSFixture.store()
+        IncomingSMSNotifier.restorePreview(request, for: known, keyStore: MemoryE2EKeyStore(failure: .locked))
+        var mismatch = known
+        mismatch.sourceAgentID = "android-B"
+        IncomingSMSNotifier.restorePreview(request, for: mismatch, keyStore: keys)
+        mismatch = known
+        mismatch.content = "unrelated"
+        IncomingSMSNotifier.restorePreview(request, for: mismatch, keyStore: keys)
+        check(center.requests.count == initial && !center.removed.contains("deferred"),
+              "locked or mismatched deliveries cannot expose local SMS")
+        IncomingSMSNotifier.restorePreview(request, for: known, keyStore: keys)
+        check(center.requests.count == initial + 1 && center.requests.last?.content.body == known.content
+              && center.requests.last?.content.sound == nil && center.requests.last?.content.interruptionLevel == .passive
+              && center.removed.contains("deferred"), "first unlock restores a readable alert silently while offline")
         print("Notification ownership: \(count) checks passed")
     }
 }

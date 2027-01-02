@@ -52,16 +52,7 @@ final class LocalPhoneData {
     if (context.checkSelfPermission(Manifest.permission.READ_SMS)
         == PackageManager.PERMISSION_GRANTED) rows.addAll(LocalMMS.messages(context));
     rows.addAll(LocalMMS.pending(context));
-    rows.addAll(store.drafts());
-    Set<String> ids = new HashSet<>();
-    for (var row : rows) ids.add(row.id());
-    Map<String, String> links = store.links();
-    List<LocalPhonePresentation.Message> local = new ArrayList<>();
-    for (var row : store.outgoing()) if (!ids.contains(links.get(row.id()))) local.add(row);
-    List<LocalPhonePresentation.Message> merged = LocalPhonePresentation.merge(rows, local);
-    Set<String> hidden = store.hidden();
-    merged.removeIf(row -> hidden.contains(row.id()));
-    return merged;
+    return store.visibleHistory(rows);
   }
 
   static List<Recent> recents(Context context) {

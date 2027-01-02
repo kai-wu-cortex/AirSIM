@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 	package="com.airsim.phonecontrol"
-    android:versionCode="162"
-    android:versionName="0.9.13">
+    android:versionCode="163"
+    android:versionName="0.9.14">
 	<queries>
 		<package android:name="moe.shizuku.privileged.api" />
+		<package android:name="com.miui.securitycenter" />
 		<package android:name="com.android.virtualization.terminal" />
 	</queries>
 

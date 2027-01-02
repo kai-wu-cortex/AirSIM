@@ -2251,6 +2251,9 @@ final class AppModel: ObservableObject {
         VoIPPushController.shared.callInProgress = { [weak self] in
             self?.callLifecycleSnapshot.state.representsCall == true
         }
+        VoIPPushController.shared.registrationRouteMatchesAgent = { [weak self] route, id in
+            self?.localDevices.api(for: id)?.route == route
+        }
         VoIPPushController.shared.registrationAPIs = { [weak self] in
             guard let self else { return [] }
             var apis = self.localDevices.agentIDs.filter { PairedAndroidDeviceStore.permits($0) }
@@ -2949,6 +2952,9 @@ final class AppModel: ObservableObject {
         localDirectoryRefreshPending = false
         localDirectoryRefreshRevision &+= 1
         localDevices.refreshAfterNetworkRecovery()
+        // A different WLAN can hand the same address to the paired Android.
+        // Recheck its SMS registration only after the route is verified again.
+        VoIPPushController.shared.invalidateAgentRegistrationsAfterNetworkChange()
         lastSuccessfulLocalAPI = nil
         eventStreamSupported = nil
         eventRevision = AgentEventCursor.initial
